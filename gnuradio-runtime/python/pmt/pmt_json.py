@@ -70,7 +70,7 @@ import math
 
 from . import pmt_python as pmt
 from .pmt_extensions import _type_name, _uvector_type, _dict_pairs
-from .pmt_to_python import pmt_from_int
+from .pmt_to_python import pmt_from_int, tuple_from_pmts
 
 pmt_base = pmt.pmt_base
 
@@ -366,9 +366,7 @@ def _from_typed(obj):
         return _read_uvector(name, value)
     if name == 'tuple':
         elements = [_from_json(e) for e in _read_array(value, name)]
-        if len(elements) > 10:
-            return pmt.to_tuple(_make_vector(elements))
-        return pmt.make_tuple(*elements)
+        return tuple_from_pmts(elements)
     if name == 'list':
         result = pmt.get_PMT_NIL()
         for e in reversed(_read_array(value, name)):

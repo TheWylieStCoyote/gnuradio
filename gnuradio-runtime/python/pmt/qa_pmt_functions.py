@@ -78,8 +78,6 @@ class test_pmt_functions(unittest.TestCase):
             pmt.make_vector('2', a)
         with self.assertRaises(TypeError):
             pmt.vector_set(pmt.make_vector(2, a), '0', a)
-        with self.assertRaises(TypeError):
-            pmt.make_tuple(*[a] * 11)
         with self.assertRaises(pmt.wrong_type):
             pmt.dict_add(a, a, a)
         with self.assertRaises(pmt.out_of_range):
@@ -199,6 +197,43 @@ class test_pmt_functions(unittest.TestCase):
         self.assertTrue(pmt.is_tuple(t))
         self.assertEqual(pmt.to_python(t), (1, 'a', [2], None))
         self.assertEqual(pmt.length(pmt.make_tuple(*range(10))), 10)
+
+    def test_make_tuple_of_any_length(self):
+        a = pmt.intern('a')
+        for n in (0, 1, 9, 10, 11, 12, 100):
+            pmts = [pmt.from_long(i) for i in range(n)]
+            for elements in (pmts, list(range(n))):
+                t = pmt.make_tuple(*elements)
+                self.assertTrue(pmt.is_tuple(t), n)
+                self.assertEqual(pmt.length(t), n)
+                self.assertEqual(pmt.to_python(t), tuple(range(n)))
+            if n:
+                # the elements are the PMTs given, not copies
+                self.assertIs(pmt.tuple_ref(pmt.make_tuple(*pmts), n - 1), pmts[-1])
+        # mixed, and longer than the C++ function takes
+        t = pmt.make_tuple(*[a, 1, 'b', 2.5, [1], {'k': 1}, (1, 2), True, a, a, a, 12])
+        self.assertEqual(pmt.to_python(t),
+                         ('a', 1, 'b', 2.5, [1], {'k': 1}, (1, 2), True, 'a', 'a', 'a', 12))
+        self.assertPmtEqual(pmt.make_tuple(*range(11)), pmt.to_tuple(pmt.to_pmt(list(range(11)))))
+        # what is no element is still rejected, however many there are
+        for n in (1, 10, 11, 30):
+            with self.assertRaisesRegex(TypeError, 'None is not a PMT'):
+                pmt.make_tuple(*[a] * (n - 1) + [None])
+            with self.assertRaises(TypeError):
+                pmt.make_tuple(*[a] * (n - 1) + [object()])
+        with self.assertRaises(TypeError):
+            pmt.make_tuple(elements=[a])
+        # the C++ function is as it was
+        with self.assertRaises(TypeError):
+            pmt_python.make_tuple(*[a] * 11)
+
+    def test_to_pmt_of_long_tuples(self):
+        for n in (10, 11, 50):
+            t = pmt.to_pmt(tuple(range(n)))
+            self.assertTrue(pmt.is_tuple(t))
+            self.assertEqual(pmt.to_python(t), tuple(range(n)))
+        nested = pmt.to_pmt({'t': tuple(range(12))})
+        self.assertEqual(pmt.to_python(nested), {'t': tuple(range(12))})
         v = pmt.make_vector(3, 0.5)
         self.assertEqual(pmt.to_python(v), [0.5, 0.5, 0.5])
         pmt.vector_set(v, 1, 'a')

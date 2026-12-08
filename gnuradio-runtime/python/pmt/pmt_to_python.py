@@ -52,8 +52,20 @@ def pmt_from_tuple(p):
     A tuple PMT from a Python tuple (or other sequence), its elements
     converted with python_to_pmt().
     """
-    args = list(map(python_to_pmt, p))
-    return pmt.make_tuple(*args)
+    return tuple_from_pmts(list(map(python_to_pmt, p)))
+
+
+def tuple_from_pmts(elements):
+    """
+    A tuple PMT of the given PMTs, however many there are; the make_tuple()
+    of the C++ library takes ten at most.
+    """
+    if len(elements) <= 10:
+        return pmt.make_tuple(*elements)
+    as_list = pmt.get_PMT_NIL()
+    for element in reversed(elements):
+        as_list = pmt.cons(element, as_list)
+    return pmt.to_tuple(as_list)
 
 
 def pmt_to_vector(p):

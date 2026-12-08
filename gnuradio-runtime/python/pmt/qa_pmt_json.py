@@ -181,7 +181,7 @@ class test_typed_json(unittest.TestCase):
         self.assertEqual(pmt.from_json('{"__pmt__": "f32vector", "value": [1, 2]}').type_name(), 'f32vector')
         self.assertEqual(pmt.to_complex(pmt.from_json('{"__pmt__": "complex", "value": [1, 2]}')), 1 + 2j)
         self.assertEqual(pmt.to_double(pmt.from_json('{"__pmt__": "real", "value": 3}')), 3.0)
-        # more than the ten elements make_tuple() takes
+        # more than the ten elements make_tuple() of the C++ library takes
         t = pmt.from_json('{"__pmt__": "tuple", "value": %s}' % json.dumps(list(range(25))))
         self.assertTrue(pmt.is_tuple(t))
         self.assertEqual(t.to_python(), tuple(range(25)))

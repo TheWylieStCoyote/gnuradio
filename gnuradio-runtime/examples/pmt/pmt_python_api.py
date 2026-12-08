@@ -111,6 +111,8 @@ def function_arguments():
     show("cons('a', 1)", pmt.cons('a', 1))
     show("list3(1, 'two', 3.0)", pmt.list3(1, 'two', 3.0))
     show("make_tuple(1, 'two', [3])", pmt.make_tuple(1, 'two', [3]))
+    # ... of any number of elements, not ten at most
+    show("len(make_tuple(*range(12)))", len(pmt.make_tuple(*range(12))))
     show("make_vector(3, 0.5)", pmt.make_vector(3, 0.5))
     show("equal(pmt.from_long(7), 7)", pmt.equal(pmt.from_long(7), 7))
     show("equal(pmt.from_long(7), '7')", pmt.equal(pmt.from_long(7), '7'))

@@ -30,6 +30,12 @@ Python value, which is converted as ``pmt.to_pmt()`` does:
 The container a function works on (the dict of ``dict_add()``, the list of
 ``list_add()``, ...) still has to be a PMT.
 
+``make_tuple()`` also takes any number of elements; the function of the C++
+library takes ten at most:
+
+    >>> len(pmt.make_tuple(*range(12)))
+    12
+
 None is not converted. It is rejected with a TypeError wherever a PMT is
 expected, as it always was, so that a value that is missing by mistake does
 not turn into the null PMT unnoticed. Write ``pmt.PMT_NIL`` for that:
@@ -49,7 +55,7 @@ themselves are still available from ``pmt.pmt_python``.
 """
 
 from . import pmt_python as pmt
-from .pmt_to_python import python_to_pmt
+from .pmt_to_python import python_to_pmt, tuple_from_pmts
 
 pmt_base = pmt.pmt_base
 
@@ -84,7 +90,8 @@ ACCEPTING_PYTHON = {
     'make_vector': (('k', 'fill'), ('fill',)),
     'vector_fill': (('vector', 'fill'), ('fill',)),
     'vector_set': (('vector', 'k', 'obj'), ('obj',)),
-    # all arguments of make_tuple() are elements; it has no keyword arguments
+    # all arguments of make_tuple() are elements, and there may be any number
+    # of them; it has no keyword arguments
     'make_tuple': (('*elements',), ('*elements',)),
 }
 
@@ -93,6 +100,11 @@ _NOTE = """
 Arguments that are a key, a value, an element or an object to look for (%s)
 may also be Python values other than None, which are converted as pmt.to_pmt()
 does.
+"""
+
+_TUPLE_NOTE = """
+There may be any number of elements, not only the ten at most that the
+function of the C++ library takes.
 """
 
 # what a wrapper is made from; the C++ function is called with the arguments
@@ -140,12 +152,9 @@ def _convert(name, args, positions):
 def _accept_python(name):
     function = getattr(pmt, name)
     params, convertible = ACCEPTING_PYTHON[name]
-    if params == ('*elements',):
-        source = _TEMPLATE.format(name=name, params='*elements', args='elements', positions=None)
-    else:
-        source = _TEMPLATE.format(name=name, params=', '.join(params),
-                                  args='(%s,)' % ', '.join(params),
-                                  positions=tuple(params.index(p) for p in convertible))
+    source = _TEMPLATE.format(name=name, params=', '.join(params),
+                              args='(%s,)' % ', '.join(params),
+                              positions=tuple(params.index(p) for p in convertible))
     namespace = {'_function': function, '_convert': _convert}
     exec(source, namespace)
     wrapper = namespace[name]
@@ -155,6 +164,27 @@ def _accept_python(name):
     return wrapper
 
 
+def _accept_python_elements(function):
+    def make_tuple(*elements):
+        try:
+            return function(*elements)
+        except TypeError:
+            # a Python value among the elements, or more than ten of them
+            converted = _convert('make_tuple', elements, None)
+            if converted is None:
+                if not all(isinstance(e, pmt_base) for e in elements):
+                    raise
+                converted = elements
+        return tuple_from_pmts(converted)
+
+    make_tuple.__module__ = __name__
+    make_tuple.__doc__ = (function.__doc__ or '').rstrip() + _NOTE % 'all of them' + _TUPLE_NOTE
+    return make_tuple
+
+
 for _name in ACCEPTING_PYTHON:
-    globals()[_name] = _accept_python(_name)
+    if _name == 'make_tuple':
+        make_tuple = _accept_python_elements(pmt.make_tuple)
+    else:
+        globals()[_name] = _accept_python(_name)
 del _name
