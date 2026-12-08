@@ -66,3 +66,6 @@ from .pmt_to_python import python_to_pair as to_pair
 from . import pmt_extensions
 from .pmt_extensions import from_bytes
 from .pmt_extensions import from_numpy, to_numpy
+
+# Mapping between dataclasses and dict PMTs (see pmt_dataclass.py)
+from .pmt_dataclass import from_dataclass, DataclassError
