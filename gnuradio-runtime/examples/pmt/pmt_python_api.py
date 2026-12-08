@@ -1,0 +1,306 @@
+#!/usr/bin/env python3
+#
+# Copyright 2026 Free Software Foundation, Inc.
+#
+# This file is part of GNU Radio
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+#
+
+"""
+Examples of the Pythonic additions to the PMT API.
+
+Every section is self-contained; run the file to see the output. All of this
+is in addition to the functional API (pmt.dict_ref(), pmt.to_long(), ...),
+which keeps working as before.
+"""
+
+import copy
+import pickle
+import sys
+from dataclasses import dataclass, field
+from typing import List, Optional
+
+import numpy as np
+import pmt
+
+
+def section(title):
+    print("\n== %s ==" % title)
+
+
+def show(label, value):
+    print("%-34s %r" % (label, value))
+
+
+def show_error(label, function):
+    try:
+        function()
+    except Exception as error:
+        print("%-34s raises %s: %s" % (label, type(error).__name__, error))
+    else:
+        raise AssertionError("%s was expected to raise" % label)
+
+
+def conversion():
+    section("Conversion")
+    msg = pmt.to_pmt({'freq': 915e6, 'gain': [1, 2.5, 'x'], 'meta': {'id': 7}})
+
+    # Nested PMTs convert to plain Python objects in one step
+    show("msg.to_python()", msg.to_python())
+    # .value is the same conversion, as a read-only property
+    show("msg.value", msg.value)
+    show("pmt.from_long(7).value", pmt.from_long(7).value)
+    show("pmt.PMT_NIL.value", pmt.PMT_NIL.value)
+
+    # to_pmt() passes a PMT through, also inside of containers
+    show("pmt.to_pmt(msg) is msg", pmt.to_pmt(msg) is msg)
+    show("mixed container", pmt.to_pmt({'tag': pmt.PMT_T, 'n': 1}))
+
+    # A container that contains itself is reported, not recursed into
+    loop = [1]
+    loop.append(loop)
+    show_error("pmt.to_pmt(loop)", lambda: pmt.to_pmt(loop))
+
+
+def dict_access():
+    section("Dicts as mappings")
+    msg = pmt.to_pmt({'freq': 915e6, 'gain': [1, 2.5], 'meta': {'id': 7}})
+
+    show("len(msg)", len(msg))
+    # Keys may be given as Python values; the items are PMTs
+    show("msg['freq']", msg['freq'])
+    show("msg['meta']['id']", msg['meta']['id'])
+    show("msg['meta']['id'].value", msg['meta']['id'].value)
+    show("'gain' in msg", 'gain' in msg)
+    show("'power' in msg", 'power' in msg)
+    show("msg.get('power', 0)", msg.get('power', 0))
+    show("msg.get('power')", msg.get('power'))
+    show("msg.keys()", msg.keys())
+    show("msg.values()", msg.values())
+    show("msg.items()", msg.items())
+    show("[key.value for key in msg]", [key.value for key in msg])
+    show_error("msg['power']", lambda: msg['power'])
+
+    # PMT dicts are immutable: adding an item makes a new dict
+    def assign():
+        msg['power'] = 3
+    show_error("msg['power'] = 3", assign)
+    longer = pmt.dict_add(msg, pmt.intern('power'), pmt.from_long(3))
+    show("len(msg), len(longer)", (len(msg), len(longer)))
+
+
+def sequence_access():
+    section("Vectors, tuples and uniform vectors as sequences")
+    vector = pmt.to_pmt([1, 'two', 3.0])
+    show("len(vector)", len(vector))
+    show("vector[1]", vector[1])
+    show("vector[-1]", vector[-1])
+    show("[item.value for item in vector]", [item.value for item in vector])
+    show("'two' in vector", 'two' in vector)
+    show_error("vector[3]", lambda: vector[3])
+    show_error("vector[0:2]", lambda: vector[0:2])
+
+    # Vectors can be changed in place; the value is converted with to_pmt()
+    vector[0] = 'one'
+    show("after vector[0] = 'one'", vector)
+
+    samples = pmt.init_f32vector(3, [1.0, 2.0, 3.0])
+    show("samples[0]", samples[0])
+    samples[1] = 7.5
+    show("after samples[1] = 7.5", samples)
+
+    # Tuples can be read, not changed
+    pair = pmt.to_pmt((1, 'a'))
+    show("pair[1]", pair[1])
+
+    def assign():
+        pair[0] = 2
+    show_error("pair[0] = 2", assign)
+
+    # Only containers have a length
+    show_error("len(pmt.from_long(1))", lambda: len(pmt.from_long(1)))
+    # A PMT is always true, also an empty one
+    show("len(pmt.PMT_NIL)", len(pmt.PMT_NIL))
+    show("bool(pmt.PMT_NIL)", bool(pmt.PMT_NIL))
+
+
+def numbers():
+    section("Numbers")
+    show("int(pmt.from_long(7))", int(pmt.from_long(7)))
+    show("int(pmt.from_uint64(2**64 - 1))", int(pmt.from_uint64(2**64 - 1)))
+    show("float(pmt.from_double(7.5))", float(pmt.from_double(7.5)))
+    show("float(pmt.from_long(7))", float(pmt.from_long(7)))
+    show("complex(pmt.from_complex(1, 2))", complex(pmt.from_complex(1, 2)))
+    # A real PMT is not truncated to an int, and a symbol is not a number
+    show_error("int(pmt.from_double(7.5))", lambda: int(pmt.from_double(7.5)))
+    show_error("float(pmt.intern('a'))", lambda: float(pmt.intern('a')))
+    # To use an integer PMT as an index, convert it
+    show("[10, 20, 30][int(pmt.from_long(1))]", [10, 20, 30][int(pmt.from_long(1))])
+
+
+def numpy_arrays():
+    section("numpy arrays")
+    samples = pmt.from_numpy(np.array([1, 2, 3], dtype=np.float32))
+    show("samples.type_name()", samples.type_name())
+    show("samples.dtype", samples.dtype)
+    # to_numpy() copies ...
+    show("samples.to_numpy()", samples.to_numpy())
+    show("pmt.to_numpy(samples)", pmt.to_numpy(samples))
+    # ... view() shares memory with the PMT, keeps it alive, and is read-only
+    view = samples.view()
+    samples[0] = 42.0
+    show("view after samples[0] = 42.0", view)
+    show("view.flags.writeable", view.flags.writeable)
+
+    # from_numpy() covers all uniform vector types
+    for dtype in (np.int8, np.uint8, np.int64, np.uint64, np.complex64):
+        show("from_numpy(%s)" % dtype.__name__,
+             pmt.from_numpy(np.array([1, 2], dtype=dtype)).type_name())
+    show_error("from_numpy(bool array)", lambda: pmt.from_numpy(np.array([True])))
+    show_error("view() of a non-uniform vector", lambda: pmt.to_pmt([1, 2]).view())
+    show_error("dtype of a scalar", lambda: pmt.from_long(1).dtype)
+
+
+def serialization():
+    section("Serialization")
+    msg = pmt.to_pmt({'freq': 915e6, 'gain': [1, 2.5]})
+
+    data = msg.to_bytes()
+    show("type(msg.to_bytes())", type(data).__name__)
+    show("pmt.from_long(7).to_bytes()", pmt.from_long(7).to_bytes())
+    show("round trip", pmt.equal(pmt.from_bytes(data), msg))
+
+    # from_bytes() validates its input
+    show_error("from_bytes(b'')", lambda: pmt.from_bytes(b''))
+    show_error("from_bytes(truncated)", lambda: pmt.from_bytes(data[:10]))
+    show_error("from_bytes(trailing bytes)", lambda: pmt.from_bytes(data + b'x'))
+    show_error("from_bytes(oversized length)",
+               lambda: pmt.from_bytes(b'\x0a\x00\x7f\xff\xff\xff\x01\x00'))
+
+    # pickle and copy go through the same format
+    show("pickle round trip", pmt.equal(pickle.loads(pickle.dumps(msg)), msg))
+    vector = pmt.to_pmt([1, 2, 3])
+    clone = copy.deepcopy(vector)
+    clone[0] = 9
+    show("original after changing a copy", vector)
+    show("the copy", clone)
+
+
+def introspection():
+    section("Introspection")
+    # repr() and str() are unchanged, and cannot tell these two apart
+    show("repr(pmt.from_long(7))", repr(pmt.from_long(7)))
+    show("repr(pmt.intern('7'))", repr(pmt.intern('7')))
+    # to_repr() is an expression that evaluates to an equal PMT
+    show("pmt.from_long(7).to_repr()", pmt.from_long(7).to_repr())
+    show("pmt.intern('7').to_repr()", pmt.intern('7').to_repr())
+    msg = pmt.to_pmt({'gain': [1, 2.5]})
+    text = msg.to_repr()
+    show("msg.to_repr()", text)
+    show("eval(text) equals msg", pmt.equal(eval(text, {'pmt': pmt}), msg))
+
+    for p in (pmt.PMT_NIL, pmt.PMT_T, pmt.intern('a'), pmt.from_long(1), pmt.from_uint64(1),
+              pmt.from_double(1), pmt.to_pmt({'a': 1}), pmt.to_pmt([1]), pmt.to_pmt((1,)),
+              pmt.cons(pmt.PMT_T, pmt.PMT_F), pmt.init_u8vector(1, [1])):
+        show("type_name() of %s" % p, p.type_name())
+    show("pmt.PMT_NIL.is_null()", pmt.PMT_NIL.is_null())
+
+
+# match statements need Python 3.10, while GNU Radio also supports older
+# versions that cannot even parse them, so this example is kept as text.
+MATCH_EXAMPLE = '''
+def describe(p):
+    """ Dispatch on the content of a PMT """
+    match p:
+        case pmt.pmt_base(str() as name):
+            return "symbol %s" % name
+        case pmt.pmt_base(bool() as flag):
+            return "bool %s" % flag
+        case pmt.pmt_base(int() as number):
+            return "integer %d" % number
+        case pmt.pmt_base({'freq': freq}):
+            return "tuning request for %.1f MHz" % (freq / 1e6)
+        case _:
+            return "something else"
+'''
+
+
+def matching():
+    section("match statements")
+    print(MATCH_EXAMPLE)
+    if sys.version_info < (3, 10):
+        print("(not run: match statements need Python 3.10)")
+        return
+    scope = {'pmt': pmt}
+    exec(MATCH_EXAMPLE, scope)
+    for p in (pmt.intern('reset'), pmt.PMT_T, pmt.from_long(3),
+              pmt.to_pmt({'freq': 915e6, 'gain': 10}), pmt.from_double(1.5)):
+        show("describe(%s)" % p, scope['describe'](p))
+
+
+@dataclass
+class Antenna:
+    name: str
+    gain_db: float = 0.0
+
+
+@dataclass
+class Tuning:
+    freq: float
+    antenna: Antenna
+    taps: List[float] = field(default_factory=list)
+    label: Optional[str] = None
+
+
+def dataclasses_():
+    section("Dataclasses")
+    tuning = Tuning(freq=915e6, antenna=Antenna('TX/RX', 3.0), taps=[0.5, 0.25])
+
+    msg = pmt.from_dataclass(tuning)
+    show("pmt.from_dataclass(tuning)", msg)
+    show("msg.to_dataclass(Tuning)", msg.to_dataclass(Tuning))
+    show("round trip", msg.to_dataclass(Tuning) == tuning)
+
+    # Reading is strict, and errors name the path to the problem
+    freq, antenna = pmt.intern('freq'), pmt.intern('antenna')
+    show_error("missing key", lambda: pmt.dict_delete(msg, freq).to_dataclass(Tuning))
+    show_error("unexpected key",
+               lambda: pmt.dict_add(msg, pmt.intern('extra'), pmt.PMT_T).to_dataclass(Tuning))
+    show_error("integer for a float field",
+               lambda: pmt.dict_add(msg, freq, pmt.from_long(915)).to_dataclass(Tuning))
+    show_error("problem in a nested dataclass",
+               lambda: pmt.dict_add(msg, antenna, pmt.to_pmt({'name': 7})).to_dataclass(Tuning))
+    show("DataclassError is a ValueError", issubclass(pmt.DataclassError, ValueError))
+
+
+def unchanged():
+    section("What stays as it was")
+    one, other = pmt.from_long(1), pmt.from_long(1)
+    # == compares identity; pmt.equal() compares values
+    show("one == other", one == other)
+    show("pmt.equal(one, other)", pmt.equal(one, other))
+    # PMTs remain usable as dict keys and in sets
+    show("len({one, other, one})", len({one, other, one}))
+    # every PMT is true
+    show("bool(pmt.PMT_F)", bool(pmt.PMT_F))
+    # numpy keeps PMTs as objects
+    show("np.array([one, other]).dtype", np.array([one, other]).dtype)
+
+
+def main():
+    conversion()
+    dict_access()
+    sequence_access()
+    numbers()
+    numpy_arrays()
+    serialization()
+    introspection()
+    matching()
+    dataclasses_()
+    unchanged()
+
+
+if __name__ == '__main__':
+    main()
