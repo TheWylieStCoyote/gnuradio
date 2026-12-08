@@ -17,6 +17,7 @@ namespace py = pybind11;
 
 void bind_pmt(py::module&);
 void bind_pmt_pool(py::module&);
+void bind_pmt_protocols(py::module&);
 // void bind_pmt_serial_tags(py::module&);
 void bind_pmt_sugar(py::module&);
 
@@ -43,4 +44,5 @@ PYBIND11_MODULE(pmt_python, m)
     bind_pmt_pool(m);
     // bind_pmt_serial_tags(m);
     bind_pmt_sugar(m);
+    bind_pmt_protocols(m);
 }
