@@ -751,5 +751,41 @@ class test_arrays(unittest.TestCase):
             del pmt2py.numpy_mappings[key]
 
 
+class test_value(unittest.TestCase):
+
+    def test_value(self):
+        self.assertEqual(pmt.from_long(7).value, 7)
+        self.assertEqual(pmt.from_double(1.5).value, 1.5)
+        self.assertEqual(pmt.from_complex(1, 2).value, 1 + 2j)
+        self.assertEqual(pmt.intern("7").value, "7")
+        self.assertIs(pmt.PMT_T.value, True)
+        self.assertIs(pmt.PMT_F.value, False)
+        self.assertIsNone(pmt.PMT_NIL.value)
+        self.assertEqual(pmt.to_pmt({'a': [1, (2, 'x')]}).value, {'a': [1, (2, 'x')]})
+        a = pmt.init_f32vector(2, [1, 2]).value
+        self.assertEqual(a.dtype, np.float32)
+        self.assertEqual(a.tolist(), [1, 2])
+
+    def test_same_as_to_python(self):
+        for p in (pmt.from_long(7), pmt.to_pmt([1, 'x', None]), pmt.to_pmt({'a': 1}),
+                  pmt.cons(pmt.from_long(1), pmt.PMT_NIL)):
+            self.assertEqual(p.value, p.to_python())
+            self.assertEqual(p.value, pmt.to_python(p))
+
+    def test_read_only(self):
+        p = pmt.from_long(7)
+        with self.assertRaises(AttributeError):
+            p.value = 8
+        with self.assertRaises(AttributeError):
+            del p.value
+        self.assertEqual(p.value, 7)
+
+    def test_value_is_a_copy(self):
+        v = pmt.to_pmt([1, 2])
+        value = v.value
+        value[0] = 9
+        self.assertEqual(v.value, [1, 2])
+
+
 if __name__ == '__main__':
     unittest.main()

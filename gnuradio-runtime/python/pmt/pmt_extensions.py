@@ -553,3 +553,18 @@ def _dtype_property(self):
 
 
 pmt_base.dtype = property(_dtype_property)
+
+
+# ---------------------------------------------------------------------------
+# The value of a PMT
+# ---------------------------------------------------------------------------
+
+def _value(self):
+    """
+    The contents of this PMT as Python objects; read-only. Same as
+    ``p.to_python()``: the conversion is done, in full, on every access.
+    """
+    return pmt_to_python(self)
+
+
+pmt_base.value = property(_value)
