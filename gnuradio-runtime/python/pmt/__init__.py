@@ -101,6 +101,13 @@ from .pmt_to_python import pmt_to_python as to_python
 from .pmt_to_python import python_to_pmt as to_pmt
 from .pmt_to_python import python_to_pair as to_pair
 
+# Functions of the library that also take Python values (see pmt_functions.py)
+from .pmt_functions import (
+    cons, acons, set_car, set_cdr, eq, eqv, equal, assq, assv, assoc, memq, memv, member,
+    dict_add, dict_delete, dict_has_key, dict_ref,
+    list1, list2, list3, list4, list5, list6, list_add, list_has, list_rm,
+    make_vector, vector_fill, vector_set, make_tuple)
+
 # Pythonic methods on PMT objects (additive; see pmt_extensions.py)
 from . import pmt_extensions
 from .pmt_extensions import from_bytes

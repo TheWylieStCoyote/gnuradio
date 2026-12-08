@@ -30,7 +30,8 @@ class test_pmt_examples(unittest.TestCase):
 
     def test_pmt_python_api(self):
         output = self.run_example('pmt_python_api.py')
-        for title in ("Conversion", "What to_pmt() accepts", "Dicts as mappings",
+        for title in ("Conversion", "What to_pmt() accepts", "Python values as function arguments",
+                      "Dicts as mappings",
                       "Vectors, tuples and uniform vectors as sequences", "Numbers",
                       "numpy arrays", "Serialization", "Introspection", "Exceptions", "match statements",
                       "Dataclasses", "PDUs", "What stays as it was"):

@@ -17,9 +17,9 @@ import unittest
 
 import numpy
 import pmt
-from pmt import pmt_dataclass, pmt_extensions, pmt_pdu, pmt_to_python
+from pmt import pmt_dataclass, pmt_extensions, pmt_functions, pmt_pdu, pmt_to_python
 
-MODULES = (pmt, pmt_to_python, pmt_extensions, pmt_pdu, pmt_dataclass)
+MODULES = (pmt, pmt_to_python, pmt_extensions, pmt_functions, pmt_pdu, pmt_dataclass)
 
 
 class test_pmt_doctest(unittest.TestCase):

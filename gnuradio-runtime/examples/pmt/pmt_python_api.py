@@ -99,6 +99,33 @@ def more_inputs():
     show("to_pmt(OrderedDict(a=1))", pmt.to_pmt(collections.OrderedDict(a=1)))
 
 
+def function_arguments():
+    section("Python values as function arguments")
+    # Keys, values and elements can be given as Python values
+    d = pmt.dict_add(pmt.make_dict(), 'freq', 915e6)
+    d = pmt.dict_add(d, 'gains', [10, 2.5])
+    show("dict_add(d, 'gains', [10, 2.5])", d)
+    show("dict_ref(d, 'freq', 0)", pmt.dict_ref(d, 'freq', 0))
+    show("dict_ref(d, 'rate', 0)", pmt.dict_ref(d, 'rate', 0))
+    show("dict_has_key(d, 'gains')", pmt.dict_has_key(d, 'gains'))
+    show("cons('a', 1)", pmt.cons('a', 1))
+    show("list3(1, 'two', 3.0)", pmt.list3(1, 'two', 3.0))
+    show("make_tuple(1, 'two', [3])", pmt.make_tuple(1, 'two', [3]))
+    show("make_vector(3, 0.5)", pmt.make_vector(3, 0.5))
+    show("equal(pmt.from_long(7), 7)", pmt.equal(pmt.from_long(7), 7))
+    show("equal(pmt.from_long(7), '7')", pmt.equal(pmt.from_long(7), '7'))
+
+    # None is not a PMT, and is not made one: write pmt.PMT_NIL
+    show_error("dict_ref(d, 'rate', None)", lambda: pmt.dict_ref(d, 'rate', None))
+    show("dict_ref(d, 'rate', pmt.PMT_NIL)", pmt.dict_ref(d, 'rate', pmt.PMT_NIL))
+
+    # The container a function works on has to be a PMT
+    try:
+        pmt.dict_add({}, 'a', 1)
+    except TypeError:
+        show("dict_add({}, 'a', 1)", "raises TypeError")
+
+
 def dict_access():
     section("Dicts as mappings")
     msg = pmt.to_pmt({'freq': 915e6, 'gain': [1, 2.5], 'meta': {'id': 7}})
@@ -400,6 +427,7 @@ def unchanged():
 def main():
     conversion()
     more_inputs()
+    function_arguments()
     dict_access()
     sequence_access()
     numbers()
