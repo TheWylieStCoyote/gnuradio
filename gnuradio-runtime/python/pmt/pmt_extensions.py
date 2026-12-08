@@ -1225,6 +1225,202 @@ def _to_repr(self):
     return ''.join(out)
 
 
+# ---------------------------------------------------------------------------
+# Formatting
+# ---------------------------------------------------------------------------
+
+@_method
+def __format__(self, spec):
+    """
+    Implements ``format(p, spec)`` and ``f"{p:spec}"``. Without a format
+    spec this is ``str(p)``, as it always was. With one, a number PMT
+    (integer, uint64, real or complex) is formatted as the Python number it
+    holds, and any other PMT as the text ``str(p)`` gives:
+
+        >>> freq = pmt.from_double(915.123456e6)
+        >>> f"{freq}"
+        '9.15123e+08'
+        >>> f"{freq:.1f} Hz, {freq:.3e}"
+        '915123456.0 Hz, 9.151e+08'
+        >>> f"{pmt.from_long(255):#06x}"
+        '0x00ff'
+        >>> f"[{pmt.intern('rx'):>6}]"
+        '[    rx]'
+        >>> f"[{pmt.to_pmt([1, 2]):<10}]"
+        '[#(1 2)    ]'
+
+    A spec that fits neither raises a ValueError, as it does for Python
+    numbers and strings. (Any spec used to raise a TypeError.)
+    """
+    if not spec:
+        return str(self)
+    if pmt.is_integer(self) or pmt.is_uint64(self):
+        number = int(self)
+    elif pmt.is_real(self):
+        number = pmt.to_double(self)
+    elif pmt.is_complex(self):
+        number = pmt.to_complex(self)
+    else:
+        return format(str(self), spec)
+    try:
+        return format(number, spec)
+    except ValueError as error:
+        # a spec for text, like '>10s'
+        try:
+            return format(str(self), spec)
+        except ValueError:
+            raise error from None
+
+
+def _is_list(p):
+    """ Whether a pair PMT is a list: a chain of pairs that ends with the null PMT """
+    while pmt.is_pair(p):
+        p = pmt.cdr(p)
+    return pmt.is_null(p)
+
+
+def _short(p, max_items):
+    """
+    What str(p) gives, with uniform vectors of more than max_items elements
+    (if not None) cut short.
+    """
+    if pmt.is_uniform_vector(p):
+        n = pmt.length(p)
+        if max_items is None or n <= max_items:
+            return str(p)
+        shown = str(from_numpy(pmt._uvector_view(p)[:max_items]))[:-1]
+        return "%s%s... (%d more)]" % (shown, " " if max_items else "", n - max_items)
+    if pmt.is_vector(p):
+        elements = [_short(pmt.vector_ref(p, i), max_items) for i in range(pmt.length(p))]
+        return "#(%s)" % " ".join(elements)
+    if pmt.is_tuple(p):
+        elements = [_short(pmt.tuple_ref(p, i), max_items) for i in range(pmt.length(p))]
+        return "{%s}" % " ".join(elements)
+    if pmt.is_pair(p):
+        # as the library writes pairs: lists without the dots
+        pieces = []
+        while True:
+            pieces.append(_short(pmt.car(p), max_items))
+            p = pmt.cdr(p)
+            if pmt.is_null(p):
+                break
+            if not pmt.is_pair(p):
+                pieces.append(".")
+                pieces.append(_short(p, max_items))
+                break
+        return "(%s)" % " ".join(pieces)
+    return str(p)
+
+
+@_method
+def _pretty(self, indent=2, width=80, max_items=10):
+    """
+    The PMT as text over several lines, for messages too large to be read
+    in the one line ``str(p)`` gives. What fits into the width is written as
+    ``str(p)`` writes it; a container that does not is taken apart:
+
+    - a dict has a line ``key: value`` for each of its items
+    - a vector, a tuple and a list have their elements under a line that
+      tells which of them it is and how many elements it has: those that fit
+      into a line next to each other, one that does not after a ``-`` and
+      taken apart itself
+
+    and so on for what is in them, indented by ``indent`` spaces a level.
+    Uniform vectors are written with their first ``max_items`` elements
+    only, so that sample data does not bury the rest. Pass ``max_items=None``
+    for all of them.
+
+        >>> msg = pmt.to_pmt({'radio': {'gains': [10, 2.5], 'name': 'rx'},
+        ...                   'samples': numpy.arange(100, dtype=numpy.uint8)})
+        >>> print(msg)  # doctest: +ELLIPSIS
+        ((samples . #[0 1 2 3 4 5 6 7 8 9 10 11 12 13 ... 98 99]) (radio (name . rx) (gains . #(10 2.5))))
+        >>> print(msg.pretty(width=30))
+        samples: #[0 1 2 3 4 5 6 7 8 9 ... (90 more)]
+        radio:
+          name: rx
+          gains: #(10 2.5)
+        >>> print(pmt.to_pmt({'taps': list(range(12)), 'on': True}).pretty(width=20))
+        on: #t
+        taps: vector(12):
+          0 1 2 3 4 5 6 7 8
+          9 10 11
+        >>> print(pmt.to_pmt({'freq': 915e6}).pretty())
+        ((freq . 9.15e+08))
+
+    The text is for reading, and can't be turned back into a PMT.
+    """
+    indent, width = int(indent), int(width)
+    if indent < 0:
+        raise ValueError("indent can't be negative")
+    if max_items is not None:
+        max_items = int(max_items)
+        if max_items < 0:
+            raise ValueError("max_items can't be negative")
+    lines = []
+
+    def breaks(p):
+        """ The kind of container that is taken apart if it does not fit, if p is one """
+        if pmt.is_null(p) or pmt.is_eof_object(p):
+            return None
+        if pmt.is_dict(p):
+            return "dict"
+        if pmt.is_vector(p):
+            return "vector" if pmt.length(p) else None
+        if pmt.is_tuple(p):
+            return "tuple" if pmt.length(p) else None
+        if pmt.is_pair(p) and _is_list(p):
+            return "list"
+        return None
+
+    def add(p, depth, prefix):
+        pad = " " * (indent * depth)
+        text = _short(p, max_items)
+        kind = breaks(p)
+        if kind is None or len(pad) + len(prefix) + len(text) <= width:
+            lines.append(pad + prefix + text)
+        elif kind == "dict":
+            if prefix:
+                lines.append(pad + prefix.rstrip())
+                depth += 1
+            for key, value in _dict_pairs(p):
+                add(value, depth, _short(key, max_items) + ": ")
+        else:
+            lines.append("%s%s%s(%d):" % (pad, prefix, kind, pmt.length(p)))
+            if kind == "vector":
+                elements = (pmt.vector_ref(p, i) for i in range(pmt.length(p)))
+            elif kind == "tuple":
+                elements = (pmt.tuple_ref(p, i) for i in range(pmt.length(p)))
+            else:
+                elements = _list_elements(p)
+            # elements that fit into a line share lines, the others get
+            # lines of their own
+            pad = " " * (indent * (depth + 1))
+            line = ""
+            for element in elements:
+                text = _short(element, max_items)
+                if len(pad) + 2 + len(text) > width and breaks(element):
+                    if line:
+                        lines.append(pad + line)
+                        line = ""
+                    add(element, depth + 1, "- ")
+                elif line and len(pad) + len(line) + 1 + len(text) > width:
+                    lines.append(pad + line)
+                    line = text
+                else:
+                    line = line + " " + text if line else text
+            if line:
+                lines.append(pad + line)
+
+    add(self, 0, "")
+    return "\n".join(lines)
+
+
+def _list_elements(p):
+    while pmt.is_pair(p):
+        yield pmt.car(p)
+        p = pmt.cdr(p)
+
+
 # For "match" statements: case pmt.pmt_base(str() as s) matches on p.value
 pmt_base.__match_args__ = ('value',)
 
@@ -1252,7 +1448,9 @@ Besides the type checks, a PMT has
 - ``pdu_meta`` and ``pdu_data`` for PDUs,
 - ``to_bytes()`` and support for pickle and copy, and ``to_json()``,
 - ``type_name()`` and ``to_repr()``, which tell what it is,
-- ``to_dataclass()``, which reads a dict into a dataclass.
+- ``format(p, spec)`` for numbers and ``pretty()`` for large messages,
+- ``to_dataclass()`` and ``to_typed()``, which read it into a dataclass or
+  another typed value.
 
 Two PMTs are compared with ``pmt.equal(a, b)``. ``a == b`` is true only for
 the very same object, and every PMT is true in a boolean context, also

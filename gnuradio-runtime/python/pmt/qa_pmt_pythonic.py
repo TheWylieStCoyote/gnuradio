@@ -439,6 +439,155 @@ class test_slicing(unittest.TestCase):
             v['a'] = 1
 
 
+class test_format(unittest.TestCase):
+
+    def test_without_spec_as_it_was(self):
+        for p in (pmt.from_long(7), pmt.from_double(915e6), pmt.intern('rx'), pmt.PMT_T,
+                  pmt.PMT_NIL, pmt.to_pmt({'a': [1, 2]}), pmt.from_complex(1, 2),
+                  pmt.init_u8vector(2, [1, 2])):
+            self.assertEqual(format(p), str(p))
+            self.assertEqual(format(p, ''), str(p))
+            self.assertEqual('{}'.format(p), str(p))
+            self.assertEqual(f'{p}', str(p))
+            self.assertEqual('%s' % p, str(p))
+
+    def test_numbers(self):
+        self.assertEqual(format(pmt.from_double(915.123456e6), '.1f'), '915123456.0')
+        self.assertEqual(format(pmt.from_double(0.5), '.3e'), '5.000e-01')
+        self.assertEqual(format(pmt.from_double(0.25), '.0%'), '25%')
+        self.assertEqual(format(pmt.from_double(1234567.5), ',.2f'), '1,234,567.50')
+        self.assertEqual(format(pmt.from_long(255), '#06x'), '0x00ff')
+        self.assertEqual(format(pmt.from_long(-5), '+d'), '-5')
+        self.assertEqual(format(pmt.from_long(5), '.2f'), '5.00')
+        self.assertEqual(format(pmt.from_long(5), '>4'), '   5')
+        self.assertEqual(format(pmt.from_uint64(2 ** 64 - 1), ','), '18,446,744,073,709,551,615')
+        self.assertEqual(format(pmt.from_complex(1, -2), '.1f'), '1.0-2.0j')
+        self.assertEqual(f'{pmt.from_double(2.5):08.3f}', '0002.500')
+        self.assertEqual('{:.2f} {:d}'.format(pmt.from_double(1.5), pmt.from_long(2)), '1.50 2')
+
+    def test_numbers_as_text(self):
+        # a spec that is for text formats what str() gives
+        self.assertEqual(format(pmt.from_double(915e6), '>12s'), '    9.15e+08')
+        self.assertEqual(format(pmt.from_long(7), '<3s'), '7  ')
+
+    def test_other_pmts_are_text(self):
+        self.assertEqual(format(pmt.intern('rx'), '>6'), '    rx')
+        self.assertEqual(format(pmt.intern('rx'), '*^6'), '**rx**')
+        self.assertEqual(format(pmt.intern('receive'), '.3'), 'rec')
+        self.assertEqual(format(pmt.PMT_T, '<4'), '#t  ')
+        self.assertEqual(format(pmt.PMT_NIL, '>4'), '  ()')
+        self.assertEqual(format(pmt.to_pmt([1, 2]), '<10'), '#(1 2)    ')
+        self.assertEqual(format(pmt.to_pmt({'a': 1}), '>12'), '   ((a . 1))')
+        self.assertEqual(format(pmt.init_u8vector(2, [1, 2]), '8'), '#[1 2]  ')
+
+    def test_bad_specs(self):
+        for p, spec in ((pmt.from_double(1.5), 'd'), (pmt.from_double(1.5), 'nope'),
+                        (pmt.from_long(1), '.2q'), (pmt.intern('rx'), '.2f'),
+                        (pmt.intern('rx'), 'd'), (pmt.PMT_T, 'd'), (pmt.to_pmt([1]), 'x'),
+                        (pmt.from_complex(1, 2), 'd')):
+            with self.assertRaises(ValueError, msg=(p, spec)):
+                format(p, spec)
+        # the error of the number, not that of its text
+        with self.assertRaisesRegex(ValueError, "float"):
+            format(pmt.from_double(1.5), 'd')
+
+
+class test_pretty(unittest.TestCase):
+
+    ZOO = [pmt.PMT_NIL, pmt.PMT_T, pmt.PMT_F, pmt.PMT_EOF, pmt.from_long(-3), pmt.from_uint64(5),
+           pmt.from_double(2.5), pmt.from_complex(1, -2), pmt.intern('a b'), pmt.intern(''),
+           pmt.make_tuple(), pmt.to_pmt((1, 'a', (2,))), pmt.to_pmt([]), pmt.to_pmt([1, [2, []]]),
+           pmt.to_pmt({'a': 1}), pmt.to_pmt({'a': {'b': {'c': [1, (2, 3)]}}, 5: None}),
+           pmt.cons(pmt.from_long(1), pmt.from_long(2)), pmt.make_list(1, 2, 3),
+           pmt.cons(pmt.from_long(1), pmt.cons(pmt.from_long(2), pmt.from_long(3))),
+           pmt.make_list(pmt.make_list(1, 2), pmt.cons(pmt.PMT_NIL, pmt.PMT_NIL)),
+           pmt.cons(pmt.PMT_EOF, pmt.PMT_EOF), pmt.make_list(pmt.PMT_EOF),
+           pmt.to_pmt({'k': pmt.make_list(1, 2), 'd': {}}), pmt.make_pdu({'seq': 1}, b'ab'),
+           pmt.init_u8vector(3, [1, 2, 3]), pmt.init_f32vector(2, [0.5, 1.5]),
+           pmt.init_c32vector(2, [1, 2j]), pmt.init_s16vector(0, []),
+           pmt.to_pmt([np.arange(3, dtype=np.int8), {'x': np.zeros(2, dtype=np.float64)}])]
+
+    def test_what_fits_is_as_str(self):
+        for p in self.ZOO:
+            self.assertEqual(p.pretty(width=10000, max_items=None), str(p))
+            self.assertEqual(p.pretty(width=10000, max_items=100), str(p))
+
+    def test_dict(self):
+        p = pmt.to_pmt({'b': {'y': 2, 'x': 'text'}, 'a': 1})
+        self.assertEqual(p.pretty(width=0), 'a: 1\nb:\n  x: text\n  y: 2')
+        self.assertEqual(p.pretty(width=0, indent=4), 'a: 1\nb:\n    x: text\n    y: 2')
+        self.assertEqual(p.pretty(width=0, indent=0), 'a: 1\nb:\nx: text\ny: 2')
+        # what fits stays in a line
+        self.assertEqual(p.pretty(width=25), 'a: 1\nb: ((x . text) (y . 2))')
+        self.assertEqual(p.pretty(), str(p))
+
+    def test_sequences(self):
+        v = pmt.to_pmt(list(range(12)))
+        self.assertEqual(v.pretty(width=20),
+                         'vector(12):\n  0 1 2 3 4 5 6 7 8\n  9 10 11')
+        self.assertEqual(pmt.to_pmt(tuple(range(12))).pretty(width=20),
+                         'tuple(12):\n  0 1 2 3 4 5 6 7 8\n  9 10 11')
+        self.assertEqual(pmt.make_list(*range(12)).pretty(width=20),
+                         'list(12):\n  0 1 2 3 4 5 6 7 8\n  9 10 11')
+        # an element that does not fit is taken apart after a dash
+        nested = pmt.to_pmt([1, {'key': 'a long value', 'k': 2}, 3, 4])
+        self.assertEqual(nested.pretty(width=16),
+                         'vector(4):\n  1\n  -\n    k: 2\n    key: a long value\n  3 4')
+        nested = pmt.to_pmt([[1, 2, 3, 4, 5, 6], [7]])
+        self.assertEqual(nested.pretty(width=10),
+                         'vector(2):\n  - vector(6):\n    1 2 3\n    4 5 6\n  #(7)')
+
+    def test_in_dicts(self):
+        p = pmt.to_pmt({'taps': list(range(12))})
+        self.assertEqual(p.pretty(width=20),
+                         'taps: vector(12):\n  0 1 2 3 4 5 6 7 8\n  9 10 11')
+
+    def test_uniform_vectors_are_cut_short(self):
+        u = pmt.init_u8vector(100, list(range(100)))
+        self.assertEqual(u.pretty(), '#[0 1 2 3 4 5 6 7 8 9 ... (90 more)]')
+        self.assertEqual(u.pretty(max_items=2), '#[0 1 ... (98 more)]')
+        self.assertEqual(u.pretty(max_items=0), '#[... (100 more)]')
+        self.assertEqual(u.pretty(max_items=100, width=1000), str(u))
+        self.assertEqual(u.pretty(max_items=None, width=0), str(u))
+        self.assertEqual(pmt.init_u8vector(10, list(range(10))).pretty(), '#[0 1 2 3 4 5 6 7 8 9]')
+        f = pmt.init_f32vector(3, [0.5, 1.5, 2.5])
+        self.assertEqual(f.pretty(max_items=1), str(pmt.init_f32vector(1, [0.5]))[:-1] + ' ... (2 more)]')
+        # also in other PMTs, and what is long is not taken apart
+        pdu = pmt.make_pdu({'seq': 1}, np.arange(1000, dtype=np.uint8))
+        self.assertEqual(pdu.pretty(max_items=3), '(((seq . 1)) . #[0 1 2 ... (997 more)])')
+        self.assertEqual(len(pmt.to_pmt({'data': u}).pretty(width=10).splitlines()), 1)
+
+    def test_what_is_not_taken_apart(self):
+        for p in (pmt.intern('x' * 200), pmt.cons(pmt.intern('x' * 100), pmt.intern('y' * 100)),
+                  pmt.from_long(12345678), pmt.PMT_NIL, pmt.PMT_EOF, pmt.make_tuple(),
+                  pmt.to_pmt([])):
+            self.assertEqual(p.pretty(width=5), str(p))
+
+    def test_long_and_deep(self):
+        long_list = pmt.make_list(*range(5000))
+        self.assertEqual(len(long_list.pretty().splitlines()) > 100, True)
+        self.assertEqual(long_list.pretty().split()[-1], '4999')
+        deep = pmt.from_long(0)
+        for i in range(200):
+            deep = pmt.to_pmt({'k': deep, 'pad': 'x' * 20})
+        self.assertEqual(deep.pretty().splitlines()[-1].strip(), 'k: 0')
+
+    def test_arguments(self):
+        p = pmt.to_pmt({'a': 1})
+        with self.assertRaises(ValueError):
+            p.pretty(indent=-1)
+        with self.assertRaises(ValueError):
+            p.pretty(max_items=-1)
+        with self.assertRaises((TypeError, ValueError)):
+            p.pretty(width='wide')
+        self.assertEqual(p.pretty(2, 80, 10), p.pretty(indent=2, width=80, max_items=10))
+
+    def test_str_and_repr_are_unchanged(self):
+        u = pmt.init_u8vector(100, list(range(100)))
+        self.assertEqual(len(str(u).split()), 100)
+        self.assertEqual(repr(u), str(u))
+
+
 class test_serialization(unittest.TestCase):
 
     def samples(self):

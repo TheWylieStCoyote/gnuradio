@@ -34,7 +34,7 @@ class test_pmt_examples(unittest.TestCase):
                       "Classes that convert themselves",
                       "Python values as function arguments",
                       "Dicts as mappings", "Dict and list helpers",
-                      "Vectors, tuples and uniform vectors as sequences", "Numbers",
+                      "Vectors, tuples and uniform vectors as sequences", "Numbers", "Formatting",
                       "numpy arrays", "Serialization", "JSON", "Introspection", "Exceptions", "match statements",
                       "Dataclasses", "TypedDict and NamedTuple", "PDUs", "Stream tags and block methods",
                       "What stays as it was"):

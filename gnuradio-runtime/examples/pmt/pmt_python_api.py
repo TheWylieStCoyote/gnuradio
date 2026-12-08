@@ -307,6 +307,28 @@ def numbers():
     show("[10, 20, 30][int(pmt.from_long(1))]", [10, 20, 30][int(pmt.from_long(1))])
 
 
+def formatting():
+    section("Formatting")
+    # In a format spec, a number PMT is the number it holds
+    freq = pmt.from_double(915.123456e6)
+    show("f'{freq}'", f'{freq}')
+    show("f'{freq:.1f}'", f'{freq:.1f}')
+    show("f'{freq / 1e6:.3f} MHz'", f'{float(freq) / 1e6:.3f} MHz')
+    show("f'{pmt.from_long(255):#06x}'", f'{pmt.from_long(255):#06x}')
+    # ... and any other PMT its text
+    show("f'[{pmt.intern(\"rx\"):>6}]'", f'[{pmt.intern("rx"):>6}]')
+    show_error("f'{pmt.intern(\"rx\"):.1f}'", lambda: f'{pmt.intern("rx"):.1f}')
+
+    # pretty() takes apart what does not fit into a line, and cuts uniform
+    # vectors short
+    msg = pmt.to_pmt({'radio': {'name': 'rx', 'gains': [10, 2.5], 'rx_time': (1700000000, 0.25)},
+                      'taps': list(range(40)),
+                      'samples': np.arange(4096, dtype=np.complex64)})
+    show("len(str(msg))", len(str(msg)))
+    print(msg.pretty())
+    print(msg.pretty(width=40, max_items=3, indent=4))
+
+
 def numpy_arrays():
     section("numpy arrays")
     samples = pmt.from_numpy(np.array([1, 2, 3], dtype=np.float32))
@@ -643,6 +665,7 @@ def main():
     dict_and_list_helpers()
     sequence_access()
     numbers()
+    formatting()
     numpy_arrays()
     serialization()
     json_text()
