@@ -153,6 +153,32 @@ def dict_access():
     show("len(msg), len(longer)", (len(msg), len(longer)))
 
 
+def dict_and_list_helpers():
+    section("Dict and list helpers")
+    # Dicts are immutable: these return a new dict
+    d = pmt.make_dict(freq=915e6, gain=10)
+    show("make_dict(freq=915e6, gain=10)", d)
+    show("make_dict({'a': 1}, b=2)", pmt.make_dict({'a': 1}, b=2))
+    show("d.set('name', 'rx')", d.set('name', 'rx'))
+    show("d.set('gain', 20)", d.set('gain', 20))
+    show("d.without('gain')", d.without('gain'))
+    show("d.merged({'gain': 20}, rate=1e6)", d.merged({'gain': 20}, rate=1e6))
+    show("d, as it was", d)
+
+    # Lists are chains of pairs that end in the null PMT
+    lst = pmt.make_list(1, 'two', 3.0)
+    show("make_list(1, 'two', 3.0)", lst)
+    show("lst.to_list()", lst.to_list())
+    show("[e.value for e in lst.to_list()]", [e.value for e in lst.to_list()])
+    show("lst.to_python(), for comparison", lst.to_python())
+    show("lst.car", lst.car)
+    show("lst.cdr", lst.cdr)
+    pair = pmt.cons('a', 1)
+    show("pair.car, pair.cdr", (pair.car, pair.cdr))
+    show("hasattr(pmt.from_long(1), 'car')", hasattr(pmt.from_long(1), 'car'))
+    show_error("pmt.cons('a', 1).to_list()", lambda: pmt.cons('a', 1).to_list())
+
+
 def sequence_access():
     section("Vectors, tuples and uniform vectors as sequences")
     vector = pmt.to_pmt([1, 'two', 3.0])
@@ -429,6 +455,7 @@ def main():
     more_inputs()
     function_arguments()
     dict_access()
+    dict_and_list_helpers()
     sequence_access()
     numbers()
     numpy_arrays()

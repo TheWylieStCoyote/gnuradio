@@ -112,6 +112,7 @@ from .pmt_functions import (
 from . import pmt_extensions
 from .pmt_extensions import from_bytes
 from .pmt_extensions import from_numpy, to_numpy
+from .pmt_extensions import make_dict, make_list
 
 # Mapping between dataclasses and dict PMTs (see pmt_dataclass.py)
 from .pmt_dataclass import from_dataclass, DataclassError
@@ -176,6 +177,8 @@ __all__ = [
     # conversion from and to Python objects
     'to_python', 'to_pmt', 'to_pair', 'from_bytes', 'from_numpy',
     'to_numpy', 'from_dataclass', 'DataclassError',
+    # lists
+    'make_list',
     # PDUs
     'make_pdu', 'split_pdu', 'pdu_with_meta', 'pdu_without_meta',
     'pdu_with_data',

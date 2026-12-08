@@ -412,6 +412,229 @@ def _get(self, key, default=None):
 
 
 # ---------------------------------------------------------------------------
+# Dict and list helpers
+#
+# Dict PMTs are immutable: set(), without() and merged() return a new dict
+# and leave the one they are called on as it is. Lists are chains of pairs
+# that end in the null PMT.
+# ---------------------------------------------------------------------------
+
+def _argument_to_pmt(value, what):
+    """ A PMT for a key, value or item given to one of the helpers """
+    if isinstance(value, pmt_base):
+        return value
+    if value is None:
+        # as for the functions of the library, see pmt_functions.py
+        raise TypeError("%s: None is not a PMT; use pmt.PMT_NIL for the null PMT" % what)
+    from .pmt_to_python import python_to_pmt
+    return python_to_pmt(value)
+
+
+def _add_items(d, items, what):
+    """ The dict PMT d with the items of a dict PMT or a Python mapping added """
+    import collections.abc
+    if isinstance(items, pmt_base):
+        if not pmt.is_dict(items):
+            raise TypeError("%s needs a dict, not a PMT %s" % (what, _type_name(items)))
+        return pmt.dict_update(d, items)
+    if not isinstance(items, collections.abc.Mapping):
+        raise TypeError("%s needs a dict, not %s" % (what, type(items).__name__))
+    from .pmt_to_python import python_to_pmt
+    for key, value in items.items():
+        d = pmt.dict_add(d, python_to_pmt(key), python_to_pmt(value))
+    return d
+
+
+def _add_keywords(d, items):
+    from .pmt_to_python import python_to_pmt
+    for key, value in items.items():
+        d = pmt.dict_add(d, pmt.intern(key), python_to_pmt(value))
+    return d
+
+
+def make_dict(items=None, **more_items):
+    """
+    A dict PMT. Without arguments it is the empty dict, as it always was.
+    The items can be given as a Python dict (or other mapping, or a dict
+    PMT), as keyword arguments, whose names become symbols, or both. Keys
+    and values are converted as ``pmt.to_pmt()`` does.
+
+        >>> pmt.make_dict()
+        ()
+        >>> pmt.make_dict({'freq': 915e6})
+        ((freq . 9.15e+08))
+        >>> pmt.make_dict(freq=915e6, gains=[10, 2.5])
+        ((gains . #(10 2.5)) (freq . 9.15e+08))
+        >>> pmt.make_dict({1: 'one'}, name='rx')
+        ((name . rx) (1 . one))
+
+    Raises a TypeError if items is not a dict.
+    """
+    d = pmt.make_dict()
+    if items is not None:
+        d = _add_items(d, items, "make_dict()")
+    return _add_keywords(d, more_items)
+
+
+def make_list(*items):
+    """
+    A list PMT of the given items, which are converted as ``pmt.to_pmt()``
+    does; the null PMT if there are none. In contrast to ``pmt.list1()`` to
+    ``pmt.list6()``, it takes any number of items.
+
+        >>> pmt.make_list(1, 'two', 3.0)
+        (1 two 3)
+        >>> pmt.make_list(*range(8))
+        (0 1 2 3 4 5 6 7)
+        >>> pmt.is_null(pmt.make_list())
+        True
+
+    A list is a chain of pairs, not a vector: ``pmt.to_pmt([1, 2])`` makes a
+    vector. Read a list with ``p.to_list()``, ``pmt.nth()`` or ``p.car``
+    and ``p.cdr``.
+    """
+    result = pmt.get_PMT_NIL()
+    for item in reversed([_argument_to_pmt(item, "make_list()") for item in items]):
+        result = pmt.cons(item, result)
+    return result
+
+
+@_method
+def _set(self, key, value):
+    """
+    A dict PMT like this one, with the item added, or the value replaced if
+    the key is there already. This dict is left as it is. Key and value
+    may be PMTs or Python values. Same as ``pmt.dict_add(d, key, value)``.
+
+        >>> d = pmt.make_dict(freq=915e6)
+        >>> d.set('gain', 10)
+        ((gain . 10) (freq . 9.15e+08))
+        >>> d.set('freq', 433e6)
+        ((freq . 4.33e+08))
+        >>> d
+        ((freq . 9.15e+08))
+
+    Raises a TypeError for a PMT that is not a dict, and for None as key or
+    value (use ``pmt.PMT_NIL``).
+    """
+    _require_mapping(self, 'set')
+    return pmt.dict_add(self, _argument_to_pmt(key, "set()"), _argument_to_pmt(value, "set()"))
+
+
+@_method
+def _without(self, *keys):
+    """
+    A dict PMT like this one, without the items of the given keys. Keys the
+    dict does not have are ignored. This dict is left as it is. Same as
+    ``pmt.dict_delete(d, key)`` for every key.
+
+        >>> d = pmt.make_dict(freq=915e6, gain=10, name='rx')
+        >>> d.without('gain', 'name', 'no_such_key')
+        ((freq . 9.15e+08))
+
+    Raises a TypeError for a PMT that is not a dict.
+    """
+    _require_mapping(self, 'without')
+    result = self
+    for key in keys:
+        result = pmt.dict_delete(result, _argument_to_pmt(key, "without()"))
+    return result
+
+
+@_method
+def _merged(self, items=None, **more_items):
+    """
+    A dict PMT like this one, with items added, or replaced where the key
+    is there already. The items are given as a dict PMT, a Python dict (or
+    other mapping), keyword arguments, or both. This dict is left as it is.
+    Like ``pmt.dict_update(d, other)``.
+
+        >>> d = pmt.make_dict(freq=915e6, gain=10)
+        >>> d.merged({'gain': 20}, name='rx')
+        ((name . rx) (gain . 20) (freq . 9.15e+08))
+        >>> d.merged(pmt.make_dict(rate=1e6))['rate']
+        1e+06
+
+    Raises a TypeError for a PMT that is not a dict, and if items is not one.
+    """
+    _require_mapping(self, 'merged')
+    result = self
+    if items is not None:
+        result = _add_items(result, items, "merged()")
+    return _add_keywords(result, more_items)
+
+
+@_method
+def _to_list(self):
+    """
+    The elements of a list, vector or tuple PMT, as a Python list of PMTs.
+
+        >>> pmt.make_list(1, 'two', 3.0).to_list()
+        [1, two, 3]
+        >>> [e.to_python() for e in pmt.list2(pmt.intern('a'), pmt.from_long(1)).to_list()]
+        ['a', 1]
+        >>> pmt.PMT_NIL.to_list()
+        []
+
+    ``p.to_python()`` can't tell a list from pairs, and gives nested tuples
+    like ``(1, ('two', (3.0, None)))`` for it. As a dict PMT is a list of
+    its items, this gives the (key . value) pairs for one.
+
+    Raises a TypeError for other PMTs, also for a chain of pairs that does
+    not end in the null PMT, like ``pmt.cons(a, b)``.
+    """
+    if pmt.is_vector(self) or pmt.is_tuple(self):
+        return list(self)
+    elements = []
+    p = self
+    while pmt.is_pair(p):
+        elements.append(pmt.car(p))
+        p = pmt.cdr(p)
+    if not pmt.is_null(p):
+        raise TypeError("PMT %s is not a list" % _type_name(self))
+    return elements
+
+
+# p.car and p.cdr are properties, as p.dtype is: for a PMT that is not a pair
+# they raise an AttributeError, so that hasattr() tells.
+def _car(self):
+    """
+    The first element of a pair PMT; the first element of a list. Same as
+    ``pmt.car(p)``, but other PMTs have no car: reading it raises an
+    AttributeError.
+
+        >>> p = pmt.cons(pmt.intern('a'), pmt.from_long(1))
+        >>> p.car, p.cdr
+        (a, 1)
+        >>> pmt.make_list(1, 2, 3).car
+        1
+    """
+    if not pmt.is_pair(self):
+        raise AttributeError("PMT %s is not a pair, it has no car" % _type_name(self))
+    return pmt.car(self)
+
+
+def _cdr(self):
+    """
+    The second element of a pair PMT; the rest of a list. Same as
+    ``pmt.cdr(p)``, but other PMTs have no cdr: reading it raises an
+    AttributeError.
+
+        >>> pmt.make_list(1, 2, 3).cdr
+        (2 3)
+        >>> hasattr(pmt.from_long(1), 'cdr')
+        False
+    """
+    if not pmt.is_pair(self):
+        raise AttributeError("PMT %s is not a pair, it has no cdr" % _type_name(self))
+    return pmt.cdr(self)
+
+
+pmt_base.car = property(_car)
+pmt_base.cdr = property(_cdr)
+
+
+# ---------------------------------------------------------------------------
 # Serialization
 # ---------------------------------------------------------------------------
 
@@ -941,6 +1164,9 @@ Besides the type checks, a PMT has
 - ``len(p)``, ``p[key]``, ``key in p`` and iteration for dicts, vectors,
   tuples and uniform vectors, and ``keys()``, ``values()``, ``items()`` and
   ``get()`` for dicts,
+- ``set()``, ``without()`` and ``merged()`` for dicts, which return a new
+  dict, as dicts are immutable,
+- ``to_list()``, ``car`` and ``cdr`` for lists and pairs,
 - ``view()``, ``to_numpy()`` and ``dtype`` for uniform vectors,
 - ``pdu_meta`` and ``pdu_data`` for PDUs,
 - ``to_bytes()`` and support for pickle and copy,
