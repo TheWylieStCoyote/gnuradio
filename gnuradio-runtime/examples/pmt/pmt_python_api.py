@@ -19,6 +19,8 @@ which keeps working as before.
 import array
 import collections
 import copy
+import datetime
+import enum
 import pickle
 import sys
 from dataclasses import dataclass, field
@@ -97,6 +99,41 @@ def more_inputs():
     show("to_pmt(x * 2 for x in ...)", pmt.to_pmt(x * 2 for x in range(3)))
     show("to_pmt({'a': 1}.keys())", pmt.to_pmt({'a': 1}.keys()))
     show("to_pmt(OrderedDict(a=1))", pmt.to_pmt(collections.OrderedDict(a=1)))
+
+
+class Tune:
+    """ A class that says how its instances become PMTs """
+
+    def __init__(self, freq, gain):
+        self.freq, self.gain = freq, gain
+
+    def __pmt__(self):
+        return {'freq': self.freq, 'gain': self.gain}
+
+
+def own_classes():
+    section("Classes that convert themselves")
+    # to_pmt() calls the __pmt__() method of an object, wherever it occurs
+    show("to_pmt(Tune(915e6, 10))", pmt.to_pmt(Tune(915e6, 10)))
+    show("to_pmt({'now': Tune(...)})", pmt.to_pmt({'now': Tune(915e6, 10)}))
+    show("dict_add(d, 'tune', Tune(...))", pmt.dict_add(pmt.make_dict(), 'tune', Tune(1e6, 0)))
+
+    # A converter is registered for classes that can't be given the method
+    show_error("to_pmt(datetime.date(...))", lambda: pmt.to_pmt(datetime.date(2026, 5, 17)))
+    pmt.register_converter(datetime.date, lambda d: d.isoformat())
+    show("... with a converter", pmt.to_pmt(datetime.date(2026, 5, 17)))
+    pmt.unregister_converter(datetime.date)
+
+    # As a decorator; this one makes every enum member its name
+    @pmt.register_converter(enum.Enum)
+    def member_name(member):
+        return member.name
+
+    class Mode(enum.Enum):
+        RX = 1
+        TX = 2
+    show("to_pmt([Mode.RX, Mode.TX])", pmt.to_pmt([Mode.RX, Mode.TX]))
+    pmt.unregister_converter(enum.Enum)
 
 
 def function_arguments():
@@ -538,6 +575,7 @@ def unchanged():
 def main():
     conversion()
     more_inputs()
+    own_classes()
     function_arguments()
     dict_access()
     dict_and_list_helpers()

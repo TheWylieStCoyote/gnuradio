@@ -100,6 +100,7 @@ PMT_EOF = get_PMT_EOF()
 from .pmt_to_python import pmt_to_python as to_python
 from .pmt_to_python import python_to_pmt as to_pmt
 from .pmt_to_python import python_to_pair as to_pair
+from .pmt_to_python import register_converter, unregister_converter
 
 # Functions of the library that also take Python values (see pmt_functions.py)
 from .pmt_functions import (
@@ -179,6 +180,7 @@ __all__ = [
     'PMT_NIL', 'PMT_T', 'PMT_F', 'PMT_EOF',
     # conversion from and to Python objects
     'to_python', 'to_pmt', 'to_pair', 'from_bytes', 'from_numpy',
+    'register_converter', 'unregister_converter',
     'to_numpy', 'from_dataclass', 'DataclassError', 'from_json',
     # lists
     'make_list',

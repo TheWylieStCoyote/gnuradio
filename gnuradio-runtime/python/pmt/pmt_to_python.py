@@ -330,6 +330,86 @@ def pmt_to_python(p):
 # to detect self-referential containers.
 _active = threading.local()
 
+# Types python_to_pmt() converts by itself, and for which it neither looks
+# for a __pmt__ method nor for a registered converter. (Their subclasses are
+# looked at for both.)
+_plain_types = frozenset((type(None), bool, str, int, float, complex, tuple, list, dict,
+                          numpy.ndarray, bytes, bytearray))
+
+# type -> function making a PMT, or what python_to_pmt() makes one of, of an
+# instance; see register_converter()
+_converters = {}
+
+
+def register_converter(cls, function=None):
+    """
+    Have ``pmt.to_pmt()`` convert the instances of a class, and of its
+    subclasses, with a function. This is for classes that can't be given a
+    ``__pmt__()`` method, like those of the standard library:
+
+        >>> import datetime
+        >>> pmt.register_converter(datetime.date, lambda d: d.isoformat())
+        >>> pmt.to_pmt({'day': datetime.date(2026, 5, 17)})
+        ((day . 2026-05-17))
+        >>> pmt.unregister_converter(datetime.date)
+
+    The function is given the instance, and returns a PMT or any Python
+    value ``pmt.to_pmt()`` converts. Without the function, this is a
+    decorator for it:
+
+        >>> import fractions
+        >>> @pmt.register_converter(fractions.Fraction)
+        ... def fraction_to_pmt(f):
+        ...     return (f.numerator, f.denominator)
+        >>> pmt.to_pmt(fractions.Fraction(3, 4))
+        {3 4}
+        >>> pmt.unregister_converter(fractions.Fraction)
+
+    For an instance of several registered classes, the converter of the one
+    that comes first in the order its methods are looked up in is used. A
+    ``__pmt__()`` method takes precedence over a converter.
+
+    The types ``pmt.to_pmt()`` converts by itself when a value is exactly of
+    that type (None, bool, str, int, float, complex, tuple, list, dict,
+    numpy.ndarray, bytes, bytearray) can't be registered: a ValueError is
+    raised. Their subclasses can. Conversion from PMTs is not affected: a PMT
+    does not tell what it was made from.
+    """
+    if function is None:
+        def decorator(function):
+            register_converter(cls, function)
+            return function
+        return decorator
+    if not isinstance(cls, type):
+        raise TypeError("a converter is registered for a class, not for %r" % (cls,))
+    if not callable(function):
+        raise TypeError("the converter of %s has to be callable, %r is not" % (
+            cls.__name__, function))
+    if cls in _plain_types or cls is object or issubclass(cls, pmt.pmt_base):
+        raise ValueError("no converter can be registered for %s" % cls.__name__)
+    _converters[cls] = function
+
+
+def unregister_converter(cls):
+    """
+    Remove the converter registered for a class with
+    ``pmt.register_converter()``. Raises a KeyError if there is none.
+    """
+    del _converters[cls]
+
+
+def _converter(cls):
+    """ What makes a PMT of an instance of cls and its name, if anything does """
+    hook = getattr(cls, '__pmt__', None)
+    if hook is not None:
+        return hook, '%s.__pmt__()' % cls.__name__
+    if _converters:
+        for base in cls.__mro__:
+            function = _converters.get(base)
+            if function is not None:
+                return function, 'the converter of %s' % base.__name__
+    return None, None
+
 
 def python_to_pmt(p):
     """
@@ -372,6 +452,21 @@ def python_to_pmt(p):
         >>> pmt.to_pmt({'n': pmt.from_uint64(3), 'on': True})
         ((on . #t) (n . 3))
 
+    Objects of other classes are converted if the class says how, with a
+    ``__pmt__()`` method that returns a PMT or any value from the table:
+
+        >>> class Tune:
+        ...     def __init__(self, freq, gain):
+        ...         self.freq, self.gain = freq, gain
+        ...     def __pmt__(self):
+        ...         return {'freq': self.freq, 'gain': self.gain}
+        >>> pmt.to_pmt([Tune(915e6, 10)])
+        #(((gain . 10) (freq . 9.15e+08)))
+
+    The method is also used for subclasses of the types in the table, an
+    enum.IntEnum say, in place of what the table says. For classes that
+    can't be given the method, see ``pmt.register_converter()``.
+
     Some values don't come back from ``pmt.to_python()`` as they went in.
     An empty dict gives the null PMT, which converts to None. Arrays of more
     than one dimension are flattened, as uniform vectors have one dimension
@@ -387,6 +482,20 @@ def python_to_pmt(p):
     # in Python containers.
     if isinstance(p, pmt.pmt_base):
         return p
+    cls = type(p)
+    if cls not in _plain_types:
+        convert, name = _converter(cls)
+        if convert is not None:
+            ids = _active.__dict__.setdefault('ids', set())
+            if id(p) in ids:
+                raise ValueError("can't convert %s to pmt: %s gives the object itself" % (
+                    cls.__name__, name))
+            ids.add(id(p))
+            try:
+                # what it returns may be a PMT, or what makes one
+                return python_to_pmt(convert(p))
+            finally:
+                ids.discard(id(p))
     if isinstance(p, _container_types):
         ids = _active.__dict__.setdefault('ids', set())
         if id(p) in ids:
