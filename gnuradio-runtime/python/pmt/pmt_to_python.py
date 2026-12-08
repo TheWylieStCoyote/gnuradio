@@ -5,6 +5,22 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
 
+"""
+Conversion between Python objects and PMTs.
+
+The two functions that matter are available from the package, as
+``pmt.to_pmt()`` (``python_to_pmt`` here) and ``pmt.to_python()``
+(``pmt_to_python`` here):
+
+    >>> p = pmt.to_pmt({'freq': 915e6})
+    >>> p
+    ((freq . 9.15e+08))
+    >>> pmt.to_python(p)
+    {'freq': 915000000.0}
+
+The other functions convert one kind of object each, and are what the two
+are made of.
+"""
 
 from . import pmt_python as pmt
 import array
@@ -23,6 +39,7 @@ PMT_NIL = pmt.get_PMT_NIL()
 
 
 def pmt_to_tuple(p):
+    """ A tuple PMT as a Python tuple, its elements converted with pmt_to_python() """
     elems = list()
     for i in range(pmt.length(p)):
         elem = pmt.tuple_ref(p, i)
@@ -31,11 +48,16 @@ def pmt_to_tuple(p):
 
 
 def pmt_from_tuple(p):
+    """
+    A tuple PMT from a Python tuple (or other sequence), its elements
+    converted with python_to_pmt().
+    """
     args = list(map(python_to_pmt, p))
     return pmt.make_tuple(*args)
 
 
 def pmt_to_vector(p):
+    """ A vector PMT as a Python list, its elements converted with pmt_to_python() """
     v = list()
     for i in range(pmt.length(p)):
         elem = pmt.vector_ref(p, i)
@@ -44,6 +66,10 @@ def pmt_to_vector(p):
 
 
 def pmt_from_vector(p):
+    """
+    A vector PMT from a Python list (or other sequence), its elements
+    converted with python_to_pmt().
+    """
     v = pmt.make_vector(len(p), PMT_NIL)
     for i, elem in enumerate(p):
         pmt.vector_set(v, i, python_to_pmt(elem))
@@ -51,6 +77,11 @@ def pmt_from_vector(p):
 
 
 def pmt_to_dict(p):
+    """
+    A dict PMT as a Python dict, keys and values converted with
+    pmt_to_python(). Raises a TypeError for a key that converts to something
+    unhashable, like a vector.
+    """
     d = dict()
     items = pmt.dict_items(p)
     for i in range(pmt.length(items)):
@@ -62,6 +93,11 @@ def pmt_to_dict(p):
 
 
 def pmt_from_dict(p):
+    """
+    A dict PMT from a Python dict (or other mapping), keys and values
+    converted with python_to_pmt(). An empty dict gives the null PMT, which
+    is the empty dict PMT.
+    """
     d = pmt.make_dict()
     for k, v in list(p.items()):
         # dict is immutable -> therefore pmt_dict_add returns the new dict
@@ -97,6 +133,17 @@ _block_copy_checks = dict(
 
 
 def numpy_to_uvector(numpy_array):
+    """
+    A uniform vector PMT with a copy of the elements of a numpy array, of the
+    type matching its dtype (uint8 -> u8vector, complex64 -> c32vector, ...).
+    Uniform vectors have one dimension: other arrays are flattened.
+
+    Raises a ValueError for a dtype no uniform vector type matches, like
+    bool or float16.
+
+        >>> numpy_to_uvector(numpy.array([[1, 2], [3, 4]], dtype=numpy.int16))
+        #[1 2 3 4]
+    """
     if not numpy_array.dtype.isnative:
         # uniform vectors are in the byte order of the machine
         numpy_array = numpy_array.astype(numpy_array.dtype.newbyteorder('='))
@@ -113,6 +160,12 @@ def numpy_to_uvector(numpy_array):
 
 
 def uvector_to_numpy(uvector):
+    """
+    A uniform vector PMT as a new numpy array of the matching dtype.
+
+        >>> uvector_to_numpy(pmt.init_f32vector(2, [0.5, 1.5]))
+        array([0.5, 1.5], dtype=float32)
+    """
     match = None
     for test_func in list(uvector_mappings.keys()):
         if test_func(uvector):
@@ -138,7 +191,15 @@ _LONG_MIN = -_LONG_MAX - 1
 
 
 def pmt_from_int(x):
-    """ An integer PMT, or a uint64 PMT if the value only fits into that """
+    """
+    An integer PMT, or a uint64 PMT if the value only fits into that. Raises
+    an IntegerRangeError if it fits into neither.
+
+        >>> pmt_from_int(-5).is_integer()
+        True
+        >>> pmt_from_int(2**64 - 1).is_uint64()
+        True
+    """
     x = int(x)
     if _LONG_MIN <= x <= _LONG_MAX:
         return pmt.from_long(x)
@@ -148,7 +209,14 @@ def pmt_from_int(x):
 
 
 def pmt_from_buffer(p):
-    """ A uniform vector PMT with a copy of the data of a buffer object """
+    """
+    A uniform vector PMT with a copy of the data of a buffer object: a
+    u8vector for bytes and bytearray, and of the type matching the item type
+    for memoryview and array.array.
+
+        >>> pmt_from_buffer(b'abc')
+        #[97 98 99]
+    """
     if isinstance(p, (bytes, bytearray)):
         return numpy_to_uvector(numpy.frombuffer(p, dtype=numpy.uint8))
     # memoryview and array.array have an item type of their own
@@ -191,6 +259,50 @@ type_mappings = (  # python type, check pmt type, to python, from python
 
 
 def pmt_to_python(p):
+    """
+    Convert a PMT, with everything nested in it, to Python objects.
+    Available as ``pmt.to_python(p)``, ``p.to_python()`` and ``p.value``.
+
+    ==========================  ==========================================
+    PMT                         Python
+    ==========================  ==========================================
+    null                        None
+    bool                        bool
+    symbol                      str
+    integer, uint64             int
+    real                        float
+    complex                     complex
+    tuple                       tuple
+    vector                      list
+    dict                        dict
+    pair                        tuple of two: (car, cdr)
+    uniform vector              numpy.ndarray of the matching dtype
+    ==========================  ==========================================
+
+        >>> pmt.to_python(pmt.from_long(7))
+        7
+        >>> pmt.to_python(pmt.intern("rx"))
+        'rx'
+        >>> pmt.to_python(pmt.to_pmt({'gains': [10, 2.5]}))
+        {'gains': [10, 2.5]}
+        >>> pmt.to_python(pmt.init_u8vector(3, [1, 2, 3]))
+        array([1, 2, 3], dtype=uint8)
+
+    The null PMT is also the empty dict and the empty list, all three
+    convert to None. A list, being a chain of pairs, converts to nested
+    tuples:
+
+        >>> pmt.to_python(pmt.make_dict()) is None
+        True
+        >>> pmt.to_python(pmt.list2(pmt.from_long(1), pmt.from_long(2)))
+        (1, (2, None))
+
+    A dict with a key that can't be the key of a Python dict, like a vector,
+    converts as the list of pairs it is made of, to nested tuples.
+
+    Raises a ValueError for a PMT that has no Python counterpart, which is
+    one that holds a C++ object (``p.is_any()``).
+    """
     for python_type, pmt_check, to_python, from_python in type_mappings:
         if pmt_check(p):
             try:
@@ -208,6 +320,57 @@ _active = threading.local()
 
 
 def python_to_pmt(p):
+    """
+    Convert a Python object, with everything nested in it, to a PMT.
+    Available as ``pmt.to_pmt(p)``.
+
+    ==============================  ======================================
+    Python                          PMT
+    ==============================  ======================================
+    None                            null (``pmt.PMT_NIL``)
+    bool, numpy.bool_               bool
+    str                             symbol
+    int, numpy integers             integer; uint64 if too large for that
+    float, numpy floats             real
+    complex, numpy complex          complex
+    tuple                           tuple
+    list, set, frozenset, range,    vector
+    deque, generator, dict views
+    dict, other mappings            dict
+    numpy.ndarray                   uniform vector matching the dtype
+    bytes, bytearray                u8vector
+    memoryview, array.array         uniform vector matching the item type
+    a PMT                           that PMT, as it is
+    ==============================  ======================================
+
+        >>> pmt.to_pmt(7)
+        7
+        >>> pmt.to_pmt("rx")
+        rx
+        >>> pmt.to_pmt((1, 2.5, 'a'))
+        {1 2.5 a}
+        >>> pmt.to_pmt({'gains': [10, 2.5]})
+        ((gains . #(10 2.5)))
+        >>> pmt.to_pmt(numpy.array([1, 2, 3], dtype=numpy.uint8))
+        #[1 2 3]
+
+    As PMTs are passed through, values that are PMTs already can be mixed
+    with ones that are not:
+
+        >>> pmt.to_pmt({'n': pmt.from_uint64(3), 'on': True})
+        ((on . #t) (n . 3))
+
+    Some values don't come back from ``pmt.to_python()`` as they went in.
+    An empty dict gives the null PMT, which converts to None. Arrays of more
+    than one dimension are flattened, as uniform vectors have one dimension
+    only. Sets, ranges and the like come back as lists, bytes as an array of
+    uint8.
+
+    Raises a ValueError for an object of any other type, for an array of a
+    dtype without a uniform vector type (bool, float16, ...) and for a
+    container that contains itself. An int that fits neither a long nor a
+    uint64 raises an IntegerRangeError, which is an OverflowError.
+    """
     # PMTs are passed through, so already-converted values can be nested
     # in Python containers.
     if isinstance(p, pmt.pmt_base):
@@ -239,5 +402,11 @@ def _python_to_pmt(p):
 
 
 def python_to_pair(first, second):
-    """ Constructs PMT pair from two python elements """
+    """
+    A pair PMT from two Python objects, each converted with python_to_pmt().
+    Available as ``pmt.to_pair(first, second)``.
+
+        >>> pmt.to_pair('freq', 915e6)
+        (freq . 9.15e+08)
+    """
     return pmt.cons(python_to_pmt(first), python_to_pmt(second))

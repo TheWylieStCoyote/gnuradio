@@ -25,6 +25,45 @@ more flexible.
 The PMT library supports the following major types:
 bool, symbol (string), integer, real, complex, null, pair, list,
 vector, dict, uniform_vector, any (std::any cast)
+
+In Python, PMTs are made from Python objects with to_pmt() and turned back
+into them with to_python():
+
+    >>> import pmt
+    >>> msg = pmt.to_pmt({'freq': 915e6, 'gains': [10, 2.5]})
+    >>> msg
+    ((gains . #(10 2.5)) (freq . 9.15e+08))
+    >>> pmt.to_python(msg) == {'freq': 915e6, 'gains': [10, 2.5]}
+    True
+
+A PMT of one type is made with the function for that type, and read with
+its counterpart:
+
+    >>> pmt.to_long(pmt.from_long(7))
+    7
+    >>> pmt.symbol_to_string(pmt.intern("rx"))
+    'rx'
+
+Dicts, vectors, tuples and uniform vectors can be used much like the Python
+containers; dicts are immutable, dict_add() returns a new one:
+
+    >>> float(msg['freq'])
+    915000000.0
+    >>> 'gains' in msg, len(msg)
+    (True, 2)
+    >>> pmt.dict_add(msg, pmt.intern('name'), pmt.intern('rx'))['name']
+    rx
+
+PMTs are compared with equal(); "==" tells whether two are the same object:
+
+    >>> pmt.equal(pmt.from_long(7), pmt.from_long(7))
+    True
+    >>> pmt.from_long(7) == pmt.from_long(7)
+    False
+
+See help(pmt.pmt_base) for the methods of PMT objects, help(pmt.to_pmt) and
+help(pmt.to_python) for the conversions, and help(pmt.make_pdu) for PDUs. The
+program gnuradio-runtime/examples/pmt/pmt_python_api.py shows all of it.
 '''
 
 

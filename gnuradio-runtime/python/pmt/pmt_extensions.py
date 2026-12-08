@@ -15,6 +15,20 @@ module adds methods to that class. Everything here is additive: the
 functional API (``pmt.to_long(p)``, ``pmt.dict_ref(d, k, default)``, ...) is
 untouched, and identity comparison, hashing, truthiness and ``repr()`` of PMT
 objects keep working as they always did.
+
+    >>> p = pmt.to_pmt({'freq': 915e6, 'gains': [10, 2.5]})
+    >>> p.type_name()
+    'dict'
+    >>> len(p), 'freq' in p
+    (2, True)
+    >>> p['gains'][1]
+    2.5
+    >>> float(p['freq'])
+    915000000.0
+    >>> p['gains'].to_python()
+    [10, 2.5]
+    >>> pmt.from_bytes(p.to_bytes())['gains']
+    #(10 2.5)
 """
 
 from . import pmt_python as pmt
@@ -49,6 +63,11 @@ def _to_python(self):
     Convert this PMT, including everything nested in it, to plain Python
     objects (dict, list, tuple, str, int, float, complex, bool, None), with
     uniform vectors becoming numpy arrays. Same as ``pmt.to_python(p)``.
+
+        >>> pmt.to_pmt({'gains': [10, 2.5]}).to_python()
+        {'gains': [10, 2.5]}
+        >>> pmt.intern("rx").to_python()
+        'rx'
     """
     return pmt_to_python(self)
 
@@ -158,6 +177,17 @@ _missing = pmt.cons(pmt.get_PMT_NIL(), pmt.get_PMT_NIL())
 
 @_method
 def __len__(self):
+    """
+    The number of items of a dict PMT, or of elements of a vector, tuple or
+    uniform vector PMT. The null PMT, being the empty dict, has length 0.
+    Raises a TypeError for other PMTs, also for pairs and lists (use
+    ``pmt.length()`` for those).
+
+        >>> len(pmt.to_pmt({'a': 1, 'b': 2}))
+        2
+        >>> len(pmt.init_u8vector(3, [1, 2, 3]))
+        3
+    """
     if pmt.is_null(self):
         return 0
     if _is_mapping(self) or _is_sequence(self):
@@ -167,6 +197,14 @@ def __len__(self):
 
 @_method
 def __bool__(self):
+    """
+    Always True, as it was before PMTs had a length: an empty vector, the
+    null PMT and ``pmt.PMT_F`` are all true. Use ``len(p)``,
+    ``pmt.is_null(p)``, ``pmt.is_true(p)`` or ``p.to_python()``.
+
+        >>> bool(pmt.PMT_F), pmt.is_true(pmt.PMT_F)
+        (True, False)
+    """
     # Unchanged behaviour: all PMTs are truthy, whatever their value or
     # length. Use len(), pmt.is_true(), pmt.is_null() or to_python().
     return True
@@ -174,7 +212,25 @@ def __bool__(self):
 
 @_private_method
 def _getitem(self, key):
-    """ Implements p[key] """
+    """
+    Implements ``p[key]``: the value for a key of a dict PMT, or the element
+    at an index of a vector, tuple or uniform vector PMT.
+
+    A key may be a PMT or a Python value (a str for a symbol), a missing one
+    raises a KeyError. An index may be negative, one out of range raises an
+    IndexError. Slices are not supported. Elements of vectors and tuples
+    are PMTs, elements of uniform vectors are Python numbers.
+
+        >>> d = pmt.to_pmt({'freq': 915e6})
+        >>> d['freq']
+        9.15e+08
+        >>> d[pmt.intern('freq')]
+        9.15e+08
+        >>> pmt.to_pmt((1, 2, 3))[-1]
+        3
+        >>> pmt.init_f32vector(2, [0.5, 1.5])[1]
+        1.5
+    """
     if _is_mapping(self):
         k = _key_to_pmt(key)
         value = _missing if k is None else pmt.dict_ref(self, k, _missing)
@@ -192,7 +248,23 @@ def _getitem(self, key):
 
 @_private_method
 def _setitem(self, key, value):
-    """ Implements p[key] = value """
+    """
+    Implements ``p[index] = value`` for vector and uniform vector PMTs,
+    which are changed in place. The value for a vector may be a PMT or a
+    Python object, which is converted with ``pmt.to_pmt()``.
+
+    Dict and tuple PMTs are immutable and raise a TypeError;
+    ``pmt.dict_add(d, key, value)`` returns a new dict.
+
+        >>> v = pmt.to_pmt([1, 2, 3])
+        >>> v[0] = 'a'
+        >>> v
+        #(a 2 3)
+        >>> u = pmt.init_u8vector(3, [1, 2, 3])
+        >>> u[-1] = 9
+        >>> u
+        #[1 2 9]
+    """
     from .pmt_to_python import python_to_pmt
     if pmt.is_vector(self):
         pmt.vector_set(self, _sequence_index(self, key), python_to_pmt(value))
@@ -207,7 +279,11 @@ def _setitem(self, key, value):
 
 @_private_method
 def _delitem(self, key):
-    """ Implements del p[key] """
+    """
+    Implements ``del p[key]``, which raises a TypeError for every PMT: dicts
+    are immutable (``pmt.dict_delete(d, key)`` returns a new dict), and
+    vectors have a fixed length.
+    """
     if _is_mapping(self):
         raise TypeError("PMT dicts are immutable; pmt.dict_delete(d, key) "
                         "returns a new dict without the item")
@@ -216,6 +292,19 @@ def _delitem(self, key):
 
 @_method
 def __iter__(self):
+    """
+    Iterate over the keys of a dict PMT, or over the elements of a vector,
+    tuple or uniform vector PMT. Keys and the elements of vectors and tuples
+    are PMTs, elements of uniform vectors are Python numbers. Raises a
+    TypeError for other PMTs, also for pairs and lists.
+
+        >>> [key for key in pmt.to_pmt({'freq': 915e6})]
+        [freq]
+        >>> list(pmt.init_u8vector(3, [1, 2, 3]))
+        [1, 2, 3]
+        >>> [pmt.to_python(e) for e in pmt.to_pmt((1, 'a'))]
+        [1, 'a']
+    """
     if _is_mapping(self):
         return iter([k for k, _ in _dict_pairs(self)])
     if pmt.is_vector(self):
@@ -229,6 +318,20 @@ def __iter__(self):
 
 @_method
 def __contains__(self, item):
+    """
+    Implements ``item in p``: whether a dict PMT has the key, or a vector,
+    tuple or uniform vector PMT has an element equal to item. The item may
+    be a PMT or a Python value; PMTs are compared with ``pmt.equal()``.
+
+        >>> 'freq' in pmt.to_pmt({'freq': 915e6})
+        True
+        >>> pmt.intern('gain') in pmt.to_pmt({'freq': 915e6})
+        False
+        >>> 'a' in pmt.to_pmt([1, 'a'])
+        True
+        >>> 3 in pmt.init_u8vector(3, [1, 2, 3])
+        True
+    """
     if _is_mapping(self):
         k = _key_to_pmt(item)
         return k is not None and pmt.dict_has_key(self, k)
@@ -249,21 +352,40 @@ def _require_mapping(p, what):
 
 @_method
 def _keys(self):
-    """ The keys of a dict PMT, as a list of PMTs """
+    """
+    The keys of a dict PMT, as a list of PMTs. Raises a TypeError for a PMT
+    that is not a dict.
+
+        >>> pmt.to_pmt({'freq': 915e6}).keys()
+        [freq]
+    """
     _require_mapping(self, 'keys')
     return [k for k, _ in _dict_pairs(self)]
 
 
 @_method
 def _values(self):
-    """ The values of a dict PMT, as a list of PMTs """
+    """
+    The values of a dict PMT, as a list of PMTs. Raises a TypeError for a
+    PMT that is not a dict.
+
+        >>> pmt.to_pmt({'freq': 915e6}).values()
+        [9.15e+08]
+    """
     _require_mapping(self, 'values')
     return [v for _, v in _dict_pairs(self)]
 
 
 @_method
 def _items(self):
-    """ The items of a dict PMT, as a list of (key, value) tuples of PMTs """
+    """
+    The items of a dict PMT, as a list of (key, value) tuples of PMTs.
+    Raises a TypeError for a PMT that is not a dict.
+
+        >>> for key, value in pmt.to_pmt({'freq': 915e6}).items():
+        ...     print(key, float(value))
+        freq 915000000.0
+    """
     _require_mapping(self, 'items')
     return _dict_pairs(self)
 
@@ -273,6 +395,15 @@ def _get(self, key, default=None):
     """
     The value for key in a dict PMT, or default if the key is not present.
     The key may be a PMT or a Python value (e.g. a str for a symbol).
+    The value is returned as a PMT, the default as it was given.
+
+        >>> d = pmt.to_pmt({'freq': 915e6})
+        >>> d.get('freq')
+        9.15e+08
+        >>> d.get('gain', 10)
+        10
+        >>> d.get('gain') is None
+        True
     """
     _require_mapping(self, 'get')
     k = _key_to_pmt(key)
@@ -289,6 +420,11 @@ def _to_bytes(self):
     """
     Serialize this PMT to bytes, in the portable PMT wire format. Same as
     ``pmt.serialize_str(p)``; read back with ``pmt.from_bytes(data)``.
+
+        >>> pmt.from_long(7).to_bytes()
+        b'\\x03\\x00\\x00\\x00\\x07'
+        >>> pmt.from_bytes(pmt.to_pmt({'a': [1, 2]}).to_bytes())
+        ((a . #(1 2)))
     """
     return pmt.serialize_str(self)
 
@@ -420,6 +556,13 @@ def from_bytes(data):
     In contrast to ``pmt.deserialize_str()``, the input is checked before
     anything is built from it: data that is empty, truncated or malformed,
     or that has extra bytes behind the PMT, raises a ValueError.
+
+        >>> pmt.from_bytes(b'\\x03\\x00\\x00\\x00\\x07')
+        7
+        >>> pmt.from_bytes(b'\\x03\\x00')
+        Traceback (most recent call last):
+            ...
+        ValueError: malformed serialized PMT: truncated number at byte 1
     """
     if isinstance(data, str):
         raise TypeError("a bytes-like object is required, not 'str'")
@@ -442,6 +585,18 @@ def _eof():
 
 @_method
 def __reduce__(self):
+    """
+    Support for pickle and the copy module, which go through the wire format
+    of ``p.to_bytes()``. The copy is a new PMT that is ``pmt.equal()`` to
+    this one; ``copy.copy()`` copies nested PMTs too, as
+    ``copy.deepcopy()`` does.
+
+        >>> import pickle
+        >>> p = pmt.to_pmt({'a': [1, 2]})
+        >>> q = pickle.loads(pickle.dumps(p))
+        >>> q is p, pmt.equal(q, p)
+        (False, True)
+    """
     # pickle, copy.copy() and copy.deepcopy() go through the wire format.
     # Note that this makes copy.copy() a deep copy.
     if pmt.is_eof_object(self):
@@ -464,6 +619,15 @@ def __reduce__(self):
 
 @_method
 def __int__(self):
+    """
+    Implements ``int(p)`` for integer and uint64 PMTs. Raises a TypeError
+    for other PMTs, also for real ones: use ``int(float(p))`` to truncate.
+
+        >>> int(pmt.from_long(7))
+        7
+        >>> int(pmt.from_uint64(2**64 - 1))
+        18446744073709551615
+    """
     if pmt.is_integer(self):
         return pmt.to_long(self)
     if pmt.is_uint64(self):
@@ -475,6 +639,13 @@ def __int__(self):
 
 @_method
 def __float__(self):
+    """
+    Implements ``float(p)`` for real, integer and uint64 PMTs. Raises a
+    TypeError for other PMTs.
+
+        >>> float(pmt.from_double(2.5)), float(pmt.from_long(7))
+        (2.5, 7.0)
+    """
     if pmt.is_integer(self):
         return float(pmt.to_long(self))
     if pmt.is_uint64(self):
@@ -486,6 +657,13 @@ def __float__(self):
 
 @_method
 def __complex__(self):
+    """
+    Implements ``complex(p)`` for complex, real, integer and uint64 PMTs.
+    Raises a TypeError for other PMTs.
+
+        >>> complex(pmt.from_complex(1, 2)), complex(pmt.from_long(7))
+        ((1+2j), (7+0j))
+    """
     if pmt.is_complex(self):
         return pmt.to_complex(self)
     if pmt.is_integer(self) or pmt.is_uint64(self) or pmt.is_real(self):
@@ -507,7 +685,18 @@ def _view(self):
     PMT: nothing is copied, and changes made to the PMT show in the array.
     The array keeps the PMT alive.
 
-    Use to_numpy() for an independent, writable array.
+    Use to_numpy() for an independent, writable array. Raises a TypeError
+    for a PMT that is not a uniform vector.
+
+        >>> p = pmt.init_u8vector(3, [1, 2, 3])
+        >>> a = p.view()
+        >>> a
+        array([1, 2, 3], dtype=uint8)
+        >>> p[0] = 9
+        >>> a
+        array([9, 2, 3], dtype=uint8)
+        >>> a.flags.writeable
+        False
     """
     _require_uniform_vector(self, 'view')
     return pmt._uvector_view(self)
@@ -517,6 +706,13 @@ def to_numpy(p):
     """
     The elements of a uniform vector PMT as a new numpy array of the
     matching dtype (u8vector -> uint8, c32vector -> complex64, ...).
+    Available as ``pmt.to_numpy(p)`` and ``p.to_numpy()``. Raises a
+    TypeError for anything that is not a uniform vector PMT.
+
+        >>> pmt.to_numpy(pmt.init_f32vector(2, [0.5, 1.5]))
+        array([0.5, 1.5], dtype=float32)
+        >>> pmt.init_s16vector(2, [-1, 1]).to_numpy()
+        array([-1,  1], dtype=int16)
     """
     _require_uniform_vector(p, 'to_numpy')
     return pmt._uvector_view(p).copy()
@@ -533,6 +729,14 @@ def from_numpy(array):
 
     All twelve uniform vector types are supported. Arrays of other dtypes
     (bool, float16, ...) raise a TypeError; they are not converted silently.
+
+        >>> p = pmt.from_numpy(numpy.array([1, 2, 3], dtype=numpy.uint8))
+        >>> p
+        #[1 2 3]
+        >>> p.type_name()
+        'u8vector'
+        >>> pmt.from_numpy(numpy.array([1 + 2j], dtype=numpy.complex64)).type_name()
+        'c32vector'
     """
     import numpy
     if not isinstance(array, numpy.ndarray):
@@ -545,7 +749,16 @@ def from_numpy(array):
 
 # p.dtype is a property, as it is for numpy arrays
 def _dtype_property(self):
-    """ The numpy dtype of the elements of a uniform vector PMT """
+    """
+    The numpy dtype of the elements of a uniform vector PMT. Other PMTs have
+    no dtype: reading it raises an AttributeError, so ``hasattr(p, 'dtype')``
+    tells the two apart.
+
+        >>> pmt.init_c32vector(1, [1j]).dtype
+        dtype('complex64')
+        >>> hasattr(pmt.from_long(7), 'dtype')
+        False
+    """
     if not pmt.is_uniform_vector(self):
         # an AttributeError, so that hasattr(p, 'dtype') tells
         raise AttributeError("PMT %s has no dtype" % _type_name(self))
@@ -563,6 +776,13 @@ def _value(self):
     """
     The contents of this PMT as Python objects; read-only. Same as
     ``p.to_python()``: the conversion is done, in full, on every access.
+
+        >>> pmt.from_long(7).value
+        7
+        >>> pmt.to_pmt({'gains': [10, 2.5]}).value
+        {'gains': [10, 2.5]}
+
+    What is returned is a copy; changing it does not change the PMT.
     """
     return pmt_to_python(self)
 
@@ -585,6 +805,13 @@ def _pmt_type_name(self):
     'u8vector' ... 'c64vector', 'any' or 'eof'.
 
     The null PMT, which is also the empty dict and the empty list, is 'null'.
+
+        >>> pmt.from_long(7).type_name(), pmt.intern("7").type_name()
+        ('integer', 'symbol')
+        >>> pmt.to_pmt({'a': 1}).type_name(), pmt.to_pmt({}).type_name()
+        ('dict', 'null')
+        >>> pmt.init_u8vector(1, [0]).type_name()
+        'u8vector'
     """
     return _type_name(self)
 
@@ -696,3 +923,31 @@ def _to_repr(self):
 
 # For "match" statements: case pmt.pmt_base(str() as s) matches on p.value
 pmt_base.__match_args__ = ('value',)
+
+
+pmt_base.__doc__ = (pmt_base.__doc__ + "\n\n" if pmt_base.__doc__ else "") + """\
+A polymorphic type: the one class all PMTs are instances of.
+
+What a PMT holds (a number, a symbol, a dict, a vector, ...) is not told by
+its class but by the ``is_...()`` methods and by ``type_name()``. PMTs are
+made with ``pmt.to_pmt()`` and the functions of the pmt module, such as
+``pmt.intern()``, ``pmt.from_long()`` and ``pmt.make_dict()``, not by calling
+this class.
+
+Besides the type checks, a PMT has
+
+- ``to_python()`` and ``value``, its contents as Python objects,
+- ``int(p)``, ``float(p)`` and ``complex(p)`` for numbers,
+- ``len(p)``, ``p[key]``, ``key in p`` and iteration for dicts, vectors,
+  tuples and uniform vectors, and ``keys()``, ``values()``, ``items()`` and
+  ``get()`` for dicts,
+- ``view()``, ``to_numpy()`` and ``dtype`` for uniform vectors,
+- ``pdu_meta`` and ``pdu_data`` for PDUs,
+- ``to_bytes()`` and support for pickle and copy,
+- ``type_name()`` and ``to_repr()``, which tell what it is,
+- ``to_dataclass()``, which reads a dict into a dataclass.
+
+Two PMTs are compared with ``pmt.equal(a, b)``. ``a == b`` is true only for
+the very same object, and every PMT is true in a boolean context, also
+``pmt.PMT_F`` and empty containers.
+"""

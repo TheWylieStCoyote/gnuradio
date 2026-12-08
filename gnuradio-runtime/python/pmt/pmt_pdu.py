@@ -116,6 +116,13 @@ def make_pdu(meta=None, data=b'', dtype=None):
     uniform vector type for the dtype, and a ValueError for an array that does
     not have exactly one dimension. PMTs given as meta or data are used as
     they are, not copied.
+
+        >>> pmt.make_pdu({'seq': 1}, b'ab')
+        (((seq . 1)) . #[97 98])
+        >>> pmt.make_pdu(data=numpy.array([0.5, 1.5], dtype=numpy.float32))
+        (() . #[0.500000 1.500000])
+        >>> pmt.make_pdu({'seq': 1}, [1, 2, 3], dtype=numpy.int16).pdu_data.type_name()
+        's16vector'
     """
     return pmt.cons(_meta_to_pmt(meta), _data_to_pmt(data, dtype))
 
@@ -124,7 +131,12 @@ def split_pdu(pdu, copy=True):
     """
     The metadata and the data of a PDU, as a Python dict and a numpy array:
 
-        meta, data = pmt.split_pdu(pdu)
+        >>> pdu = pmt.make_pdu({'seq': 1}, b'ab')
+        >>> meta, data = pmt.split_pdu(pdu)
+        >>> meta
+        {'seq': 1}
+        >>> data
+        array([97, 98], dtype=uint8)
 
     The dict is what ``pmt.to_python()`` makes of the metadata, an empty dict
     if there is none. The array is a copy of the data; with copy=False it is
@@ -144,7 +156,11 @@ def pdu_with_meta(pdu, meta=None, **items):
     A PDU like the given one, with items added to its metadata, or replaced
     in it. The items are given as a dict, as keyword arguments, or both:
 
-        pdu = pmt.pdu_with_meta(pdu, {'seq': 7}, rx_time=1.5)
+        >>> pdu = pmt.make_pdu({'seq': 1}, b'ab')
+        >>> pmt.pdu_with_meta(pdu, {'seq': 7}, rx_time=1.5)
+        (((rx_time . 1.5) (seq . 7)) . #[97 98])
+        >>> pdu
+        (((seq . 1)) . #[97 98])
 
     The data is shared with the given PDU, which is left as it is.
     """
@@ -168,6 +184,10 @@ def pdu_without_meta(pdu, *keys):
     A PDU like the given one, without the items of the given keys in its
     metadata. Keys the metadata does not have are ignored.
 
+        >>> pdu = pmt.make_pdu({'seq': 1, 'crc_ok': True}, b'ab')
+        >>> pmt.pdu_without_meta(pdu, 'crc_ok', 'no_such_key')
+        (((seq . 1)) . #[97 98])
+
     The data is shared with the given PDU, which is left as it is.
     """
     _check_pdu(pdu)
@@ -182,6 +202,10 @@ def pdu_with_data(pdu, data, dtype=None):
     A PDU with the metadata of the given one and other data; data and dtype
     are as for ``pmt.make_pdu()``.
 
+        >>> pdu = pmt.make_pdu({'seq': 1}, b'ab')
+        >>> pmt.pdu_with_data(pdu, b'xyz')
+        (((seq . 1)) . #[120 121 122])
+
     The metadata is shared with the given PDU, which is left as it is.
     """
     _check_pdu(pdu)
@@ -191,14 +215,30 @@ def pdu_with_data(pdu, data, dtype=None):
 # p.pdu_meta and p.pdu_data are properties, as p.dtype is. For a PMT that is
 # not a PDU they raise an AttributeError, so that hasattr() tells.
 def _pdu_meta(self):
-    """ The metadata of a PDU: a dict PMT """
+    """
+    The metadata of a PDU: a dict PMT. Other PMTs have no pdu_meta: reading
+    it raises an AttributeError, so ``hasattr(p, 'pdu_meta')`` tells.
+
+        >>> pmt.make_pdu({'seq': 1}, b'ab').pdu_meta
+        ((seq . 1))
+        >>> hasattr(pmt.from_long(7), 'pdu_meta')
+        False
+    """
     if not pmt.is_pdu(self):
         raise AttributeError("PMT %s is not a PDU, it has no pdu_meta" % self.type_name())
     return pmt.car(self)
 
 
 def _pdu_data(self):
-    """ The data of a PDU: a uniform vector PMT """
+    """
+    The data of a PDU: a uniform vector PMT. Other PMTs have no pdu_data:
+    reading it raises an AttributeError, so ``hasattr(p, 'pdu_data')`` tells.
+
+        >>> pmt.make_pdu({'seq': 1}, b'ab').pdu_data
+        #[97 98]
+        >>> pmt.make_pdu({'seq': 1}, b'ab').pdu_data.view()
+        array([97, 98], dtype=uint8)
+    """
     if not pmt.is_pdu(self):
         raise AttributeError("PMT %s is not a PDU, it has no pdu_data" % self.type_name())
     return pmt.cdr(self)

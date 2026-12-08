@@ -14,6 +14,20 @@ Mapping between dataclasses and dict PMTs.
 one item per field, keyed by the field name as a symbol.
 ``p.to_dataclass(Cls)`` turns such a dict PMT back into an instance.
 
+    >>> @dataclasses.dataclass
+    ... class Tune:
+    ...     freq: float
+    ...     gain: int = 10
+    >>> p = pmt.from_dataclass(Tune(freq=915e6))
+    >>> p
+    ((freq . 9.15e+08) (gain . 10))
+    >>> p.to_dataclass(Tune)
+    Tune(freq=915000000.0, gain=10)
+    >>> pmt.to_pmt({'freq': 915}).to_dataclass(Tune)
+    Traceback (most recent call last):
+        ...
+    pmt.pmt_dataclass.DataclassError: Tune.freq: expected a real PMT for float, got PMT integer
+
 Both directions are driven by the type annotations of the fields:
 
 ==========================  ===============================================
@@ -73,6 +87,9 @@ class DataclassError(pmt.error, ValueError):
     Attributes:
         path:    where the problem is, e.g. ``Config.radio.gains[2]``
         problem: what the problem is
+
+    It is a ``pmt.error``, as all exceptions of the PMT library are, and a
+    ValueError.
     """
 
     def __init__(self, path, problem):
@@ -306,7 +323,15 @@ def from_dataclass(obj):
     pmt.pmt_dataclass for how field types map to PMT types.
 
     Raises a DataclassError if a field holds a value that doesn't fit its
-    annotated type.
+    annotated type, and a TypeError for anything that is not a dataclass
+    instance.
+
+        >>> @dataclasses.dataclass
+        ... class Burst:
+        ...     name: str
+        ...     samples: numpy.ndarray
+        >>> pmt.from_dataclass(Burst('a', numpy.array([1, 2], dtype=numpy.uint8)))
+        ((name . a) (samples . #[1 2]))
     """
     if not dataclasses.is_dataclass(obj) or isinstance(obj, type):
         raise TypeError("from_dataclass() needs a dataclass instance, not %s" %
@@ -471,6 +496,13 @@ def to_dataclass(p, cls):
     the PMT type matching the type of its field (an integer PMT is not
     accepted for a float field). Otherwise a DataclassError is raised,
     naming the problem and where it is.
+
+        >>> @dataclasses.dataclass
+        ... class Tune:
+        ...     freq: float
+        ...     gain: int = 10
+        >>> pmt.to_pmt({'freq': 915e6}).to_dataclass(Tune)
+        Tune(freq=915000000.0, gain=10)
     """
     if not _is_dataclass_type(cls):
         raise TypeError("to_dataclass() needs a dataclass, not %r" % (cls,))
