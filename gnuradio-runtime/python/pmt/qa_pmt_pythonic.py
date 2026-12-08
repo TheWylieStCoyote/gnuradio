@@ -681,10 +681,17 @@ class test_arrays(unittest.TestCase):
     def test_from_numpy_unsupported(self):
         for a in (np.array([True, False]), np.array([1.0], dtype=np.float16),
                   np.array(['a']), np.array([object()]),
-                  np.array([1.0], dtype=np.longdouble),
                   np.array([1], dtype=np.dtype(np.int32).newbyteorder())):
             with self.assertRaises(TypeError, msg=str(a.dtype)):
                 pmt.from_numpy(a)
+        # long double is wider than double on some platforms only; where it
+        # is the same (Windows), numpy.longdouble arrays are f64vectors
+        a = np.array([1.0], dtype=np.longdouble)
+        if np.dtype(np.longdouble).itemsize > 8:
+            with self.assertRaises(TypeError):
+                pmt.from_numpy(a)
+        else:
+            self.assertTrue(pmt.is_f64vector(pmt.from_numpy(a)))
         for a in ([1, 2, 3], 1, None, pmt.from_long(1)):
             with self.assertRaises(TypeError):
                 pmt.from_numpy(a)
