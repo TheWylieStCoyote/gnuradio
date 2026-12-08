@@ -340,6 +340,49 @@ def dataclasses_():
     show("DataclassError is a ValueError", issubclass(pmt.DataclassError, ValueError))
 
 
+def pdus():
+    section("PDUs")
+    # A PDU is the pair of a dict with metadata and a uniform vector with data
+    pdu = pmt.make_pdu({'freq': 915e6, 'seq': 7}, np.arange(4, dtype=np.uint8))
+    show("pmt.make_pdu(meta, data)", pdu)
+    show("pmt.is_pdu(pdu)", pmt.is_pdu(pdu))
+    show("from bytes", pmt.make_pdu({'seq': 8}, b'\x01\x02'))
+    show("from a list, with a dtype", pmt.make_pdu(None, [0.5, 1.5], dtype=np.float32))
+
+    # Taking it apart, into Python objects ...
+    meta, data = pmt.split_pdu(pdu)
+    show("meta", meta)
+    show("data", data)
+    # ... or into its PMTs
+    show("pdu.pdu_meta", pdu.pdu_meta)
+    show("pdu.pdu_data", pdu.pdu_data)
+    show("pdu.pdu_meta['seq'].value", pdu.pdu_meta['seq'].value)
+    # copy=False gives a read-only view of the data instead of a copy
+    show("split_pdu(pdu, copy=False)[1]", pmt.split_pdu(pdu, copy=False)[1])
+
+    # A PDU is not changed; these make a new one that shares what stays
+    newer = pmt.pdu_with_meta(pdu, seq=8, rx_time=1.5)
+    show("pdu_with_meta(pdu, seq=8, ...)", newer.pdu_meta.value)
+    show("the original", pdu.pdu_meta.value)
+    show("data is shared", newer.pdu_data is pdu.pdu_data)
+    show("pdu_without_meta(pdu, 'seq')", pmt.pdu_without_meta(pdu, 'seq').pdu_meta.value)
+    show("pdu_with_data(pdu, data[::-1])", pmt.pdu_with_data(pdu, data[::-1]).pdu_data)
+
+    # A typical handler: change the data, count in the metadata
+    def handler(message):
+        meta, data = pmt.split_pdu(message)
+        return pmt.pdu_with_meta(pmt.pdu_with_data(message, data * 2),
+                                 count=meta.get('count', 0) + 1)
+    show("handler(pdu)", handler(pdu))
+
+    show_error("make_pdu(meta, 2-D array)",
+               lambda: pmt.make_pdu({}, np.zeros((2, 2), dtype=np.float32)))
+    show_error("make_pdu(meta, list)", lambda: pmt.make_pdu({}, [1, 2]))
+    show_error("make_pdu(list, data)", lambda: pmt.make_pdu([1], b''))
+    show_error("split_pdu(not a PDU)", lambda: pmt.split_pdu(pmt.from_long(1)))
+    show("hasattr(pmt.PMT_T, 'pdu_meta')", hasattr(pmt.PMT_T, 'pdu_meta'))
+
+
 def unchanged():
     section("What stays as it was")
     one, other = pmt.from_long(1), pmt.from_long(1)
@@ -366,6 +409,7 @@ def main():
     exceptions()
     matching()
     dataclasses_()
+    pdus()
     unchanged()
 
 

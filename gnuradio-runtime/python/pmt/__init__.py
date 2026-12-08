@@ -69,3 +69,6 @@ from .pmt_extensions import from_numpy, to_numpy
 
 # Mapping between dataclasses and dict PMTs (see pmt_dataclass.py)
 from .pmt_dataclass import from_dataclass, DataclassError
+
+# Making, taking apart and modifying PDUs (see pmt_pdu.py)
+from .pmt_pdu import make_pdu, split_pdu, pdu_with_meta, pdu_without_meta, pdu_with_data
