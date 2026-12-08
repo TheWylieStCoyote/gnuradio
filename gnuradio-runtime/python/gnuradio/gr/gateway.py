@@ -11,6 +11,8 @@
 import numpy
 import ctypes
 
+import pmt
+
 from . import gr_python as gr
 from .gr_python import io_signature  # , io_signaturev
 from .gr_python import block_gateway
@@ -224,6 +226,12 @@ class gateway_block(object):
         return self.__out_sig
 
     def set_msg_handler(self, which_port, handler_function):
+        """
+        Have handler_function called with every message that arrives at
+        the input message port which_port: a symbol PMT, or its name as a str.
+        """
+        if isinstance(which_port, str):
+            which_port = pmt.intern(which_port)
         self.gateway.set_msg_handler_pybind(
             which_port, handler_function.__name__)
         # Save handler object in class so it's not garbage collected

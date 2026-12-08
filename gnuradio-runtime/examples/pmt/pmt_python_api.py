@@ -477,6 +477,50 @@ def pdus():
     show("hasattr(pmt.PMT_T, 'pdu_meta')", hasattr(pmt.PMT_T, 'pdu_meta'))
 
 
+def tags_and_blocks():
+    section("Stream tags and block methods")
+    from gnuradio import gr
+
+    # The fields of a tag are PMTs, and may be given as Python values
+    tag = gr.tag_t(offset=10, key='rx_freq', value=915e6)
+    show("gr.tag_t(offset=10, key=..., value=...)", tag)
+    show("tag.key", tag.key.to_repr())
+    show("tag.value", tag.value.to_repr())
+    tag.value = {'freq': 915e6, 'gain': 10}
+    show("after tag.value = {...}", tag.value)
+    show("gr.tag_to_python(tag).value", gr.tag_to_python(tag).value)
+    show_error("gr.tag_t(10, 'rx_freq', None)", lambda: gr.tag_t(10, 'rx_freq', None))
+
+    # In a block, ports and keys are named with a str, and messages and the
+    # values of tags are Python values
+    class reporter(gr.sync_block):
+        def __init__(self):
+            gr.sync_block.__init__(self, "reporter", [np.float32], [np.float32])
+            self.message_port_register_in('command')
+            self.message_port_register_out('report')
+            self.set_msg_handler('command', self.handle_command)
+            self.threshold = 1.0
+
+        def handle_command(self, msg):
+            self.threshold = msg['threshold'].value
+
+        def work(self, input_items, output_items):
+            n = len(output_items[0])
+            output_items[0][:] = input_items[0][:n]
+            peak = int(np.argmax(input_items[0][:n]))
+            if input_items[0][peak] > self.threshold:
+                self.add_item_tag(0, self.nitems_written(0) + peak, 'peak', float(input_items[0][peak]))
+                self.message_port_pub('report', {'peak_at': self.nitems_read(0) + peak})
+            for tag in self.get_tags_in_window(0, 0, n, 'rx_freq'):
+                self.message_port_pub('report', {'rx_freq': tag.value})
+            return n
+
+    block = reporter()
+    show("has_msg_port('command')", block.has_msg_port('command'))
+    block.message_port_pub('report', {'ready': True})
+    show_error("message_port_pub('report', None)", lambda: block.message_port_pub('report', None))
+
+
 def unchanged():
     section("What stays as it was")
     one, other = pmt.from_long(1), pmt.from_long(1)
@@ -507,6 +551,7 @@ def main():
     matching()
     dataclasses_()
     pdus()
+    tags_and_blocks()
     unchanged()
 
 
