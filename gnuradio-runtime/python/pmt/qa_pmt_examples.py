@@ -36,7 +36,7 @@ class test_pmt_examples(unittest.TestCase):
                       "Dicts as mappings", "Dict and list helpers",
                       "Vectors, tuples and uniform vectors as sequences", "Numbers",
                       "numpy arrays", "Serialization", "JSON", "Introspection", "Exceptions", "match statements",
-                      "Dataclasses", "PDUs", "Stream tags and block methods",
+                      "Dataclasses", "TypedDict and NamedTuple", "PDUs", "Stream tags and block methods",
                       "What stays as it was"):
             self.assertIn("== %s ==" % title, output)
 

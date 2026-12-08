@@ -24,10 +24,15 @@ import enum
 import pickle
 import sys
 from dataclasses import dataclass, field
-from typing import List, Optional
+from typing import List, NamedTuple, Optional
 
 import numpy as np
 import pmt
+
+try:
+    from typing import TypedDict
+except ImportError:  # Python 3.7
+    from typing_extensions import TypedDict
 
 
 def section(title):
@@ -494,6 +499,39 @@ def dataclasses_():
     show("DataclassError is a ValueError", issubclass(pmt.DataclassError, ValueError))
 
 
+class RxTime(NamedTuple):
+    seconds: int
+    fraction: float = 0.0
+
+
+class Burst(TypedDict):
+    rx_time: RxTime
+    gains: List[float]
+
+
+def typed_dicts_and_tuples():
+    section("TypedDict and NamedTuple")
+    # from_typed() checks a value against a type, and converts it as the
+    # type says: a NamedTuple is a tuple PMT, a TypedDict a dict PMT
+    burst = {'rx_time': RxTime(1700000000, 0.25), 'gains': [10.0, 2.5]}
+    msg = pmt.from_typed(burst, Burst)
+    show("from_typed(burst, Burst)", msg)
+    show("msg.to_typed(Burst)", msg.to_typed(Burst))
+    # A tuple PMT from elsewhere, read by the names of its fields
+    rx_time = pmt.make_tuple(1700000000, 0.25).to_typed(RxTime)
+    show("tuple.to_typed(RxTime).fraction", rx_time.fraction)
+    show("fields with a default may be missing", pmt.make_tuple(5).to_typed(RxTime))
+    # Other types work as well
+    show("to_typed(List[int])", pmt.to_pmt([1, 2]).to_typed(List[int]))
+
+    show_error("missing key", lambda: pmt.from_typed({'gains': []}, Burst))
+    show_error("wrong type in a list",
+               lambda: pmt.from_typed({'rx_time': RxTime(0), 'gains': [1.0, 'max']}, Burst))
+    show_error("vector for a NamedTuple", lambda: pmt.to_pmt([1, 0.5]).to_typed(RxTime))
+    # to_pmt() converts the same values without looking at the types
+    show("to_pmt(RxTime('x'))", pmt.to_pmt(RxTime('x')))
+
+
 def pdus():
     section("PDUs")
     # A PDU is the pair of a dict with metadata and a uniform vector with data
@@ -612,6 +650,7 @@ def main():
     exceptions()
     matching()
     dataclasses_()
+    typed_dicts_and_tuples()
     pdus()
     tags_and_blocks()
     unchanged()

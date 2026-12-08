@@ -44,6 +44,8 @@ list[T]                     vector
 tuple[T, ...], tuple[A, B]  tuple
 dict[K, V]                  dict
 a dataclass                 dict
+a typing.TypedDict          dict
+a typing.NamedTuple         tuple
 Optional[T], T | None       the null PMT for None, else as T
 Union[A, B]                 the first of A, B that fits
 pmt.pmt_base                the PMT itself
@@ -58,6 +60,37 @@ e.g. ``Config.radio.gains[2]: expected a real PMT for float, got PMT symbol``.
 
 Note that the null PMT is the empty dict: for a field of type
 ``Optional[dict]``, an empty dict is read back as None.
+
+The same goes for values that are not dataclasses, with
+``pmt.from_typed(value, tp)`` and ``p.to_typed(tp)``, where tp is any of the
+types in the table. That is how a dict is checked against a
+``typing.TypedDict`` and how a tuple PMT is read into a
+``typing.NamedTuple``:
+
+    >>> import typing
+    >>> class RxTime(typing.NamedTuple):
+    ...     seconds: int
+    ...     fraction: float
+    >>> class Burst(typing.TypedDict):
+    ...     rx_time: RxTime
+    ...     gains: typing.List[float]
+    >>> p = pmt.from_typed({'rx_time': RxTime(1700000000, 0.25), 'gains': [10.0]}, Burst)
+    >>> p
+    ((rx_time . {1700000000 0.25}) (gains . #(10)))
+    >>> p.to_typed(Burst)
+    {'rx_time': RxTime(seconds=1700000000, fraction=0.25), 'gains': [10.0]}
+    >>> pmt.to_pmt((1700000000, 0.25)).to_typed(RxTime).fraction
+    0.25
+    >>> pmt.from_typed({'rx_time': RxTime(0, 0.5)}, Burst)
+    Traceback (most recent call last):
+        ...
+    pmt.pmt_dataclass.DataclassError: Burst: missing key 'gains'
+
+A TypedDict is a dict PMT with its keys as symbols. Keys that are not
+required (``total=False``, ``NotRequired``) may be missing, others may not,
+and there are no keys but those of the TypedDict. A NamedTuple is a tuple
+PMT with its fields in order; those at the end that have a default may be
+missing when it is read.
 """
 
 import ctypes
@@ -69,7 +102,7 @@ import numpy
 
 from . import pmt_python as pmt
 from . import pmt_extensions
-from .pmt_to_python import python_to_pmt, pmt_to_python
+from .pmt_to_python import python_to_pmt, pmt_to_python, tuple_from_pmts
 
 pmt_base = pmt.pmt_base
 _NoneType = type(None)
@@ -133,6 +166,65 @@ def _fields(cls):
     return [(f, hints[f.name]) for f in dataclasses.fields(cls) if f.init]
 
 
+def _is_typeddict(tp):
+    return (isinstance(tp, type) and issubclass(tp, dict) and
+            hasattr(tp, '__total__') and hasattr(tp, '__annotations__'))
+
+
+def _is_namedtuple(tp):
+    return isinstance(tp, type) and issubclass(tp, tuple) and hasattr(tp, '_fields')
+
+
+_QUALIFIERS = ('Required', 'NotRequired', 'ReadOnly', 'Annotated')
+
+
+def _unqualified(tp):
+    """ The type without Required[], NotRequired[], ReadOnly[] and Annotated[] around it """
+    while True:
+        origin = typing.get_origin(tp)
+        name = getattr(origin, '_name', None) or getattr(origin, '__name__', None)
+        if name in _QUALIFIERS and typing.get_args(tp):
+            tp = typing.get_args(tp)[0]
+        elif getattr(tp, '__metadata__', None) is not None and hasattr(tp, '__origin__'):
+            tp = tp.__origin__  # Annotated[T, ...]
+        else:
+            return tp
+
+
+def _typeddict_keys(tp):
+    """ The (key, type, required) of the keys of a TypedDict """
+    hints = typing.get_type_hints(tp)
+    required = getattr(tp, '__required_keys__', None)
+    if required is None:
+        required = hints if tp.__total__ else ()
+    return [(key, _unqualified(key_type), key in required) for key, key_type in hints.items()]
+
+
+def _namedtuple_fields(tp):
+    """ The (name, type) of the fields of a NamedTuple, and how many have no default """
+    try:
+        hints = typing.get_type_hints(tp)
+    except Exception:
+        hints = {}
+    fields = [(name, _unqualified(hints.get(name, typing.Any))) for name in tp._fields]
+    return fields, len(fields) - len(getattr(tp, '_field_defaults', None) or {})
+
+
+def _check_keys(path, tp, keys, present):
+    """ Raise a DataclassError unless the keys present are those of the TypedDict tp """
+    names = [key for key, _, _ in keys]
+    unexpected = [key for key in present if key not in names]
+    if unexpected:
+        raise DataclassError(path, "unexpected key%s %s; %s has the keys %s" % (
+            "s" if len(unexpected) > 1 else "",
+            ", ".join(repr(key) for key in sorted(unexpected, key=repr)), tp.__name__,
+            ", ".join(repr(name) for name in names)))
+    missing = [key for key, _, required in keys if required and key not in present]
+    if missing:
+        raise DataclassError(path, "missing key%s %s" % (
+            "s" if len(missing) > 1 else "", ", ".join(repr(key) for key in missing)))
+
+
 def _union_members(tp):
     """ The member types if tp is a Union / Optional / A | B, else None """
     origin = typing.get_origin(tp)
@@ -170,6 +262,8 @@ def _is_complex(value):
 def _encode(value, tp, path):
     def mismatch(expected):
         return DataclassError(path, "expected %s, got %s" % (expected, _describe(value)))
+
+    tp = _unqualified(tp)
 
     if tp is typing.Any:
         if dataclasses.is_dataclass(value) and not isinstance(value, type):
@@ -214,6 +308,25 @@ def _encode(value, tp, path):
             item = _encode(getattr(value, field.name), field_type, "%s.%s" % (path, field.name))
             d = pmt.dict_add(d, pmt.intern(field.name), item)
         return d
+
+    if _is_typeddict(tp):
+        if not isinstance(value, dict):
+            raise mismatch("a dict for %s" % tp.__name__)
+        keys = _typeddict_keys(tp)
+        _check_keys(path, tp, keys, value)
+        d = pmt.make_dict()
+        for key, key_type, _ in reversed(keys):
+            if key in value:
+                d = pmt.dict_add(d, pmt.intern(key),
+                                 _encode(value[key], key_type, "%s[%r]" % (path, key)))
+        return d
+
+    if _is_namedtuple(tp):
+        if not isinstance(value, tp):
+            raise mismatch(tp.__name__)
+        fields, _ = _namedtuple_fields(tp)
+        return tuple_from_pmts([_encode(item, field_type, "%s.%s" % (path, name))
+                                for item, (name, field_type) in zip(value, fields)])
 
     origin = typing.get_origin(tp) or tp
     args = typing.get_args(tp)
@@ -347,6 +460,8 @@ def _decode(p, tp, path):
     def mismatch(expected):
         return DataclassError(path, "expected %s, got %s" % (expected, _describe(p)))
 
+    tp = _unqualified(tp)
+
     if tp is typing.Any:
         try:
             return pmt_to_python(p)
@@ -378,6 +493,26 @@ def _decode(p, tp, path):
 
     if _is_dataclass_type(tp):
         return _decode_dataclass(p, tp, path)
+
+    if _is_typeddict(tp):
+        if not pmt.is_dict(p):
+            raise mismatch("a dict PMT for %s" % tp.__name__)
+        items = _symbol_items(p, path)
+        keys = _typeddict_keys(tp)
+        _check_keys(path, tp, keys, items)
+        return {key: _decode(items[key], key_type, "%s[%r]" % (path, key))
+                for key, key_type, _ in keys if key in items}
+
+    if _is_namedtuple(tp):
+        if not pmt.is_tuple(p):
+            raise mismatch("a tuple PMT for %s" % tp.__name__)
+        fields, required = _namedtuple_fields(tp)
+        if not required <= len(p) <= len(fields):
+            raise DataclassError(path, "expected a tuple of %s items for %s, got %d" % (
+                len(fields) if required == len(fields) else "%d to %d" % (required, len(fields)),
+                tp.__name__, len(p)))
+        return tp(*[_decode(item, field_type, "%s.%s" % (path, name))
+                    for item, (name, field_type) in zip(p, fields)])
 
     origin = typing.get_origin(tp) or tp
     args = typing.get_args(tp)
@@ -452,15 +587,21 @@ def _decode(p, tp, path):
     raise TypeError("%s: fields of type %s are not supported" % (path, _type_repr(tp)))
 
 
-def _decode_dataclass(p, cls, path):
-    if not pmt.is_dict(p):
-        raise DataclassError(path, "expected a dict PMT for %s, got %s" %
-                             (cls.__name__, _describe(p)))
+def _symbol_items(p, path):
+    """ The items of a dict PMT by the names of its keys, which have to be symbols """
     items = {}
     for k, item in p.items():
         if not pmt.is_symbol(k):
             raise DataclassError(path, "key %s is a %s, expected a symbol PMT" % (k, _describe(k)))
         items[pmt.symbol_to_string(k)] = item
+    return items
+
+
+def _decode_dataclass(p, cls, path):
+    if not pmt.is_dict(p):
+        raise DataclassError(path, "expected a dict PMT for %s, got %s" %
+                             (cls.__name__, _describe(p)))
+    items = _symbol_items(p, path)
 
     fields = _fields(cls)
     names = [field.name for field, _ in fields]
@@ -519,3 +660,69 @@ _to_dataclass_method.__name__ = 'to_dataclass'
 _to_dataclass_method.__qualname__ = 'pmt_base.to_dataclass'
 _to_dataclass_method.__doc__ = to_dataclass.__doc__
 pmt_base.to_dataclass = _to_dataclass_method
+
+
+def from_typed(value, tp):
+    """
+    Convert a Python value to a PMT as the type tp says: a dataclass, a
+    ``typing.TypedDict``, a ``typing.NamedTuple``, or any other of the types
+    in the table of the module documentation of pmt.pmt_dataclass, like
+    ``typing.List[float]``.
+
+    Unlike ``pmt.to_pmt()``, this checks the value against the type, and
+    raises a DataclassError that names the problem and where it is. A
+    TypeError is raised for a type that is not supported.
+
+        >>> import typing
+        >>> class Tune(typing.TypedDict):
+        ...     freq: float
+        ...     gain: int
+        >>> pmt.from_typed({'freq': 915e6, 'gain': 10}, Tune)
+        ((freq . 9.15e+08) (gain . 10))
+        >>> pmt.from_typed({'freq': 915e6, 'gain': 'high'}, Tune)
+        Traceback (most recent call last):
+            ...
+        pmt.pmt_dataclass.DataclassError: Tune['gain']: expected int, got str
+        >>> pmt.from_typed([1, 2.5], typing.List[float])
+        #(1 2.5)
+    """
+    return _encode(value, tp, _type_repr(_unqualified(tp)))
+
+
+def to_typed(p, tp):
+    """
+    Read a PMT as the type tp says: the reverse of ``pmt.from_typed()``.
+    Also available as ``p.to_typed(tp)``.
+
+    Reading is strict, as it is with ``p.to_dataclass()``: the PMT has to be
+    of the PMT type matching tp, and so has everything nested in it.
+    Otherwise a DataclassError is raised, naming the problem and where it is.
+
+        >>> import typing
+        >>> class RxTime(typing.NamedTuple):
+        ...     seconds: int
+        ...     fraction: float = 0.0
+        >>> pmt.to_pmt((1700000000, 0.25)).to_typed(RxTime)
+        RxTime(seconds=1700000000, fraction=0.25)
+        >>> pmt.to_pmt((1700000000,)).to_typed(RxTime)
+        RxTime(seconds=1700000000, fraction=0.0)
+        >>> pmt.to_pmt([1, 2]).to_typed(typing.List[int])
+        [1, 2]
+        >>> pmt.to_pmt([1, 2]).to_typed(RxTime)
+        Traceback (most recent call last):
+            ...
+        pmt.pmt_dataclass.DataclassError: RxTime: expected a tuple PMT for RxTime, got PMT vector
+    """
+    if not isinstance(p, pmt_base):
+        raise TypeError("to_typed() needs a PMT, not %s" % type(p).__name__)
+    return _decode(p, tp, _type_repr(_unqualified(tp)))
+
+
+def _to_typed_method(self, tp):
+    return to_typed(self, tp)
+
+
+_to_typed_method.__name__ = 'to_typed'
+_to_typed_method.__qualname__ = 'pmt_base.to_typed'
+_to_typed_method.__doc__ = to_typed.__doc__
+pmt_base.to_typed = _to_typed_method

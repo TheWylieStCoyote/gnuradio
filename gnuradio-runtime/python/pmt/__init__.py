@@ -117,7 +117,7 @@ from .pmt_extensions import from_numpy, to_numpy
 from .pmt_extensions import make_dict, make_list
 
 # Mapping between dataclasses and dict PMTs (see pmt_dataclass.py)
-from .pmt_dataclass import from_dataclass, DataclassError
+from .pmt_dataclass import from_dataclass, from_typed, DataclassError
 
 # PMTs as JSON (see pmt_json.py)
 from .pmt_json import from_json
@@ -182,7 +182,7 @@ __all__ = [
     # conversion from and to Python objects
     'to_python', 'to_pmt', 'to_pair', 'from_bytes', 'from_numpy',
     'register_converter', 'unregister_converter', 'LossyConversionError',
-    'to_numpy', 'from_dataclass', 'DataclassError', 'from_json',
+    'to_numpy', 'from_dataclass', 'from_typed', 'DataclassError', 'from_json',
     # lists
     'make_list',
     # PDUs

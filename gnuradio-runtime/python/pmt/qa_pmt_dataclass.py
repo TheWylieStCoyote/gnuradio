@@ -10,10 +10,20 @@
 
 """ Tests for the mapping between dataclasses and dict PMTs """
 
+import collections
 import unittest
 from ctypes import sizeof, c_long
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple, Union
+
+try:
+    from typing import TypedDict
+except ImportError:  # Python 3.7
+    from typing_extensions import TypedDict
+try:
+    from typing import NotRequired, Required
+except ImportError:  # before Python 3.11
+    NotRequired = Required = None
 
 import numpy as np
 import numpy.typing as npt
@@ -459,6 +469,234 @@ class Modern:
         with self.assertRaisesRegex(pmt.DataclassError,
                                     r"^Tuning: expected a dict PMT for Tuning, got PMT integer$"):
             pmt.from_long(1).to_dataclass(Tuning)
+
+
+class RxTime(NamedTuple):
+    seconds: int
+    fraction: float = 0.0
+
+
+class Span(NamedTuple):
+    start: int
+    stop: int
+    label: Optional[str] = None
+    tags: List[str] = []
+
+
+Untyped = collections.namedtuple('Untyped', ['a', 'b'])
+
+
+class Tune(TypedDict):
+    freq: float
+    gain: int
+
+
+class Partial(TypedDict, total=False):
+    freq: float
+    name: str
+
+
+class Burst(TypedDict):
+    rx_time: RxTime
+    tune: Tune
+    spans: List[Span]
+    samples: np.ndarray
+
+
+@dataclass
+class Capture:
+    time: RxTime
+    tune: Tune
+    extra: Optional[Partial] = None
+
+
+class test_typed(unittest.TestCase):
+
+    def assertPmtEqual(self, a, b):
+        self.assertTrue(pmt.equal(a, b), "%s != %s" % (a, b))
+
+    def test_namedtuple(self):
+        p = pmt.from_typed(RxTime(1700000000, 0.25), RxTime)
+        self.assertTrue(pmt.is_tuple(p))
+        self.assertPmtEqual(p, pmt.to_pmt((1700000000, 0.25)))
+        back = p.to_typed(RxTime)
+        self.assertIsInstance(back, RxTime)
+        self.assertEqual(back, RxTime(1700000000, 0.25))
+        # as to_pmt() makes it, when the values are of the types of the fields
+        self.assertPmtEqual(p, pmt.to_pmt(RxTime(1700000000, 0.25)))
+
+    def test_namedtuple_defaults(self):
+        self.assertEqual(pmt.to_pmt((5,)).to_typed(RxTime), RxTime(5, 0.0))
+        self.assertEqual(pmt.to_pmt((1, 2)).to_typed(Span), Span(1, 2))
+        self.assertEqual(pmt.to_pmt((1, 2, 'a')).to_typed(Span), Span(1, 2, 'a'))
+        self.assertEqual(pmt.to_pmt((1, 2, None, ['x'])).to_typed(Span), Span(1, 2, None, ['x']))
+        # all fields are written
+        self.assertEqual(len(pmt.from_typed(Span(1, 2), Span)), 4)
+        for length in (0, 1, 5):
+            with self.assertRaisesRegex(pmt.DataclassError, 'expected a tuple of 2 to 4 items'):
+                pmt.to_pmt(tuple(range(length))).to_typed(Span)
+        with self.assertRaisesRegex(pmt.DataclassError, 'expected a tuple of 1 to 2 items'):
+            pmt.make_tuple().to_typed(RxTime)
+
+    def test_namedtuple_errors(self):
+        with self.assertRaisesRegex(pmt.DataclassError,
+                                    r'RxTime.fraction: expected float, got str'):
+            pmt.from_typed(RxTime(1, 'x'), RxTime)
+        with self.assertRaisesRegex(pmt.DataclassError, 'RxTime: expected RxTime, got tuple'):
+            pmt.from_typed((1, 0.5), RxTime)
+        with self.assertRaisesRegex(pmt.DataclassError,
+                                    'RxTime.fraction: expected a real PMT for float'):
+            pmt.to_pmt((1, 2)).to_typed(RxTime)
+        with self.assertRaisesRegex(pmt.DataclassError, 'expected a tuple PMT for RxTime'):
+            pmt.to_pmt([1, 0.5]).to_typed(RxTime)
+        with self.assertRaisesRegex(pmt.DataclassError, 'expected a tuple PMT for RxTime'):
+            pmt.to_pmt({'seconds': 1, 'fraction': 0.5}).to_typed(RxTime)
+
+    def test_namedtuple_without_types(self):
+        p = pmt.from_typed(Untyped(1, 'x'), Untyped)
+        self.assertPmtEqual(p, pmt.to_pmt((1, 'x')))
+        self.assertEqual(p.to_typed(Untyped), Untyped(1, 'x'))
+        with self.assertRaises(pmt.DataclassError):
+            pmt.to_pmt((1,)).to_typed(Untyped)
+
+    def test_typeddict(self):
+        p = pmt.from_typed({'gain': 10, 'freq': 915e6}, Tune)
+        self.assertTrue(pmt.is_dict(p))
+        # in the order of the keys of the TypedDict
+        self.assertEqual([str(k) for k in p], ['freq', 'gain'])
+        back = p.to_typed(Tune)
+        self.assertIs(type(back), dict)
+        self.assertEqual(back, {'freq': 915e6, 'gain': 10})
+        self.assertEqual(list(back), ['freq', 'gain'])
+        self.assertEqual(pmt.to_pmt({'gain': 1, 'freq': 2.0}).to_typed(Tune),
+                         {'freq': 2.0, 'gain': 1})
+
+    def test_typeddict_errors(self):
+        with self.assertRaisesRegex(pmt.DataclassError, "Tune: missing key 'gain'"):
+            pmt.from_typed({'freq': 1.0}, Tune)
+        with self.assertRaisesRegex(pmt.DataclassError, "Tune: missing keys 'freq', 'gain'"):
+            pmt.from_typed({}, Tune)
+        with self.assertRaisesRegex(pmt.DataclassError,
+                                    "Tune: unexpected key 'x'; Tune has the keys 'freq', 'gain'"):
+            pmt.from_typed({'freq': 1.0, 'gain': 1, 'x': 2}, Tune)
+        with self.assertRaisesRegex(pmt.DataclassError, r"unexpected key 5"):
+            pmt.from_typed({'freq': 1.0, 'gain': 1, 5: 2}, Tune)
+        with self.assertRaisesRegex(pmt.DataclassError, r"Tune\['gain'\]: expected int, got float"):
+            pmt.from_typed({'freq': 1.0, 'gain': 1.5}, Tune)
+        with self.assertRaisesRegex(pmt.DataclassError, "expected a dict for Tune, got list"):
+            pmt.from_typed([1.0, 1], Tune)
+        with self.assertRaisesRegex(pmt.DataclassError, "Tune: missing key 'gain'"):
+            pmt.to_pmt({'freq': 1.0}).to_typed(Tune)
+        with self.assertRaisesRegex(pmt.DataclassError, "Tune: unexpected key 'x'"):
+            pmt.to_pmt({'freq': 1.0, 'gain': 1, 'x': 2}).to_typed(Tune)
+        with self.assertRaisesRegex(pmt.DataclassError,
+                                    r"Tune\['freq'\]: expected a real PMT for float"):
+            pmt.to_pmt({'freq': 1, 'gain': 1}).to_typed(Tune)
+        with self.assertRaisesRegex(pmt.DataclassError, "expected a dict PMT for Tune"):
+            pmt.to_pmt([1]).to_typed(Tune)
+        with self.assertRaisesRegex(pmt.DataclassError, "expected a symbol PMT"):
+            pmt.to_pmt({1: 2.0}).to_typed(Tune)
+
+    def test_typeddict_keys_that_are_not_required(self):
+        for value in ({}, {'freq': 1.0}, {'name': 'a'}, {'freq': 1.0, 'name': 'a'}):
+            p = pmt.from_typed(value, Partial)
+            self.assertEqual(pmt.to_python(p) or {}, value)
+            self.assertEqual(p.to_typed(Partial), value)
+        with self.assertRaisesRegex(pmt.DataclassError, "unexpected key 'x'"):
+            pmt.from_typed({'x': 1}, Partial)
+
+    @unittest.skipUnless(NotRequired is not None, "needs typing.NotRequired")
+    def test_required_and_not_required(self):
+        class Mixed(TypedDict):
+            freq: float
+            name: NotRequired[str]
+
+        class MostlyOptional(TypedDict, total=False):
+            freq: Required[float]
+            name: str
+        for tp in (Mixed, MostlyOptional):
+            self.assertEqual(pmt.from_typed({'freq': 1.0}, tp).to_typed(tp), {'freq': 1.0})
+            self.assertEqual(pmt.from_typed({'freq': 1.0, 'name': 'a'}, tp).to_typed(tp),
+                             {'freq': 1.0, 'name': 'a'})
+            with self.assertRaisesRegex(pmt.DataclassError, "missing key 'freq'"):
+                pmt.from_typed({'name': 'a'}, tp)
+            with self.assertRaisesRegex(pmt.DataclassError, r"\['name'\]: expected str, got int"):
+                pmt.from_typed({'freq': 1.0, 'name': 5}, tp)
+
+    def test_inherited_typeddict(self):
+        class Named(Tune):
+            name: str
+        value = {'freq': 1.0, 'gain': 2, 'name': 'a'}
+        self.assertEqual(pmt.from_typed(value, Named).to_typed(Named), value)
+        with self.assertRaisesRegex(pmt.DataclassError, "missing key 'name'"):
+            pmt.from_typed({'freq': 1.0, 'gain': 2}, Named)
+
+    def test_nested(self):
+        burst = {'rx_time': RxTime(10, 0.5), 'tune': {'freq': 915e6, 'gain': 3},
+                 'spans': [Span(0, 10, 'preamble'), Span(10, 90)],
+                 'samples': np.arange(4, dtype=np.complex64)}
+        p = pmt.from_typed(burst, Burst)
+        self.assertTrue(pmt.is_tuple(p['rx_time']))
+        self.assertTrue(pmt.is_dict(p['tune']))
+        self.assertTrue(pmt.is_tuple(p['spans'][0]))
+        self.assertTrue(pmt.is_c32vector(p['samples']))
+        back = p.to_typed(Burst)
+        self.assertEqual(back['rx_time'], RxTime(10, 0.5))
+        self.assertEqual(back['tune'], {'freq': 915e6, 'gain': 3})
+        self.assertEqual(back['spans'], [Span(0, 10, 'preamble'), Span(10, 90)])
+        np.testing.assert_array_equal(back['samples'], burst['samples'])
+        # the place of a problem is named
+        burst['spans'][1] = Span(10, 'ninety')
+        with self.assertRaisesRegex(pmt.DataclassError,
+                                    r"Burst\['spans'\]\[1\].stop: expected int, got str"):
+            pmt.from_typed(burst, Burst)
+
+    def test_in_dataclasses(self):
+        capture = Capture(RxTime(1, 0.5), {'freq': 1.0, 'gain': 2})
+        p = pmt.from_dataclass(capture)
+        self.assertEqual(pmt.to_python(p), {'time': (1, 0.5), 'tune': {'freq': 1.0, 'gain': 2},
+                                            'extra': None})
+        self.assertEqual([str(k) for k in p], ['time', 'tune', 'extra'])
+        self.assertEqual(p.to_dataclass(Capture), capture)
+        self.assertEqual(p.to_typed(Capture), capture)
+        self.assertPmtEqual(pmt.from_typed(capture, Capture), p)
+        capture = Capture(RxTime(1, 0.5), {'freq': 1.0, 'gain': 2}, {'name': 'x'})
+        self.assertEqual(pmt.from_dataclass(capture).to_dataclass(Capture), capture)
+        with self.assertRaisesRegex(pmt.DataclassError, "Capture.tune: missing key 'gain'"):
+            pmt.from_dataclass(Capture(RxTime(1, 0.5), {'freq': 1.0}))
+        with self.assertRaisesRegex(pmt.DataclassError, "Capture.time: expected RxTime, got tuple"):
+            pmt.from_dataclass(Capture((1, 0.5), {'freq': 1.0, 'gain': 2}))
+
+    def test_other_types(self):
+        self.assertPmtEqual(pmt.from_typed([1.0, 2.5], List[float]), pmt.to_pmt([1.0, 2.5]))
+        self.assertEqual(pmt.to_pmt([1, 2]).to_typed(List[int]), [1, 2])
+        self.assertEqual(pmt.to_pmt({'a': (1, 'x')}).to_typed(Dict[str, Tuple[int, str]]),
+                         {'a': (1, 'x')})
+        self.assertIsNone(pmt.PMT_NIL.to_typed(Optional[int]))
+        self.assertEqual(pmt.from_long(3).to_typed(Optional[int]), 3)
+        self.assertEqual(pmt.from_long(3).to_typed(int), 3)
+        self.assertEqual(pmt.to_pmt({'a': 1}).to_typed(Any), {'a': 1})
+        self.assertEqual(pmt.to_pmt([(1, 0.5)]).to_typed(List[RxTime]), [RxTime(1, 0.5)])
+        with self.assertRaisesRegex(pmt.DataclassError, r'List\[int\]\[1\]: expected int, got str'):
+            pmt.from_typed([1, 'a'], List[int])
+        with self.assertRaisesRegex(pmt.DataclassError, 'int: expected an integer PMT'):
+            pmt.from_double(1.5).to_typed(int)
+        with self.assertRaises(TypeError):
+            pmt.from_typed(1, set)
+        with self.assertRaises(TypeError):
+            pmt.from_long(1).to_typed(set)
+        with self.assertRaises(TypeError):
+            pmt.pmt_dataclass.to_typed(1, int)
+
+    def test_dataclass_functions_are_as_they_were(self):
+        with self.assertRaises(TypeError):
+            pmt.from_dataclass(RxTime(1, 0.5))
+        with self.assertRaises(TypeError):
+            pmt.from_dataclass({'freq': 1.0, 'gain': 1})
+        with self.assertRaises(TypeError):
+            pmt.to_pmt((1, 0.5)).to_dataclass(RxTime)
+        # to_pmt() does not look at the types
+        self.assertPmtEqual(pmt.to_pmt(RxTime('a', 'b')), pmt.to_pmt(('a', 'b')))
 
 
 if __name__ == '__main__':
