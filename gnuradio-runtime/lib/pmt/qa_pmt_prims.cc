@@ -593,3 +593,76 @@ BOOST_AUTO_TEST_CASE(test_sugar)
     BOOST_CHECK_EQUAL(sizeof(buf), nbytes);
     BOOST_CHECK(memcmp(buf, data, nbytes) == 0);
 }
+
+// A list is a chain of pairs. Nothing may recurse once per element of it, or
+// a long list overflows the stack (of 1 MB for the main thread on Windows).
+BOOST_AUTO_TEST_CASE(test_long_list)
+{
+    static const long N = 1000000;
+    const auto make_list = []() {
+        pmt::pmt_t list = pmt::PMT_NIL;
+        for (long i = 0; i < N; i++)
+            list = pmt::cons(pmt::from_long(i), list);
+        return list;
+    };
+    const auto make_dict = []() {
+        pmt::pmt_t dict = pmt::make_dict();
+        for (long i = 0; i < N; i++)
+            dict = pmt::dcons(pmt::cons(pmt::from_long(i), pmt::PMT_T), dict);
+        return dict;
+    };
+
+    {
+        pmt::pmt_t list = make_list();
+        BOOST_CHECK_EQUAL((size_t)N, pmt::length(list));
+
+        // equal
+        pmt::pmt_t same = make_list();
+        BOOST_CHECK(pmt::equal(list, same));
+        BOOST_CHECK(!pmt::equal(list, pmt::cdr(list)));
+        BOOST_CHECK(!pmt::equal(list, pmt::cons(pmt::from_long(N - 1), pmt::PMT_NIL)));
+        pmt::pmt_t dotted = pmt::cons(pmt::from_long(1), pmt::from_long(2));
+        BOOST_CHECK(pmt::equal(dotted, pmt::cons(pmt::from_long(1), pmt::from_long(2))));
+        BOOST_CHECK(!pmt::equal(dotted, pmt::cons(pmt::from_long(1), pmt::from_long(3))));
+        BOOST_CHECK(
+            !pmt::equal(dotted, pmt::list2(pmt::from_long(1), pmt::from_long(2))));
+
+        // write
+        std::string text = pmt::write_string(list);
+        BOOST_CHECK(text.size() > (size_t)N);
+        BOOST_CHECK_EQUAL(std::string("(999999 999998 "), text.substr(0, 15));
+        BOOST_CHECK_EQUAL(std::string(" 1 0)"), text.substr(text.size() - 5));
+        BOOST_CHECK_EQUAL(std::string("(1 . 2)"), pmt::write_string(dotted));
+        BOOST_CHECK_EQUAL(
+            std::string("(1 2 . 3)"),
+            pmt::write_string(pmt::cons(
+                pmt::from_long(1), pmt::cons(pmt::from_long(2), pmt::from_long(3)))));
+
+        // serialize and deserialize
+        pmt::pmt_t copy = pmt::deserialize_str(pmt::serialize_str(list));
+        BOOST_CHECK(pmt::equal(list, copy));
+
+        // release: a part that is still in use elsewhere has to stay
+        pmt::pmt_t tail = pmt::nthcdr(N / 2, list);
+        list.reset();
+        same.reset();
+        copy.reset();
+        BOOST_CHECK_EQUAL((size_t)(N - N / 2), pmt::length(tail));
+        BOOST_CHECK_EQUAL((long)(N - N / 2 - 1), pmt::to_long(pmt::car(tail)));
+        BOOST_CHECK_EQUAL((long)0, pmt::to_long(pmt::nth(N - N / 2 - 1, tail)));
+    }
+
+    {
+        pmt::pmt_t dict = make_dict();
+        BOOST_CHECK(pmt::is_dict(dict));
+        BOOST_CHECK_EQUAL((size_t)N, pmt::length(dict));
+        pmt::pmt_t copy = pmt::deserialize_str(pmt::serialize_str(dict));
+        BOOST_CHECK(pmt::is_dict(copy));
+        BOOST_CHECK(pmt::equal(dict, copy));
+    }
+
+    // a list nested in a list
+    pmt::pmt_t nested = pmt::list2(make_list(), make_list());
+    BOOST_CHECK_EQUAL((size_t)2, pmt::length(nested));
+    nested.reset();
+}

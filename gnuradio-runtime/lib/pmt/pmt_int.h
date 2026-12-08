@@ -117,7 +117,7 @@ public:
     pmt_t d_cdr;
 
     pmt_pair(const pmt_t& car, const pmt_t& cdr);
-    //~pmt_pair(){};
+    ~pmt_pair() override;
 
     bool is_pair() const override { return true; }
     pmt_t car() const { return d_car; }
