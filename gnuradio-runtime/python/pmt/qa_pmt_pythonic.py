@@ -11,8 +11,13 @@
 """ Tests for the Pythonic additions to the PMT API """
 
 import unittest
+from ctypes import sizeof, c_long
 import pmt
 import numpy as np
+
+# pmt.from_long() takes a C long, which is 32 bits wide on some platforms
+LONG_MAX = (1 << (8 * sizeof(c_long) - 1)) - 1
+LONG_MIN = -LONG_MAX - 1
 
 
 class test_deep_conversion(unittest.TestCase):
@@ -277,6 +282,208 @@ class test_containers(unittest.TestCase):
         self.assertFalse(hasattr(pmt.pmt_base, '__getitem__'))
         with self.assertRaises(TypeError):
             pmt.init_s16vector(3, self.u)
+
+
+class test_serialization(unittest.TestCase):
+
+    def samples(self):
+        return [
+            pmt.PMT_NIL,
+            pmt.PMT_T,
+            pmt.PMT_F,
+            pmt.from_long(-7),
+            pmt.from_long(LONG_MAX),
+            pmt.from_long(LONG_MIN),
+            pmt.from_uint64((1 << 64) - 1),
+            pmt.from_double(2.5),
+            pmt.from_complex(1, -2),
+            pmt.intern("symbol"),
+            pmt.intern(""),
+            pmt.intern("x" * 1024),
+            pmt.cons(pmt.from_long(1), pmt.intern("cdr")),
+            pmt.list3(pmt.from_long(1), pmt.PMT_NIL, pmt.intern("three")),
+            pmt.to_pmt((1, 'x', (2.5,))),
+            pmt.to_pmt([1, 'x', [2.5, []]]),
+            pmt.make_vector(0, pmt.PMT_NIL),
+            pmt.init_u8vector(0, []),
+            pmt.init_u8vector(3, [1, 2, 255]),
+            pmt.init_s8vector(2, [-1, 1]),
+            pmt.init_u16vector(2, [1, 65535]),
+            pmt.init_s16vector(2, [-1, 1]),
+            pmt.init_u32vector(2, [1, 1 << 31]),
+            pmt.init_s32vector(2, [-1, 1]),
+            pmt.init_u64vector(2, [1, 1 << 63]),
+            pmt.init_s64vector(2, [-1, 1]),
+            pmt.init_f32vector(2, [1.5, -2.5]),
+            pmt.init_f64vector(2, [1.5, -2.5]),
+            pmt.init_c32vector(2, [1 + 2j, -1j]),
+            pmt.init_c64vector(2, [1 + 2j, -1j]),
+            pmt.to_pmt({'a': 1, 'b': {'c': [1, 'x', None]}, 'v': np.arange(4, dtype=np.float32)}),
+            pmt.cons(pmt.to_pmt({'meta': 1}), pmt.init_u8vector(4, [1, 2, 3, 4])),
+            pmt.cons(pmt.to_pmt({'a': 1}), pmt.to_pmt({'b': 2})),
+            pmt.to_pmt([{'a': 1}, {}, ({'b': [1]},)]),
+        ]
+
+    def test_roundtrip(self):
+        for p in self.samples():
+            data = p.to_bytes()
+            self.assertIsInstance(data, bytes)
+            self.assertEqual(data, pmt.serialize_str(p))
+            q = pmt.from_bytes(data)
+            self.assertTrue(pmt.equal(p, q), repr(p))
+            self.assertEqual(q.to_bytes(), data)
+            # same result as the existing function
+            self.assertTrue(pmt.equal(pmt.deserialize_str(data), q))
+
+    def test_bytes_like_input(self):
+        data = pmt.from_long(7).to_bytes()
+        for wrapped in (bytearray(data), memoryview(data), np.frombuffer(data, dtype=np.uint8)):
+            self.assertEqual(pmt.to_long(pmt.from_bytes(wrapped)), 7)
+        with self.assertRaises(TypeError):
+            pmt.from_bytes("7")
+        with self.assertRaises(TypeError):
+            pmt.from_bytes(7.5)
+
+    def test_singletons(self):
+        self.assertIs(pmt.from_bytes(pmt.PMT_NIL.to_bytes()), pmt.PMT_NIL)
+        self.assertIs(pmt.from_bytes(pmt.PMT_T.to_bytes()), pmt.PMT_T)
+        self.assertIs(pmt.from_bytes(pmt.intern("s").to_bytes()), pmt.intern("s"))
+
+    def test_empty(self):
+        with self.assertRaisesRegex(ValueError, "no data"):
+            pmt.from_bytes(b'')
+
+    def test_truncated(self):
+        for p in self.samples():
+            data = p.to_bytes()
+            for n in range(len(data)):
+                with self.assertRaises(ValueError, msg="%r cut to %d bytes" % (p, n)):
+                    pmt.from_bytes(data[:n])
+
+    def test_trailing_bytes(self):
+        for p in self.samples():
+            data = p.to_bytes()
+            with self.assertRaisesRegex(ValueError, "extra bytes", msg=repr(p)):
+                pmt.from_bytes(data + b'\x00')
+            with self.assertRaisesRegex(ValueError, "extra bytes", msg=repr(p)):
+                pmt.from_bytes(data + data)
+
+    def test_malformed(self):
+        bad = [
+            b'\xff',                                  # unknown tag
+            b'\x3b comment\n',                        # comments are not supported
+            b'\x02\x04\x01' + b'x' * 1025,            # symbol too long to be read
+            b'\x0a\x0c\x00\x00\x00\x01\x01\x00\x00',  # unknown uniform vector type
+            b'\x0a\x80\x00\x00\x00\x01\x01\x00\x00',  # big endian flag, never written
+            b'\x0c\x00\x00\x00\x00',                  # empty tuple, can't be read
+            b'\x09\x03\x00\x00\x00\x01\x06',          # dict whose item is not a pair
+        ]
+        for data in bad:
+            with self.assertRaises(ValueError, msg=repr(data)):
+                pmt.from_bytes(data)
+
+    def test_huge_length_is_not_allocated(self):
+        # headers announcing 2**31 - 1 or 2**32 - 1 items, with no data
+        # behind them, must be rejected rather than allocated
+        for tag in range(12):
+            for count in (b'\x7f\xff\xff\xff', b'\xff\xff\xff\xff'):
+                data = b'\x0a' + bytes([tag]) + count + b'\x01\x00'
+                with self.assertRaisesRegex(ValueError, "truncated", msg=repr(data)):
+                    pmt.from_bytes(data)
+        for tag in (b'\x08', b'\x0c'):
+            for count in (b'\x7f\xff\xff\xff', b'\xff\xff\xff\xff'):
+                with self.assertRaisesRegex(ValueError, "truncated"):
+                    pmt.from_bytes(tag + count)
+                with self.assertRaisesRegex(ValueError, "truncated"):
+                    pmt.from_bytes(tag + count + b'\x06' * 100)
+
+    def test_corrupted_never_crashes(self):
+        import random
+        rng = random.Random(1234)
+        for p in self.samples():
+            data = p.to_bytes()
+            for _ in range(200):
+                corrupted = bytearray(data)
+                for _ in range(rng.randint(1, 3)):
+                    corrupted[rng.randrange(len(corrupted))] = rng.randrange(256)
+                try:
+                    q = pmt.from_bytes(corrupted)
+                except ValueError:
+                    continue
+                self.assertIsInstance(q, pmt.pmt_base)
+
+    def test_deep_nesting(self):
+        obj = 1
+        for _ in range(100):
+            obj = [obj]
+        p = pmt.to_pmt(obj)
+        self.assertTrue(pmt.equal(pmt.from_bytes(p.to_bytes()), p))
+        # absurdly deep nesting is rejected instead of overflowing the stack
+        for opener in (b'\x08\x00\x00\x00\x01', b'\x07', b'\x09', b'\x0c\x00\x00\x00\x01'):
+            with self.assertRaisesRegex(ValueError, "nested deeper"):
+                pmt.from_bytes(opener * 100000 + b'\x06')
+
+    def test_large_dict(self):
+        # deserializing used to recurse once per dict item
+        d = pmt.make_dict()
+        for i in range(50000):
+            d = pmt.dcons(pmt.cons(pmt.from_long(i), pmt.PMT_T), d)
+        data = d.to_bytes()
+        q = pmt.from_bytes(data)
+        self.assertTrue(pmt.is_dict(q))
+        self.assertEqual(len(q), 50000)
+        self.assertEqual(q.to_bytes(), data)
+        self.assertEqual(len(pmt.deserialize_str(data)), 50000)
+        lst = pmt.PMT_NIL
+        for i in range(50000):
+            lst = pmt.cons(pmt.from_long(i), lst)
+        self.assertEqual(pmt.length(pmt.from_bytes(lst.to_bytes())), 50000)
+
+    def test_pickle(self):
+        import pickle
+        for p in self.samples():
+            for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+                q = pickle.loads(pickle.dumps(p, protocol))
+                self.assertIsInstance(q, pmt.pmt_base)
+                self.assertTrue(pmt.equal(p, q), repr(p))
+        # PMTs inside Python containers
+        obj = {'key': [pmt.from_long(1), pmt.intern('s')]}
+        back = pickle.loads(pickle.dumps(obj))
+        self.assertEqual(back['key'][0].to_python(), 1)
+        self.assertIs(back['key'][1], pmt.intern('s'))
+        self.assertIs(pickle.loads(pickle.dumps(pmt.PMT_NIL)), pmt.PMT_NIL)
+
+    def test_copy(self):
+        import copy
+        for p in self.samples():
+            for q in (copy.copy(p), copy.deepcopy(p)):
+                self.assertIsInstance(q, pmt.pmt_base)
+                self.assertTrue(pmt.equal(p, q), repr(p))
+        v = pmt.to_pmt([1, [2]])
+        w = copy.deepcopy(v)
+        self.assertIsNot(w, v)
+        w[1][0] = 3
+        self.assertEqual(v.to_python(), [1, [2]])
+        self.assertEqual(w.to_python(), [1, [3]])
+        u = pmt.init_u8vector(2, [1, 2])
+        c = copy.copy(u)
+        c[0] = 9
+        self.assertEqual(list(u), [1, 2])
+
+    def test_eof(self):
+        import pickle
+        import copy
+        self.assertIs(pickle.loads(pickle.dumps(pmt.PMT_EOF)), pmt.PMT_EOF)
+        self.assertIs(copy.deepcopy(pmt.PMT_EOF), pmt.PMT_EOF)
+
+    def test_not_serializable(self):
+        import pickle
+        # pmt::deserialize() can't read back an empty tuple
+        p = pmt.make_tuple()
+        with self.assertRaises(ValueError):
+            pmt.from_bytes(p.to_bytes())
+        with self.assertRaises(ValueError):
+            pickle.loads(pickle.dumps(p))
 
 
 if __name__ == '__main__':

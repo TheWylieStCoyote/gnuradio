@@ -64,3 +64,4 @@ from .pmt_to_python import python_to_pair as to_pair
 
 # Pythonic methods on PMT objects (additive; see pmt_extensions.py)
 from . import pmt_extensions
+from .pmt_extensions import from_bytes

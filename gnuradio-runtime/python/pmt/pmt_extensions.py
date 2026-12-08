@@ -278,3 +278,173 @@ def _get(self, key, default=None):
     k = _key_to_pmt(key)
     value = _missing if k is None else pmt.dict_ref(self, k, _missing)
     return default if value is _missing else value
+
+
+# ---------------------------------------------------------------------------
+# Serialization
+# ---------------------------------------------------------------------------
+
+@_method
+def _to_bytes(self):
+    """
+    Serialize this PMT to bytes, in the portable PMT wire format. Same as
+    ``pmt.serialize_str(p)``; read back with ``pmt.from_bytes(data)``.
+    """
+    return pmt.serialize_str(self)
+
+
+# wire format tags, see pmt_serial_tags.h
+_PST_TRUE = 0x00
+_PST_FALSE = 0x01
+_PST_SYMBOL = 0x02
+_PST_INT32 = 0x03
+_PST_DOUBLE = 0x04
+_PST_COMPLEX = 0x05
+_PST_NULL = 0x06
+_PST_PAIR = 0x07
+_PST_VECTOR = 0x08
+_PST_DICT = 0x09
+_PST_UNIFORM_VECTOR = 0x0a
+_PST_UINT64 = 0x0b
+_PST_TUPLE = 0x0c
+_PST_INT64 = 0x0d
+
+# payload sizes of the fixed-size types
+_fixed_sizes = {
+    _PST_TRUE: 0,
+    _PST_FALSE: 0,
+    _PST_NULL: 0,
+    _PST_INT32: 4,
+    _PST_DOUBLE: 8,
+    _PST_COMPLEX: 16,
+    _PST_UINT64: 8,
+    _PST_INT64: 8,
+}
+
+# item sizes of the uniform vector types, indexed by their UVI_* tag
+_uvector_itemsizes = (1, 1, 2, 2, 4, 4, 8, 8, 4, 8, 8, 16)
+
+# longest symbol pmt::deserialize() reads
+_MAX_SYMBOL_LENGTH = 1024
+
+# Deepest nesting of containers accepted by from_bytes(). pmt::deserialize()
+# recurses for every level, so this bounds its stack usage.
+_MAX_DEPTH = 200
+
+
+def _malformed(what, pos):
+    return ValueError("malformed serialized PMT: %s at byte %d" % (what, pos))
+
+
+def _scan(data, pos, depth):
+    """
+    Check the serialized PMT starting at data[pos], without building it.
+    Returns the position of the first byte behind it.
+    """
+    size = len(data)
+
+    def need(n, what):
+        if size - pos < n:
+            raise _malformed("truncated " + what, pos)
+
+    def be(n):
+        return int.from_bytes(data[pos:pos + n], 'big')
+
+    if depth > _MAX_DEPTH:
+        raise _malformed("nested deeper than %d levels" % _MAX_DEPTH, pos)
+
+    need(1, "data")
+    tag = data[pos]
+    pos += 1
+
+    if tag in _fixed_sizes:
+        need(_fixed_sizes[tag], "number")
+        return pos + _fixed_sizes[tag]
+
+    if tag == _PST_SYMBOL:
+        need(2, "symbol")
+        length = be(2)
+        pos += 2
+        if length > _MAX_SYMBOL_LENGTH:
+            raise _malformed("symbol longer than %d bytes" % _MAX_SYMBOL_LENGTH, pos)
+        need(length, "symbol")
+        return pos + length
+
+    if tag in (_PST_PAIR, _PST_DICT):
+        # a chain of cells, each holding a car; the tag behind the car says
+        # how the chain goes on
+        while True:
+            pos = _scan(data, pos, depth + 1)
+            need(1, "pair" if tag == _PST_PAIR else "dict")
+            cdr_tag = data[pos]
+            if cdr_tag == _PST_PAIR or (cdr_tag == _PST_DICT and tag == _PST_DICT):
+                pos += 1
+            elif cdr_tag == _PST_NULL:
+                return pos + 1
+            else:
+                return _scan(data, pos, depth + 1)
+
+    if tag in (_PST_VECTOR, _PST_TUPLE):
+        what = "vector" if tag == _PST_VECTOR else "tuple"
+        need(4, what)
+        nitems = be(4)
+        if tag == _PST_TUPLE and nitems == 0:
+            # pmt::deserialize() can't read these
+            raise _malformed("empty tuple", pos)
+        pos += 4
+        need(nitems, what)  # every item takes at least one byte
+        for _ in range(nitems):
+            pos = _scan(data, pos, depth + 1)
+        return pos
+
+    if tag == _PST_UNIFORM_VECTOR:
+        need(6, "uniform vector")
+        utag = data[pos]
+        if utag >= len(_uvector_itemsizes):
+            raise _malformed("unknown uniform vector type 0x%02x" % utag, pos)
+        pos += 1
+        nitems = be(4)
+        npad = data[pos + 4]
+        pos += 5
+        need(npad + nitems * _uvector_itemsizes[utag], "uniform vector")
+        return pos + npad + nitems * _uvector_itemsizes[utag]
+
+    raise _malformed("unknown type tag 0x%02x" % tag, pos - 1)
+
+
+def from_bytes(data):
+    """
+    Deserialize a PMT from bytes, as written by ``p.to_bytes()`` or
+    ``pmt.serialize_str(p)``.
+
+    In contrast to ``pmt.deserialize_str()``, the input is checked before
+    anything is built from it: data that is empty, truncated or malformed,
+    or that has extra bytes behind the PMT, raises a ValueError.
+    """
+    if isinstance(data, str):
+        raise TypeError("a bytes-like object is required, not 'str'")
+    data = bytes(data)
+    if not data:
+        raise ValueError("malformed serialized PMT: no data")
+    end = _scan(data, 0, 0)
+    if end != len(data):
+        raise ValueError("malformed serialized PMT: %d extra bytes behind the PMT" %
+                         (len(data) - end))
+    try:
+        return pmt.deserialize_str(data)
+    except (RuntimeError, ValueError) as e:
+        raise ValueError("malformed serialized PMT: %s" % e) from None
+
+
+def _eof():
+    return pmt.get_PMT_EOF()
+
+
+@_method
+def __reduce__(self):
+    # pickle, copy.copy() and copy.deepcopy() go through the wire format.
+    # Note that this makes copy.copy() a deep copy.
+    if pmt.is_eof_object(self):
+        # the EOF object has no representation of its own in the wire format
+        return (_eof, ())
+    return (from_bytes, (pmt.serialize_str(self),))

@@ -799,6 +799,12 @@ pmt_t parse_pair(std::streambuf& sb, uint8_t type)
         if (tag == PST_PAIR)
             continue; // keep on looping...
 
+        // The cells of a dict are all tagged PST_DICT. Keep on looping for
+        // those, too: parsing the rest of the dict through deserialize()
+        // would recurse once per item and overflow the stack on large dicts.
+        if (tag == PST_DICT && type == PST_DICT)
+            continue;
+
         if (tag == PST_NULL) {
             expr = PMT_NIL;
             break;
