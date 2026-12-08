@@ -486,5 +486,270 @@ class test_serialization(unittest.TestCase):
             pickle.loads(pickle.dumps(p))
 
 
+class test_numbers(unittest.TestCase):
+
+    def test_int(self):
+        self.assertEqual(int(pmt.from_long(-7)), -7)
+        self.assertIsInstance(int(pmt.from_long(-7)), int)
+        self.assertEqual(int(pmt.from_uint64((1 << 64) - 1)), (1 << 64) - 1)
+        for p in (pmt.from_double(1.5), pmt.from_complex(1, 0), pmt.intern("1"),
+                  pmt.PMT_T, pmt.PMT_NIL, pmt.init_u8vector(1, [1])):
+            with self.assertRaises(TypeError):
+                int(p)
+
+    def test_float(self):
+        self.assertEqual(float(pmt.from_double(1.5)), 1.5)
+        self.assertEqual(float(pmt.from_long(-7)), -7.0)
+        self.assertEqual(float(pmt.from_uint64(7)), 7.0)
+        self.assertIsInstance(float(pmt.from_long(-7)), float)
+        for p in (pmt.from_complex(1, 0), pmt.intern("1"), pmt.PMT_T, pmt.PMT_NIL):
+            with self.assertRaises(TypeError):
+                float(p)
+
+    def test_complex(self):
+        self.assertEqual(complex(pmt.from_complex(1, -2)), 1 - 2j)
+        self.assertEqual(complex(pmt.from_double(1.5)), 1.5 + 0j)
+        self.assertEqual(complex(pmt.from_long(-7)), -7 + 0j)
+        self.assertEqual(complex(pmt.from_uint64(7)), 7 + 0j)
+        for p in (pmt.intern("1"), pmt.PMT_T, pmt.PMT_NIL):
+            with self.assertRaises(TypeError):
+                complex(p)
+
+    def test_no_index(self):
+        # An __index__ would change which overload of existing functions is
+        # chosen for PMT arguments (see qa_pmt_compat), so integer PMTs
+        # can't be used as indices directly. int(p) can.
+        import operator
+        p = pmt.from_long(1)
+        with self.assertRaises(TypeError):
+            operator.index(p)
+        with self.assertRaises(TypeError):
+            [1, 2, 3][p]
+        self.assertEqual([1, 2, 3][int(p)], 2)
+        self.assertTrue(pmt.is_tuple(pmt.mp(p)))
+
+    def test_number_arguments(self):
+        # like Python numbers, number PMTs convert to C++ number arguments
+        self.assertEqual(pmt.to_long(pmt.from_long(pmt.from_long(3))), 3)
+        self.assertEqual(pmt.to_double(pmt.from_double(pmt.from_double(1.5))), 1.5)
+        self.assertEqual(pmt.to_double(pmt.from_double(pmt.from_long(3))), 3.0)
+        self.assertEqual(pmt.to_complex(pmt.from_complex(pmt.from_complex(1, 2))), 1 + 2j)
+        v = pmt.make_vector(3, pmt.PMT_NIL)
+        pmt.vector_set(v, pmt.from_long(1), pmt.PMT_T)
+        self.assertIs(pmt.vector_ref(v, 1), pmt.PMT_T)
+        # ... but a real PMT is not truncated to an integer argument
+        with self.assertRaises(TypeError):
+            pmt.from_long(pmt.from_double(1.5))
+        with self.assertRaises(TypeError):
+            pmt.from_long(pmt.intern("3"))
+
+
+class test_arrays(unittest.TestCase):
+
+    types = (
+        ('u8', np.uint8), ('s8', np.int8), ('u16', np.uint16), ('s16', np.int16),
+        ('u32', np.uint32), ('s32', np.int32), ('u64', np.uint64), ('s64', np.int64),
+        ('f32', np.float32), ('f64', np.float64),
+        ('c32', np.complex64), ('c64', np.complex128),
+    )
+
+    def make(self, tag, values):
+        return getattr(pmt, 'init_%svector' % tag)(len(values), values)
+
+    def test_view(self):
+        for tag, dtype in self.types:
+            p = self.make(tag, [1, 2, 3])
+            v = p.view()
+            self.assertIsInstance(v, np.ndarray, tag)
+            self.assertEqual(v.dtype, np.dtype(dtype), tag)
+            self.assertEqual(v.shape, (3,), tag)
+            self.assertEqual(v.tolist(), [1, 2, 3], tag)
+            # read-only, and can't be made writable
+            self.assertFalse(v.flags.writeable, tag)
+            self.assertFalse(v.flags.owndata, tag)
+            with self.assertRaises(ValueError):
+                v[0] = 0
+            with self.assertRaises(ValueError):
+                v.flags.writeable = True
+            # shares the memory of the PMT
+            p[0] = 9
+            self.assertEqual(v[0], 9, tag)
+            getattr(pmt, '%svector_set' % tag)(p, 2, 8)
+            self.assertEqual(v.tolist(), [9, 2, 8], tag)
+
+    def test_view_keeps_pmt_alive(self):
+        import gc
+        import weakref
+        views = []
+        for i in range(50):
+            p = pmt.init_f64vector(1000, [float(i)] * 1000)
+            views.append(p.view())
+            del p
+        gc.collect()
+        # allocate, to overwrite the memory if it had been freed
+        junk = [pmt.init_f64vector(1000, [-1.0] * 1000) for _ in range(50)]
+        for i, v in enumerate(views):
+            self.assertTrue((v == float(i)).all())
+            self.assertIsInstance(v.base, pmt.pmt_base)
+        del junk
+        # slices of the view keep it alive, too
+        p = pmt.init_u8vector(4, [1, 2, 3, 4])
+        s = p.view()[1:3]
+        del p
+        gc.collect()
+        self.assertEqual(s.tolist(), [2, 3])
+        # and the PMT is released together with the view
+        p = pmt.init_u8vector(4, [1, 2, 3, 4])
+        v = p.view()
+        self.assertIs(v.base, p)
+
+    def test_view_empty(self):
+        for tag, dtype in self.types:
+            v = self.make(tag, []).view()
+            self.assertEqual(v.shape, (0,), tag)
+            self.assertEqual(v.dtype, np.dtype(dtype), tag)
+            self.assertFalse(v.flags.writeable, tag)
+
+    def test_to_numpy(self):
+        for tag, dtype in self.types:
+            p = self.make(tag, [1, 2, 3])
+            for a in (p.to_numpy(), pmt.to_numpy(p)):
+                self.assertEqual(a.dtype, np.dtype(dtype), tag)
+                self.assertEqual(a.tolist(), [1, 2, 3], tag)
+                self.assertTrue(a.flags.writeable, tag)
+                self.assertTrue(a.flags.owndata, tag)
+                a[0] = 9  # a copy
+            self.assertEqual(p[0], 1, tag)
+            self.assertEqual(self.make(tag, []).to_numpy().shape, (0,), tag)
+
+    def test_dtype(self):
+        for tag, dtype in self.types:
+            self.assertEqual(self.make(tag, [1]).dtype, np.dtype(dtype), tag)
+            self.assertEqual(self.make(tag, []).dtype, np.dtype(dtype), tag)
+        for p in (pmt.from_long(1), pmt.make_vector(1, pmt.PMT_NIL), pmt.PMT_NIL):
+            self.assertFalse(hasattr(p, 'dtype'))
+
+    def test_not_a_uniform_vector(self):
+        for p in (pmt.from_long(1), pmt.make_vector(1, pmt.PMT_NIL), pmt.PMT_NIL,
+                  pmt.to_pmt({'a': 1}), pmt.intern("abc")):
+            with self.assertRaises(TypeError):
+                p.view()
+            with self.assertRaises(TypeError):
+                p.to_numpy()
+            with self.assertRaises(TypeError):
+                pmt.to_numpy(p)
+        with self.assertRaises(TypeError):
+            pmt.to_numpy([1, 2])
+        with self.assertRaises(TypeError):
+            pmt.to_numpy(None)
+
+    def test_from_numpy(self):
+        for tag, dtype in self.types:
+            a = np.array([1, 2, 3], dtype=dtype)
+            p = pmt.from_numpy(a)
+            self.assertTrue(getattr(pmt, 'is_%svector' % tag)(p), tag)
+            self.assertEqual(getattr(pmt, '%svector_elements' % tag)(p), [1, 2, 3], tag)
+            a[0] = 9  # a copy
+            self.assertEqual(p[0], 1, tag)
+            self.assertEqual(len(pmt.from_numpy(np.array([], dtype=dtype))), 0)
+        p = pmt.from_numpy(np.array([-1, -128, 127], dtype=np.int8))
+        self.assertEqual(pmt.s8vector_elements(p), [-1, -128, 127])
+        p = pmt.from_numpy(np.array([-(1 << 63), (1 << 63) - 1], dtype=np.int64))
+        self.assertEqual(pmt.s64vector_elements(p), [-(1 << 63), (1 << 63) - 1])
+        p = pmt.from_numpy(np.array([(1 << 64) - 1], dtype=np.uint64))
+        self.assertEqual(pmt.u64vector_elements(p), [(1 << 64) - 1])
+
+    def test_from_numpy_layouts(self):
+        base = np.arange(24, dtype=np.int32)
+        cases = [
+            base[::2],                               # strided
+            base[::-1],                              # reversed
+            base.reshape(4, 6),                      # 2-D, flattened in C order
+            base.reshape(4, 6).T,                    # transposed
+            np.asfortranarray(base.reshape(4, 6)),   # Fortran order
+            base.reshape(2, 3, 4)[:, ::-1, ::2],     # 3-D, mixed strides
+            base[5:6],                               # one element
+            np.array(7, dtype=np.int32),             # 0-D
+        ]
+        for a in cases:
+            expected = [int(x) for x in a.flatten()]
+            self.assertEqual(pmt.s32vector_elements(pmt.from_numpy(a)), expected)
+            # to_pmt() agrees
+            self.assertEqual(pmt.s32vector_elements(pmt.to_pmt(a)), expected)
+
+    def test_from_numpy_unsupported(self):
+        for a in (np.array([True, False]), np.array([1.0], dtype=np.float16),
+                  np.array(['a']), np.array([object()]),
+                  np.array([1.0], dtype=np.longdouble),
+                  np.array([1], dtype=np.dtype(np.int32).newbyteorder())):
+            with self.assertRaises(TypeError, msg=str(a.dtype)):
+                pmt.from_numpy(a)
+        for a in ([1, 2, 3], 1, None, pmt.from_long(1)):
+            with self.assertRaises(TypeError):
+                pmt.from_numpy(a)
+
+    def test_roundtrip_values(self):
+        rng = np.random.default_rng(1)
+        for tag, dtype in self.types:
+            if np.issubdtype(dtype, np.integer):
+                info = np.iinfo(dtype)
+                a = rng.integers(info.min, info.max, size=1000, dtype=dtype, endpoint=True)
+            elif np.issubdtype(dtype, np.complexfloating):
+                a = (rng.normal(size=1000) + 1j * rng.normal(size=1000)).astype(dtype)
+            else:
+                a = rng.normal(size=1000).astype(dtype)
+                a[:3] = [np.inf, -np.inf, np.nan]
+            p = pmt.from_numpy(a)
+            self.assertEqual(p.view().tobytes(), a.tobytes(), tag)
+            self.assertEqual(p.to_numpy().tobytes(), a.tobytes(), tag)
+            self.assertEqual(pmt.from_bytes(p.to_bytes()).view().tobytes(), a.tobytes(), tag)
+
+    def test_to_pmt_matches_elementwise_conversion(self):
+        # pmt.to_pmt()/to_python() on arrays copy the data as one block now;
+        # the result must be what the element by element conversion gave
+        rng = np.random.default_rng(2)
+        for dtype, tag in ((np.uint8, 'u8'), (np.uint16, 'u16'), (np.uint32, 'u32'),
+                           (np.int16, 's16'), (np.int32, 's32'),
+                           (np.float32, 'f32'), (np.float64, 'f64'),
+                           (np.complex64, 'c32'), (np.complex128, 'c64')):
+            if np.issubdtype(dtype, np.integer):
+                info = np.iinfo(dtype)
+                a = rng.integers(info.min, info.max, size=(10, 7), dtype=dtype, endpoint=True)
+                convert = int
+            elif np.issubdtype(dtype, np.complexfloating):
+                a = (rng.normal(size=(10, 7)) + 1j * rng.normal(size=(10, 7))).astype(dtype)
+                convert = complex
+            else:
+                a = rng.normal(size=(10, 7)).astype(dtype)
+                convert = float
+            p = pmt.to_pmt(a)
+            old = getattr(pmt, 'init_%svector' % tag)(a.size, list(map(convert, np.ravel(a))))
+            self.assertTrue(getattr(pmt, 'is_%svector' % tag)(p), tag)
+            self.assertTrue(pmt.equal(p, old), tag)
+            self.assertEqual(p.to_bytes(), old.to_bytes(), tag)
+            back = pmt.to_python(p)
+            old_back = np.array(getattr(pmt, '%svector_elements' % tag)(p), dtype=dtype)
+            self.assertEqual(back.dtype, old_back.dtype, tag)
+            self.assertEqual(back.tobytes(), old_back.tobytes(), tag)
+            self.assertTrue(back.flags.writeable and back.flags.owndata, tag)
+
+    def test_legacy_mappings_still_honoured(self):
+        from pmt import pmt_to_python as pmt2py
+        # int8 arrays keep their (odd) historic conversion to u8vectors
+        p = pmt.to_pmt(np.array([1, 2], dtype=np.int8))
+        self.assertTrue(pmt.is_u8vector(p))
+        # entries added to the mapping tables are used
+        key = np.dtype(np.int64)
+        self.assertNotIn(key, pmt2py.numpy_mappings)
+        pmt2py.numpy_mappings[key] = (pmt.init_s64vector, int, pmt.s64vector_elements,
+                                      pmt.is_s64vector)
+        try:
+            p = pmt.to_pmt(np.array([-1, 2], dtype=np.int64))
+            self.assertTrue(pmt.is_s64vector(p))
+            self.assertEqual(pmt.s64vector_elements(p), [-1, 2])
+        finally:
+            del pmt2py.numpy_mappings[key]
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -448,3 +448,108 @@ def __reduce__(self):
         # the EOF object has no representation of its own in the wire format
         return (_eof, ())
     return (from_bytes, (pmt.serialize_str(self),))
+
+
+# ---------------------------------------------------------------------------
+# Numbers and arrays
+#
+# There is no __index__: pybind11 takes any object with an __index__ for an
+# integer, without considering further overloads. pmt.mp(pmt.from_long(1)),
+# for instance, would then no longer make a tuple of that PMT.
+#
+# There is no __array__ and no buffer interface either: numpy would use them
+# when it finds PMTs inside of lists, so numpy.array([p, q]) would no longer
+# be an array of two PMT objects. Use p.view() and p.to_numpy().
+# ---------------------------------------------------------------------------
+
+@_method
+def __int__(self):
+    if pmt.is_integer(self):
+        return pmt.to_long(self)
+    if pmt.is_uint64(self):
+        return pmt.to_uint64(self)
+    # Not for real PMTs: bound C++ functions use __int__ to convert their
+    # arguments, and would silently truncate them. Use int(float(p)).
+    raise TypeError("can't convert PMT %s to int" % _type_name(self))
+
+
+@_method
+def __float__(self):
+    if pmt.is_integer(self):
+        return float(pmt.to_long(self))
+    if pmt.is_uint64(self):
+        return float(pmt.to_uint64(self))
+    if pmt.is_real(self):
+        return pmt.to_double(self)
+    raise TypeError("can't convert PMT %s to float" % _type_name(self))
+
+
+@_method
+def __complex__(self):
+    if pmt.is_complex(self):
+        return pmt.to_complex(self)
+    if pmt.is_integer(self) or pmt.is_uint64(self) or pmt.is_real(self):
+        return complex(float(self))
+    raise TypeError("can't convert PMT %s to complex" % _type_name(self))
+
+
+def _require_uniform_vector(p, what):
+    if not isinstance(p, pmt_base):
+        raise TypeError("%s() needs a uniform vector PMT, not %s" % (what, type(p).__name__))
+    if not pmt.is_uniform_vector(p):
+        raise TypeError("PMT %s is not a uniform vector, it has no %s()" % (_type_name(p), what))
+
+
+@_method
+def _view(self):
+    """
+    A read-only numpy array that shares the memory of this uniform vector
+    PMT: nothing is copied, and changes made to the PMT show in the array.
+    The array keeps the PMT alive.
+
+    Use to_numpy() for an independent, writable array.
+    """
+    _require_uniform_vector(self, 'view')
+    return pmt._uvector_view(self)
+
+
+def to_numpy(p):
+    """
+    The elements of a uniform vector PMT as a new numpy array of the
+    matching dtype (u8vector -> uint8, c32vector -> complex64, ...).
+    """
+    _require_uniform_vector(p, 'to_numpy')
+    return pmt._uvector_view(p).copy()
+
+
+_method(to_numpy)
+
+
+def from_numpy(array):
+    """
+    A uniform vector PMT holding a copy of the elements of a numpy array,
+    of the type matching its dtype (uint8 -> u8vector, complex64 ->
+    c32vector, ...). Arrays of more than one dimension are flattened.
+
+    All twelve uniform vector types are supported. Arrays of other dtypes
+    (bool, float16, ...) raise a TypeError; they are not converted silently.
+    """
+    import numpy
+    if not isinstance(array, numpy.ndarray):
+        raise TypeError("from_numpy() needs a numpy array, not %s" % type(array).__name__)
+    if not array.dtype.isnative:
+        raise TypeError("no uniform vector type for numpy arrays of "
+                        "non-native byte order (dtype %s)" % array.dtype)
+    return pmt._uvector_from_array(numpy.ascontiguousarray(array).reshape(-1))
+
+
+# p.dtype is a property, as it is for numpy arrays
+def _dtype_property(self):
+    """ The numpy dtype of the elements of a uniform vector PMT """
+    if not pmt.is_uniform_vector(self):
+        # an AttributeError, so that hasattr(p, 'dtype') tells
+        raise AttributeError("PMT %s has no dtype" % _type_name(self))
+    return pmt._uvector_view(self).dtype
+
+
+pmt_base.dtype = property(_dtype_property)

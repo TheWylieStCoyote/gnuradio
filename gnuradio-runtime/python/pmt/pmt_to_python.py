@@ -84,9 +84,22 @@ uvector_mappings = dict(
     [(numpy_mappings[key][3], (numpy_mappings[key][2], key)) for key in numpy_mappings])
 
 
+# The entries of the mappings above for which the data can be copied as one
+# block: the uniform vector type has the item type of the numpy dtype.
+# (Entries that were changed or added from outside take the generic path.)
+_block_copy_dtypes = dict(
+    (key, numpy_mappings[key]) for key in numpy_mappings
+    if key != numpy.dtype(numpy.int8))
+_block_copy_checks = dict(
+    (test_func, uvector_mappings[test_func]) for test_func in uvector_mappings)
+
+
 def numpy_to_uvector(numpy_array):
     try:
         mapping = numpy_mappings[numpy_array.dtype]
+        if _block_copy_dtypes.get(numpy_array.dtype) is mapping:
+            return pmt._uvector_from_array(
+                numpy.ascontiguousarray(numpy_array).reshape(-1))
         pc = list(map(mapping[1], numpy.ravel(numpy_array)))
         return mapping[0](numpy_array.size, pc)
     except KeyError:
@@ -99,6 +112,8 @@ def uvector_to_numpy(uvector):
     for test_func in list(uvector_mappings.keys()):
         if test_func(uvector):
             match = uvector_mappings[test_func]
+            if _block_copy_checks.get(test_func) is match:
+                return numpy.array(pmt._uvector_view(uvector), dtype=match[1])
             return numpy.array(match[0](uvector), dtype=match[1])
     else:
         raise ValueError(

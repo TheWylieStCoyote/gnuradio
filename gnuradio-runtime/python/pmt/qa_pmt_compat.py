@@ -139,13 +139,27 @@ class test_pmt_compat(unittest.TestCase):
         self.assertTrue(pmt.is_symbol(pmt.mp("3")))
 
     def test_vector_arguments_reject_pmts(self):
-        # functions taking a std::vector do not accept PMT containers
+        # Functions taking a std::vector do not accept PMT containers.
+        #
+        # Number PMTs are left out here: they convert with int(), float()
+        # and complex(), so like Python numbers they are accepted for
+        # arguments of bound functions that take a C++ number (which
+        # includes the pointer overloads of the functions used here). That
+        # can only make calls work that used to raise a TypeError; it has
+        # no influence on which overload is chosen, see
+        # test_overload_resolution.
+        numbers = ('zero', 'long', 'uint64', 'double', 'complex')
         for name, p in samples().items():
+            if name in numbers:
+                continue
             with self.assertRaises(TypeError, msg=name) as cm:
                 pmt.init_u8vector(2, p)
             self.assertIn("incompatible function arguments", str(cm.exception), name)
             with self.assertRaises(TypeError, msg=name) as cm:
                 pmt.init_f32vector(2, p)
+            self.assertIn("incompatible function arguments", str(cm.exception), name)
+            with self.assertRaises(TypeError, msg=name) as cm:
+                pmt.init_c32vector(2, p)
             self.assertIn("incompatible function arguments", str(cm.exception), name)
 
     def test_conversions_unchanged(self):
