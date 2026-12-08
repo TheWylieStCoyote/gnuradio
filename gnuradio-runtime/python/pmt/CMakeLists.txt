@@ -10,7 +10,7 @@ include(GrPython)
 ########################################################################
 # Install python files
 ########################################################################
-gr_python_install(FILES __init__.py pmt_dataclass.py pmt_extensions.py pmt_functions.py pmt_pdu.py
+gr_python_install(FILES __init__.py pmt_dataclass.py pmt_extensions.py pmt_functions.py pmt_json.py pmt_pdu.py
                         pmt_to_python.py
                   DESTINATION ${GR_PYTHON_DIR}/pmt)
 

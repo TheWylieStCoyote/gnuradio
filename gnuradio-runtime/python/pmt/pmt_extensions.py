@@ -1169,7 +1169,7 @@ Besides the type checks, a PMT has
 - ``to_list()``, ``car`` and ``cdr`` for lists and pairs,
 - ``view()``, ``to_numpy()`` and ``dtype`` for uniform vectors,
 - ``pdu_meta`` and ``pdu_data`` for PDUs,
-- ``to_bytes()`` and support for pickle and copy,
+- ``to_bytes()`` and support for pickle and copy, and ``to_json()``,
 - ``type_name()`` and ``to_repr()``, which tell what it is,
 - ``to_dataclass()``, which reads a dict into a dataclass.
 

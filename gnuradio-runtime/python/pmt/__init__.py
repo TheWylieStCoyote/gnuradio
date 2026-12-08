@@ -117,6 +117,9 @@ from .pmt_extensions import make_dict, make_list
 # Mapping between dataclasses and dict PMTs (see pmt_dataclass.py)
 from .pmt_dataclass import from_dataclass, DataclassError
 
+# PMTs as JSON (see pmt_json.py)
+from .pmt_json import from_json
+
 # Making, taking apart and modifying PDUs (see pmt_pdu.py)
 from .pmt_pdu import make_pdu, split_pdu, pdu_with_meta, pdu_without_meta, pdu_with_data
 
@@ -176,7 +179,7 @@ __all__ = [
     'PMT_NIL', 'PMT_T', 'PMT_F', 'PMT_EOF',
     # conversion from and to Python objects
     'to_python', 'to_pmt', 'to_pair', 'from_bytes', 'from_numpy',
-    'to_numpy', 'from_dataclass', 'DataclassError',
+    'to_numpy', 'from_dataclass', 'DataclassError', 'from_json',
     # lists
     'make_list',
     # PDUs

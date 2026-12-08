@@ -276,6 +276,33 @@ def serialization():
     show("the copy", clone)
 
 
+def json_text():
+    section("JSON")
+    msg = pmt.to_pmt({'freq': 915e6, 'gains': [10, 2.5], 'name': 'rx'})
+    show("msg.to_json()", msg.to_json())
+    show("msg.to_json(sort_keys=True)", msg.to_json(sort_keys=True))
+    show("pmt.from_json('{\"on\": true, \"n\": [1, 2.0]}')", pmt.from_json('{"on": true, "n": [1, 2.0]}'))
+
+    # Plain JSON, the default, is for readers that don't know PMTs: it has
+    # arrays and numbers, not tuples, uniform vectors and uint64
+    rx_time = pmt.make_tuple(pmt.from_uint64(1700000000), 0.25)
+    show("rx_time.to_json()", rx_time.to_json())
+    show("... read back", pmt.from_json(rx_time.to_json()).to_repr())
+    show("u8vector", pmt.init_u8vector(3, [1, 2, 3]).to_json())
+    show("complex", pmt.from_complex(1, 2).to_json())
+    show("PDU", pmt.make_pdu({'seq': 1}, b'ab').to_json())
+
+    # Typed JSON keeps the types, and is read back as what was written
+    show("rx_time.to_json(typed=True)", rx_time.to_json(typed=True))
+    back = pmt.from_json(rx_time.to_json(typed=True))
+    show("... read back", back.to_repr())
+    show("... equal", pmt.equal(back, rx_time))
+    show("u8vector, typed", pmt.init_u8vector(3, [1, 2, 3]).to_json(typed=True))
+    show("what JSON has stays as it is", msg.to_json(typed=True, sort_keys=True))
+    show_error("pmt.from_json('{\"__pmt__\": \"nosuch\"}')", lambda: pmt.from_json('{"__pmt__": "nosuch"}'))
+    show_error("pmt.from_json('[1,')", lambda: pmt.from_json('[1,'))
+
+
 def introspection():
     section("Introspection")
     # repr() and str() are unchanged, and cannot tell these two apart
@@ -460,6 +487,7 @@ def main():
     numbers()
     numpy_arrays()
     serialization()
+    json_text()
     introspection()
     exceptions()
     matching()
