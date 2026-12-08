@@ -10,6 +10,7 @@
 #
 
 from gnuradio import gr, gr_unittest
+import numpy as np
 import pmt
 
 
@@ -49,6 +50,113 @@ class test_tag_utils (gr_unittest.TestCase):
         self.assertTrue(t != t2)
         self.assertFalse(t > t2)
         self.assertFalse(t < t)
+
+    def test_python_values_in_constructor(self):
+        t = gr.tag_t(offset=10, key='rx_freq', value=915e6)
+        self.assertEqual(t.offset, 10)
+        self.assertTrue(pmt.eq(t.key, pmt.intern('rx_freq')))
+        self.assertTrue(pmt.equal(t.value, pmt.from_double(915e6)))
+        self.assertTrue(pmt.eq(t.srcid, pmt.PMT_F))
+
+        t = gr.tag_t(7, 'k', {'gain': 10, 'taps': [1, 2]}, 'src')
+        self.assertEqual(t.offset, 7)
+        self.assertEqual(pmt.to_python(t.value), {'gain': 10, 'taps': [1, 2]})
+        self.assertTrue(pmt.eq(t.srcid, pmt.intern('src')))
+
+        # PMTs are taken as they are
+        key, value = pmt.intern('k'), pmt.from_long(3)
+        t = gr.tag_t(1, key, value)
+        self.assertIs(t.key, key)
+        self.assertIs(t.value, value)
+
+        # every field is optional
+        t = gr.tag_t(value=5)
+        self.assertEqual(t.offset, 0)
+        self.assertTrue(pmt.is_null(t.key))
+        self.assertEqual(pmt.to_long(t.value), 5)
+        self.assertEqual(gr.tag_t(2 ** 64 - 1).offset, 2 ** 64 - 1)
+        self.assertEqual(gr.tag_t(offset=np.uint64(12)).offset, 12)
+
+    def test_constructor_as_it_was(self):
+        t = gr.tag_t()
+        self.assertEqual(t.offset, 0)
+        self.assertTrue(pmt.is_null(t.key))
+        self.assertTrue(pmt.is_null(t.value))
+        self.assertTrue(pmt.eq(t.srcid, pmt.PMT_F))
+
+        t = gr.tag_t(3, 'k', 4)
+        for copy in (gr.tag_t(t), gr.tag_t(rhs=t)):
+            self.assertIsNot(copy, t)
+            self.assertEqual(copy.offset, 3)
+            self.assertIs(copy.key, t.key)
+            self.assertIs(copy.value, t.value)
+
+        class my_tag(gr.tag_t):
+            def __init__(self, note):
+                gr.tag_t.__init__(self)
+                self.note = note
+        self.assertEqual(my_tag('x').note, 'x')
+        self.assertEqual(my_tag('x').offset, 0)
+
+    def test_constructor_errors(self):
+        for args, kwargs in (((1, 2, 3, 4, 5), {}), ((), {'foo': 1}), ((1,), {'offset': 2}),
+                             ((), {'rhs': 3}), (('x',), {}), ((-1,), {}), ((2 ** 64,), {}),
+                             ((1.5,), {}), ((1, 'k', object()), {}), ((1, None), {}),
+                             ((), {'value': None}), ((), {'srcid': None}),
+                             ((gr.tag_t(), 'k'), {})):
+            with self.assertRaises(TypeError, msg=(args, kwargs)):
+                gr.tag_t(*args, **kwargs)
+        with self.assertRaisesRegex(TypeError, 'use pmt.PMT_NIL'):
+            gr.tag_t(1, 'k', None)
+
+    def test_python_values_in_assignment(self):
+        t = gr.tag_t()
+        t.key = 'rx_time'
+        t.value = (1700000000, 0.25)
+        t.srcid = 'usrp'
+        self.assertTrue(pmt.eq(t.key, pmt.intern('rx_time')))
+        self.assertTrue(pmt.is_tuple(t.value))
+        self.assertEqual(pmt.to_python(t.value), (1700000000, 0.25))
+        self.assertTrue(pmt.eq(t.srcid, pmt.intern('usrp')))
+        t.value = 2.5
+        self.assertTrue(pmt.is_real(t.value))
+        t.value = np.arange(3, dtype=np.float32)
+        self.assertTrue(pmt.is_f32vector(t.value))
+
+        # a PMT is assigned as it is, and read as a PMT
+        value = pmt.from_long(1)
+        t.value = value
+        self.assertIs(t.value, value)
+        self.assertIsInstance(t.key, pmt.pmt_base)
+
+        # what was an error and has no PMT still is one
+        for name in ('key', 'value', 'srcid'):
+            with self.assertRaises(TypeError):
+                setattr(t, name, object())
+            self.assertIsInstance(getattr(t, name), pmt.pmt_base)
+        with self.assertRaises(TypeError):
+            t.offset = 'x'
+        with self.assertRaises(TypeError):
+            t.offset = -1
+        # None was accepted, and still is
+        t.value = None
+        self.assertIsNone(t.value)
+
+    def test_repr(self):
+        t = gr.tag_t(10, 'rx_freq', 915e6)
+        self.assertEqual(repr(t), '<gr.tag_t offset=10 key=rx_freq value=9.15e+08 srcid=#f>')
+        self.assertEqual(str(t), repr(t))
+        self.assertEqual(repr(gr.tag_t()), '<gr.tag_t offset=0 key=() value=() srcid=#f>')
+        t.value = None
+        self.assertEqual(repr(t), '<gr.tag_t offset=10 key=rx_freq value=None srcid=#f>')
+
+    def test_identity_is_unchanged(self):
+        a, b = gr.tag_t(1, 'k', 2), gr.tag_t(1, 'k', 2)
+        self.assertTrue(a == a)
+        self.assertFalse(a == b)
+        self.assertEqual(len({a, b, a}), 2)
+        self.assertTrue(gr.tag_t(1) < gr.tag_t(2))
+        self.assertTrue(gr.tag_t.offset_compare(gr.tag_t(1), gr.tag_t(2)))
 
     def test_002(self):
         offset = 10
