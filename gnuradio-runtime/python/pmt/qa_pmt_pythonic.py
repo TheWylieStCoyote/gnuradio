@@ -10,6 +10,7 @@
 
 """ Tests for the Pythonic additions to the PMT API """
 
+import sys
 import unittest
 from ctypes import sizeof, c_long
 import pmt
@@ -785,6 +786,194 @@ class test_value(unittest.TestCase):
         value = v.value
         value[0] = 9
         self.assertEqual(v.value, [1, 2])
+
+
+class test_introspection(unittest.TestCase):
+
+    def samples(self):
+        return [
+            ('null', pmt.PMT_NIL),
+            ('null', pmt.make_dict()),
+            ('bool', pmt.PMT_T),
+            ('bool', pmt.PMT_F),
+            ('eof', pmt.PMT_EOF),
+            ('symbol', pmt.intern("7")),
+            ('symbol', pmt.intern("it's \"quoted\"\n")),
+            ('symbol', pmt.intern("héllo")),
+            ('integer', pmt.from_long(7)),
+            ('integer', pmt.from_long(LONG_MIN)),
+            ('integer', pmt.from_long(LONG_MAX)),
+            ('uint64', pmt.from_uint64(7)),
+            ('uint64', pmt.from_uint64((1 << 64) - 1)),
+            ('real', pmt.from_double(7)),
+            ('real', pmt.from_double(-2.5e-300)),
+            ('real', pmt.from_double(float('inf'))),
+            ('real', pmt.from_double(float('-inf'))),
+            ('complex', pmt.from_complex(1, -2)),
+            ('complex', pmt.from_complex(float('inf'), 0)),
+            ('pair', pmt.cons(pmt.from_long(1), pmt.intern("cdr"))),
+            ('pair', pmt.list3(pmt.from_long(1), pmt.PMT_NIL, pmt.intern("three"))),
+            ('dict', pmt.to_pmt({'a': 1, 'b': {'c': [1, 'x', None]}, 7: 2.5})),
+            ('tuple', pmt.make_tuple()),
+            ('tuple', pmt.to_pmt((1,))),
+            ('tuple', pmt.to_pmt((1, 'x', (2.5,)))),
+            ('vector', pmt.make_vector(0, pmt.PMT_NIL)),
+            ('vector', pmt.to_pmt([1, 'x', [2.5, []], {'k': (1, 2)}])),
+            ('u8vector', pmt.init_u8vector(0, [])),
+            ('u8vector', pmt.init_u8vector(3, [1, 2, 255])),
+            ('s8vector', pmt.init_s8vector(2, [-1, 1])),
+            ('u16vector', pmt.init_u16vector(2, [1, 65535])),
+            ('s16vector', pmt.init_s16vector(2, [-1, 1])),
+            ('u32vector', pmt.init_u32vector(2, [1, 1 << 31])),
+            ('s32vector', pmt.init_s32vector(2, [-1, 1])),
+            ('u64vector', pmt.init_u64vector(2, [1, 1 << 63])),
+            ('s64vector', pmt.init_s64vector(2, [-1, 1])),
+            ('f32vector', pmt.init_f32vector(3, [1.5, -2.5, float('inf')])),
+            ('f64vector', pmt.init_f64vector(2, [1.5, 1e-300])),
+            ('c32vector', pmt.init_c32vector(2, [1 + 2j, -1j])),
+            ('c64vector', pmt.init_c64vector(2, [1 + 2j, complex(float('-inf'), 0)])),
+            ('pair', pmt.cons(pmt.to_pmt({'meta': 1}), pmt.init_u8vector(2, [1, 2]))),
+        ]
+
+    def test_type_name(self):
+        for name, p in self.samples():
+            self.assertEqual(p.type_name(), name, repr(p))
+
+    def test_to_repr_examples(self):
+        self.assertEqual(pmt.from_long(7).to_repr(), "pmt.from_long(7)")
+        self.assertEqual(pmt.from_uint64(7).to_repr(), "pmt.from_uint64(7)")
+        self.assertEqual(pmt.from_double(7).to_repr(), "pmt.from_double(7.0)")
+        self.assertEqual(pmt.intern("7").to_repr(), "pmt.intern('7')")
+        self.assertEqual(pmt.from_complex(7, 0).to_repr(), "pmt.from_complex(7.0, 0.0)")
+        self.assertEqual(pmt.PMT_NIL.to_repr(), "pmt.PMT_NIL")
+        self.assertEqual(pmt.PMT_T.to_repr(), "pmt.PMT_T")
+        self.assertEqual(pmt.init_u8vector(2, [1, 2]).to_repr(), "pmt.init_u8vector(2, [1, 2])")
+        self.assertEqual(pmt.to_pmt({'a': [1, 2.5]}).to_repr(),
+                         "pmt.to_pmt({pmt.intern('a'): "
+                         "pmt.to_pmt([pmt.from_long(1), pmt.from_double(2.5)])})")
+        self.assertEqual(pmt.to_pmt((1,)).to_repr(), "pmt.to_pmt((pmt.from_long(1),))")
+        # what repr() can't tell apart
+        ambiguous = [pmt.from_long(7), pmt.from_uint64(7), pmt.from_double(7), pmt.intern("7")]
+        self.assertEqual(len({repr(p) for p in ambiguous}), 1)
+        self.assertEqual(len({p.to_repr() for p in ambiguous}), 4)
+
+    def test_to_repr_evaluates_to_the_same_pmt(self):
+        for name, p in self.samples():
+            text = p.to_repr()
+            q = eval(text, {'pmt': pmt})
+            self.assertEqual(q.type_name(), name, text)
+            self.assertTrue(pmt.equal(p, q), text)
+            self.assertEqual(q.to_repr(), text)
+            if name != 'tuple' or len(p):
+                self.assertEqual(q.to_bytes(), p.to_bytes(), text)
+
+    def test_to_repr_nan(self):
+        q = eval(pmt.from_double(float('nan')).to_repr(), {'pmt': pmt})
+        self.assertTrue(pmt.is_real(q))
+        self.assertNotEqual(float(q), float(q))
+        q = eval(pmt.init_f32vector(1, [float('nan')]).to_repr(), {'pmt': pmt})
+        self.assertTrue(np.isnan(q.view()).all())
+
+    def test_to_repr_long_list(self):
+        # lists are chains of pairs; no recursion per element
+        lst = pmt.PMT_NIL
+        for i in range(20000):
+            lst = pmt.cons(pmt.from_long(i), lst)
+        text = lst.to_repr()
+        self.assertTrue(text.startswith("pmt.cons(pmt.from_long(19999), pmt.cons("))
+        self.assertTrue(text.endswith("pmt.PMT_NIL" + ")" * 20000))
+
+    def test_repr_unchanged(self):
+        self.assertEqual(repr(pmt.from_long(7)), "7")
+        self.assertEqual(repr(pmt.intern("7")), "7")
+        self.assertEqual(str(pmt.to_pmt({'a': [1, 2.5]})), "((a . #(1 2.5)))")
+
+    @unittest.skipIf(sys.version_info < (3, 10), "match needs Python 3.10")
+    def test_match(self):
+        source = '''
+def classify(p):
+    match p:
+        case pmt.pmt_base(bool() as b):
+            return ('bool', b)
+        case pmt.pmt_base(str() as s):
+            return ('str', s)
+        case pmt.pmt_base(int() as i):
+            return ('int', i)
+        case pmt.pmt_base(float(value)):
+            return ('float', value)
+        case pmt.pmt_base({'cmd': str() as cmd, **rest}):
+            return ('command', cmd, rest)
+        case pmt.pmt_base([x, y]):
+            return ('two', x, y)
+        case pmt.pmt_base(value=None):
+            return ('none',)
+        case pmt.pmt_base():
+            return ('other',)
+    return ('not a pmt',)
+'''
+        namespace = {'pmt': pmt}
+        exec(source, namespace)
+        classify = namespace['classify']
+        self.assertEqual(classify(pmt.PMT_T), ('bool', True))
+        self.assertEqual(classify(pmt.intern("7")), ('str', "7"))
+        self.assertEqual(classify(pmt.from_long(7)), ('int', 7))
+        self.assertEqual(classify(pmt.from_double(7)), ('float', 7.0))
+        self.assertEqual(classify(pmt.to_pmt({'cmd': 'tune', 'freq': 1e6})),
+                         ('command', 'tune', {'freq': 1e6}))
+        self.assertEqual(classify(pmt.to_pmt([1, 'x'])), ('two', 1, 'x'))
+        self.assertEqual(classify(pmt.PMT_NIL), ('none',))
+        self.assertEqual(classify(pmt.from_complex(1, 2)), ('other',))
+        self.assertEqual(classify(7), ('not a pmt',))
+        self.assertEqual(pmt.pmt_base.__match_args__, ('value',))
+
+
+class test_stubs(unittest.TestCase):
+
+    def setUp(self):
+        import ast
+        import os
+        srcdir = os.environ.get('srcdir', os.path.dirname(os.path.abspath(__file__)))
+        path = os.path.join(srcdir, '__init__.pyi')
+        if not os.path.exists(path):
+            self.skipTest("stub file not found")
+        self.assertTrue(os.path.exists(os.path.join(srcdir, 'py.typed')))
+        with open(path) as f:
+            tree = ast.parse(f.read())
+        self.names = set()
+        self.methods = {}
+        for node in tree.body:
+            if isinstance(node, ast.FunctionDef):
+                self.names.add(node.name)
+            elif isinstance(node, ast.AnnAssign):
+                self.names.add(node.target.id)
+            elif isinstance(node, ast.ClassDef):
+                self.names.add(node.name)
+                members = self.methods.setdefault(node.name, set())
+                for item in node.body:
+                    if isinstance(item, ast.FunctionDef):
+                        members.add(item.name)
+                    elif isinstance(item, ast.AnnAssign):
+                        members.add(item.target.id)
+
+    def test_module_is_covered(self):
+        # functions, classes and the PMT constants
+        public = {name for name in dir(pmt)
+                  if not name.startswith('_') and
+                  (callable(getattr(pmt, name)) or isinstance(getattr(pmt, name), pmt.pmt_base))}
+        declared = {name for name in self.names if not name.startswith('_')}
+        self.assertEqual(public - declared, set(), "missing in __init__.pyi")
+        self.assertEqual(declared - public, set(), "declared in __init__.pyi, but not in pmt")
+
+    def test_pmt_base_is_covered(self):
+        declared = self.methods['pmt_base']
+        # p[key] is implemented without __getitem__/__setitem__ methods
+        public = {name for name in vars(pmt.pmt_base) if not name.startswith('_')}
+        self.assertEqual(public - declared, set(), "missing in __init__.pyi")
+        for name in declared - {'__getitem__', '__setitem__'}:
+            self.assertTrue(hasattr(pmt.pmt_base, name), name)
+        for name in ('__len__', '__bool__', '__iter__', '__contains__', '__reduce__',
+                     '__int__', '__float__', '__complex__', '__match_args__'):
+            self.assertIn(name, declared)
 
 
 if __name__ == '__main__':

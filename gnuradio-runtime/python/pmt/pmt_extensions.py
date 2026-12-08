@@ -84,13 +84,13 @@ _type_names = (
     ('uint64', pmt.is_uint64),
     ('real', pmt.is_real),
     ('complex', pmt.is_complex),
+    ('eof', pmt.is_eof_object),
     ('dict', pmt.is_dict),
     ('pair', pmt.is_pair),
     ('tuple', pmt.is_tuple),
     ('vector', pmt.is_vector),
 ) + tuple((name, check) for name, check, _, _, _ in _uvector_types) + (
     ('any', pmt.is_any),
-    ('eof', pmt.is_eof_object),
 )
 
 
@@ -568,3 +568,131 @@ def _value(self):
 
 
 pmt_base.value = property(_value)
+
+
+# ---------------------------------------------------------------------------
+# Introspection
+#
+# repr(p) and str(p) are what they always were, the output of
+# pmt.write_string(p), in which pmt.from_long(7) and pmt.intern("7") look
+# the same. type_name() and to_repr() tell them apart.
+# ---------------------------------------------------------------------------
+
+def _pmt_type_name(self):
+    """
+    The name of the type of this PMT: 'null', 'bool', 'symbol', 'integer',
+    'uint64', 'real', 'complex', 'pair', 'dict', 'tuple', 'vector',
+    'u8vector' ... 'c64vector', 'any' or 'eof'.
+
+    The null PMT, which is also the empty dict and the empty list, is 'null'.
+    """
+    return _type_name(self)
+
+
+_attach(_pmt_type_name, 'type_name')
+
+
+def _symbol_repr(p):
+    try:
+        return 'pmt.intern(%r)' % pmt.symbol_to_string(p)
+    except UnicodeDecodeError:
+        return '<pmt symbol, not UTF-8>'
+
+
+def _scalar_repr(p):
+    """ The expression for a PMT that is not a container, or None """
+    if pmt.is_null(p):
+        return 'pmt.PMT_NIL'
+    if pmt.is_eof_object(p):
+        return 'pmt.PMT_EOF'
+    if pmt.is_bool(p):
+        return 'pmt.PMT_T' if pmt.is_true(p) else 'pmt.PMT_F'
+    if pmt.is_symbol(p):
+        return _symbol_repr(p)
+    if pmt.is_integer(p):
+        return 'pmt.from_long(%r)' % pmt.to_long(p)
+    if pmt.is_uint64(p):
+        return 'pmt.from_uint64(%r)' % pmt.to_uint64(p)
+    if pmt.is_real(p):
+        return 'pmt.from_double(%s)' % _float_repr(pmt.to_double(p))
+    if pmt.is_complex(p):
+        z = pmt.to_complex(p)
+        return 'pmt.from_complex(%s, %s)' % (_float_repr(z.real), _float_repr(z.imag))
+    if pmt.is_uniform_vector(p):
+        name, _, _, _, elements = _uvector_type(p)
+        values = ', '.join(_number_repr(x) for x in elements(p))
+        return 'pmt.init_%s(%d, [%s])' % (name, pmt.length(p), values)
+    if not (pmt.is_pair(p) or pmt.is_tuple(p) or pmt.is_vector(p)):
+        return '<pmt %s>' % _type_name(p)
+    return None
+
+
+def _float_repr(x):
+    # inf and nan are not Python expressions
+    return repr(x) if x == x and x not in (float('inf'), float('-inf')) else "float('%r')" % x
+
+
+def _number_repr(x):
+    if isinstance(x, complex):
+        return 'complex(%s, %s)' % (_float_repr(x.real), _float_repr(x.imag))
+    if isinstance(x, float):
+        return _float_repr(x)
+    return repr(x)
+
+
+@_method
+def _to_repr(self):
+    """
+    An unambiguous representation of this PMT, as the Python expression
+    that builds it::
+
+        >>> pmt.from_long(7).to_repr()
+        'pmt.from_long(7)'
+        >>> pmt.intern("7").to_repr()
+        "pmt.intern('7')"
+        >>> pmt.to_pmt({'a': [1, 2.5]}).to_repr()
+        "pmt.to_pmt({pmt.intern('a'): pmt.to_pmt([pmt.from_long(1), pmt.from_double(2.5)])})"
+
+    repr(p) and str(p) keep giving the traditional, compact form
+    (``pmt.write_string(p)``), which doesn't tell the types of numbers and
+    symbols. Uniform vectors are written out in full here.
+    """
+    # Iterative, as lists are chains of pairs of any length. The work list
+    # holds PMTs still to be written and str pieces to be emitted as is.
+    out = []
+    todo = [self]
+    while todo:
+        p = todo.pop()
+        if isinstance(p, str):
+            out.append(p)
+            continue
+        text = _scalar_repr(p)
+        if text is not None:
+            out.append(text)
+        elif pmt.is_dict(p):
+            # written in reverse: pmt.to_pmt() adds the items one by one,
+            # and each item added goes to the front of the dict
+            pieces = ['pmt.to_pmt({']
+            for k, v in reversed(_dict_pairs(p)):
+                pieces += [k, ': ', v, ', ']
+            todo.extend(reversed(pieces[:-1] + ['})']))
+        elif pmt.is_pair(p):
+            todo.extend(reversed(['pmt.cons(', pmt.car(p), ', ', pmt.cdr(p), ')']))
+        else:
+            # tuple or vector
+            elements = list(p)
+            pieces = ['pmt.to_pmt(' + ('(' if pmt.is_tuple(p) else '[')]
+            for e in elements:
+                pieces += [e, ', ']
+            if pmt.is_tuple(p):
+                # keep the comma behind the only element of a 1-tuple
+                closing = '))' if len(elements) != 1 else ',))'
+                pieces = (pieces[:-1] if elements else pieces) + [closing]
+            else:
+                pieces = (pieces[:-1] if elements else pieces) + ['])']
+            todo.extend(reversed(pieces))
+    return ''.join(out)
+
+
+# For "match" statements: case pmt.pmt_base(str() as s) matches on p.value
+pmt_base.__match_args__ = ('value',)
