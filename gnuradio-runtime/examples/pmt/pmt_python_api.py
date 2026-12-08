@@ -190,7 +190,11 @@ def sequence_access():
     show("[item.value for item in vector]", [item.value for item in vector])
     show("'two' in vector", 'two' in vector)
     show_error("vector[3]", lambda: vector[3])
-    show_error("vector[0:2]", lambda: vector[0:2])
+
+    # A slice is a new PMT of the same type
+    show("vector[0:2]", vector[0:2])
+    show("vector[::-1]", vector[::-1])
+    show("pmt.make_tuple(1, 'a', 2.5)[1:]", pmt.make_tuple(1, 'a', 2.5)[1:])
 
     # Vectors can be changed in place; the value is converted with to_pmt()
     vector[0] = 'one'
@@ -200,6 +204,14 @@ def sequence_access():
     show("samples[0]", samples[0])
     samples[1] = 7.5
     show("after samples[1] = 7.5", samples)
+    show("samples[:2].to_repr()", samples[:2].to_repr())
+    # Slices can be assigned, the length can't change
+    samples[1:] = [0.25, 0.5]
+    show("after samples[1:] = [0.25, 0.5]", samples)
+
+    def resize():
+        samples[1:] = [0.25]
+    show_error("samples[1:] = [0.25]", resize)
 
     # Tuples can be read, not changed
     pair = pmt.to_pmt((1, 'a'))

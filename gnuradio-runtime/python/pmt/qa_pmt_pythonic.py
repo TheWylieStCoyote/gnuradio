@@ -205,8 +205,6 @@ class test_containers(unittest.TestCase):
                 p['a']
             with self.assertRaises(TypeError):
                 p[1.0]
-            with self.assertRaises(TypeError):
-                p[0:1]
 
     def test_sequence_iteration(self):
         self.assertEqual([e.to_python() for e in self.v], [1, 'x', 2.5])
@@ -283,6 +281,162 @@ class test_containers(unittest.TestCase):
         self.assertFalse(hasattr(pmt.pmt_base, '__getitem__'))
         with self.assertRaises(TypeError):
             pmt.init_s16vector(3, self.u)
+
+
+class test_slicing(unittest.TestCase):
+
+    SLICES = [slice(None), slice(1, 3), slice(None, 2), slice(2, None), slice(-2, None),
+              slice(None, None, 2), slice(None, None, -1), slice(4, 0, -2), slice(1, 1),
+              slice(3, 1), slice(10, 20), slice(-20, 2), slice(0, 100, 3), slice(None, None, 7)]
+
+    def assertPmtEqual(self, a, b):
+        self.assertTrue(pmt.equal(a, b), "%s != %s" % (a, b))
+
+    def test_vector(self):
+        values = [1, 'two', 3.0, [4], {'five': 5}, (6,)]
+        for n in (0, 1, len(values)):
+            v = pmt.to_pmt(values[:n])
+            for s in self.SLICES:
+                part = v[s]
+                self.assertTrue(pmt.is_vector(part), s)
+                self.assertPmtEqual(part, pmt.to_pmt(values[:n][s]))
+                self.assertEqual(len(part), len(values[:n][s]))
+        # a new vector of the same elements
+        v = pmt.to_pmt(values)
+        part = v[1:3]
+        self.assertIs(part[0], v[1])
+        part[0] = 'changed'
+        self.assertEqual(v.to_python(), values)
+        self.assertIsNot(v[:], v)
+
+    def test_tuple(self):
+        for n in (0, 1, 5, 10, 11, 25):
+            values = tuple(range(n))
+            t = pmt.to_pmt(values)
+            for s in self.SLICES:
+                part = t[s]
+                self.assertTrue(pmt.is_tuple(part), s)
+                self.assertEqual(part.to_python(), values[s])
+        t = pmt.to_pmt(('a', [1], 2.5))
+        self.assertIs(t[1:][0], t[1])
+
+    def test_uniform_vector(self):
+        for tag, dtype in (('u8', np.uint8), ('s8', np.int8), ('u16', np.uint16),
+                           ('s16', np.int16), ('u32', np.uint32), ('s32', np.int32),
+                           ('u64', np.uint64), ('s64', np.int64), ('f32', np.float32),
+                           ('f64', np.float64), ('c32', np.complex64), ('c64', np.complex128)):
+            for n in (0, 1, 6):
+                array = np.arange(n).astype(dtype)
+                u = pmt.from_numpy(array)
+                for s in self.SLICES:
+                    part = u[s]
+                    self.assertEqual(part.type_name(), tag + 'vector')
+                    self.assertTrue(pmt.is_uniform_vector(part))
+                    np.testing.assert_array_equal(part.to_numpy(), array[s])
+        # a copy, not a view
+        u = pmt.init_u8vector(4, [1, 2, 3, 4])
+        part = u[1:3]
+        part[0] = 99
+        u[2] = 77
+        self.assertEqual(list(u), [1, 2, 77, 4])
+        self.assertEqual(list(part), [99, 3])
+
+    def test_slice_errors(self):
+        for p in (pmt.to_pmt([1, 2, 3]), pmt.to_pmt((1, 2, 3)), pmt.init_u8vector(3, [1, 2, 3])):
+            with self.assertRaises(TypeError):
+                p[1.5:]
+            with self.assertRaises(TypeError):
+                p['a':]
+            with self.assertRaises(ValueError):
+                p[::0]
+            with self.assertRaises(TypeError):
+                del p[0:1]
+            with self.assertRaises(TypeError):
+                p[0, 1]
+        # not sequences: as it was
+        for p in (pmt.from_long(1), pmt.intern('abc'), pmt.list2(pmt.PMT_T, pmt.PMT_F),
+                  pmt.cons(pmt.PMT_T, pmt.PMT_F)):
+            with self.assertRaisesRegex(TypeError, 'not subscriptable'):
+                p[0:1]
+            with self.assertRaises(TypeError):
+                p[0:1] = [1]
+        for p in (pmt.to_pmt({'a': 1}), pmt.PMT_NIL):
+            with self.assertRaises(KeyError):
+                p[0:1]
+            with self.assertRaisesRegex(TypeError, 'immutable'):
+                p[0:1] = [1]
+
+    def test_assign_vector(self):
+        v = pmt.to_pmt([1, 2, 3, 4])
+        v[1:3] = ['a', pmt.from_double(2.5)]
+        self.assertEqual(v.to_python(), [1, 'a', 2.5, 4])
+        v[::2] = (x for x in ([0], {'k': 1}))
+        self.assertEqual(v.to_python(), [[0], 'a', {'k': 1}, 4])
+        v[::-1] = pmt.to_pmt([1, 2, 3, 4])
+        self.assertEqual(v.to_python(), [4, 3, 2, 1])
+        v[:] = v[::-1]
+        self.assertEqual(v.to_python(), [1, 2, 3, 4])
+        v[2:2] = []
+        v[9:] = []
+        self.assertEqual(v.to_python(), [1, 2, 3, 4])
+        # the length is fixed
+        for s, values in ((slice(1, 3), [1]), (slice(1, 3), [1, 2, 3]), (slice(2, 2), [1]),
+                          (slice(None), []), (slice(None, None, 2), [1, 2, 3])):
+            with self.assertRaisesRegex(ValueError, 'fixed length'):
+                v[s] = values
+        with self.assertRaisesRegex(TypeError, 'iterable'):
+            v[1:3] = 5
+        # nothing is assigned if one of the values can't be
+        with self.assertRaises(ValueError):
+            v[:] = [9, 9, 9, object()]
+        self.assertEqual(v.to_python(), [1, 2, 3, 4])
+
+    def test_assign_uniform_vector(self):
+        u = pmt.init_s16vector(5, [1, 2, 3, 4, 5])
+        u[1:3] = [-7, 8]
+        self.assertEqual(list(u), [1, -7, 8, 4, 5])
+        u[::2] = np.array([10, 20, 30], dtype=np.int16)
+        self.assertEqual(list(u), [10, -7, 20, 4, 30])
+        u[:2] = u[3:]
+        self.assertEqual(list(u), [4, 30, 20, 4, 30])
+        # overlapping: the values are read before any is assigned
+        u[1:] = u.view()[:-1]
+        self.assertEqual(list(u), [4, 4, 30, 20, 4])
+        u[::-1] = range(5)
+        self.assertEqual(list(u), [4, 3, 2, 1, 0])
+        self.assertEqual(u.type_name(), 's16vector')
+        for s, values in ((slice(1, 3), [1]), (slice(None), range(6)), (slice(2, 2), [1])):
+            with self.assertRaisesRegex(ValueError, 'fixed length'):
+                u[s] = values
+        with self.assertRaisesRegex(TypeError, 'iterable'):
+            u[1:3] = 5
+        # nothing is assigned if one of the values can't be
+        for values in ([9, 9, 'x', 9, 9], [9, 9, 9, 9, 100000], [9, 9, 9, 9, None]):
+            with self.assertRaises(TypeError):
+                u[:] = values
+            self.assertEqual(list(u), [4, 3, 2, 1, 0])
+        c = pmt.init_c32vector(3, [1, 2, 3])
+        c[1:] = [1j, 2.5]
+        self.assertEqual(list(c), [1, 1j, 2.5])
+        f = pmt.init_f64vector(3, [1, 2, 3])
+        f[:2] = [0.5, 7]
+        self.assertEqual(list(f), [0.5, 7.0, 3.0])
+
+    def test_tuples_are_immutable(self):
+        t = pmt.to_pmt((1, 2, 3))
+        with self.assertRaisesRegex(TypeError, 'does not support item assignment'):
+            t[0:2] = [1, 2]
+        self.assertEqual(t.to_python(), (1, 2, 3))
+
+    def test_indexing_is_unchanged(self):
+        v = pmt.to_pmt([1, 2, 3])
+        self.assertEqual(pmt.to_long(v[-1]), 3)
+        with self.assertRaises(IndexError):
+            v[3]
+        with self.assertRaisesRegex(TypeError, 'indices must be integers'):
+            v['a']
+        with self.assertRaisesRegex(TypeError, 'indices must be integers'):
+            v['a'] = 1
 
 
 class test_serialization(unittest.TestCase):

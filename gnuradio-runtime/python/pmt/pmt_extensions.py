@@ -155,9 +155,12 @@ def _dict_pairs(d):
     return pairs
 
 
+def _slice_indices(p, index):
+    """ The indices of the elements of a sequence PMT that a slice selects """
+    return range(*index.indices(pmt.length(p)))
+
+
 def _sequence_index(p, index):
-    if isinstance(index, slice):
-        raise TypeError("PMT %s does not support slicing" % _type_name(p))
     try:
         i = index.__index__()
     except AttributeError:
@@ -218,8 +221,15 @@ def _getitem(self, key):
 
     A key may be a PMT or a Python value (a str for a symbol), a missing one
     raises a KeyError. An index may be negative, one out of range raises an
-    IndexError. Slices are not supported. Elements of vectors and tuples
-    are PMTs, elements of uniform vectors are Python numbers.
+    IndexError. Elements of vectors and tuples are PMTs, elements of uniform
+    vectors are Python numbers.
+
+    A slice gives a new PMT of the same type with the selected elements: a
+    vector of a vector, a tuple of a tuple, and a uniform vector of the same
+    kind of a uniform vector. The elements of a uniform vector are copied,
+    those of a vector or tuple are the same PMTs as in the original. For a
+    numpy array that shares the memory of a uniform vector instead, slice
+    ``p.view()``.
 
         >>> d = pmt.to_pmt({'freq': 915e6})
         >>> d['freq']
@@ -230,6 +240,12 @@ def _getitem(self, key):
         3
         >>> pmt.init_f32vector(2, [0.5, 1.5])[1]
         1.5
+        >>> pmt.to_pmt((1, 2, 3))[1:]
+        {2 3}
+        >>> pmt.to_pmt([1, 2, 3, 4])[::-1]
+        #(4 3 2 1)
+        >>> pmt.init_u8vector(5, [1, 2, 3, 4, 5])[:2].to_repr()
+        'pmt.init_u8vector(2, [1, 2])'
     """
     if _is_mapping(self):
         k = _key_to_pmt(key)
@@ -237,6 +253,8 @@ def _getitem(self, key):
         if value is _missing:
             raise KeyError(key)
         return value
+    if isinstance(key, slice):
+        return _getslice(self, key)
     if pmt.is_vector(self):
         return pmt.vector_ref(self, _sequence_index(self, key))
     if pmt.is_tuple(self):
@@ -246,12 +264,63 @@ def _getitem(self, key):
     raise TypeError("PMT %s is not subscriptable" % _type_name(self))
 
 
+def _getslice(p, index):
+    if pmt.is_vector(p):
+        indices = _slice_indices(p, index)
+        result = pmt.make_vector(len(indices), pmt.get_PMT_NIL())
+        for k, i in enumerate(indices):
+            pmt.vector_set(result, k, pmt.vector_ref(p, i))
+        return result
+    if pmt.is_tuple(p):
+        from .pmt_to_python import tuple_from_pmts
+        return tuple_from_pmts([pmt.tuple_ref(p, i) for i in _slice_indices(p, index)])
+    if pmt.is_uniform_vector(p):
+        return from_numpy(pmt._uvector_view(p)[index])
+    raise TypeError("PMT %s is not subscriptable" % _type_name(p))
+
+
+def _setslice(p, index, values):
+    """
+    Set the elements of a vector or uniform vector PMT that a slice selects.
+    Either all of them are set or, if there is an error, none.
+    """
+    from .pmt_to_python import python_to_pmt
+    name = _type_name(p)
+    indices = _slice_indices(p, index)
+    try:
+        values = list(values)
+    except TypeError:
+        raise TypeError("a slice of a PMT %s is assigned from an iterable, not from %s" %
+                        (name, type(values).__name__)) from None
+    if len(values) != len(indices):
+        raise ValueError("PMT %s has a fixed length: a slice of %d elements can't be "
+                         "assigned %d" % (name, len(indices), len(values)))
+    if pmt.is_vector(p):
+        values = [python_to_pmt(value) for value in values]
+        for i, value in zip(indices, values):
+            pmt.vector_set(p, i, value)
+        return
+    _, _, ref, set_, _ = _uvector_type(p)
+    old = [ref(p, i) for i in indices]
+    try:
+        for i, value in zip(indices, values):
+            set_(p, i, value)
+    except BaseException:
+        for i, value in zip(indices, old):
+            set_(p, i, value)
+        raise
+
+
 @_private_method
 def _setitem(self, key, value):
     """
     Implements ``p[index] = value`` for vector and uniform vector PMTs,
     which are changed in place. The value for a vector may be a PMT or a
     Python object, which is converted with ``pmt.to_pmt()``.
+
+    A slice is assigned from an iterable of as many values as it selects
+    elements; vectors have a fixed length, so that any other number raises a
+    ValueError.
 
     Dict and tuple PMTs are immutable and raise a TypeError;
     ``pmt.dict_add(d, key, value)`` returns a new dict.
@@ -264,9 +333,21 @@ def _setitem(self, key, value):
         >>> u[-1] = 9
         >>> u
         #[1 2 9]
+        >>> u[:2] = [7, 8]
+        >>> u
+        #[7 8 9]
+        >>> v[1:] = ['b', 2.5]
+        >>> v
+        #(a b 2.5)
+        >>> v[:] = [0]
+        Traceback (most recent call last):
+            ...
+        ValueError: PMT vector has a fixed length: a slice of 3 elements can't be assigned 1
     """
     from .pmt_to_python import python_to_pmt
-    if pmt.is_vector(self):
+    if isinstance(key, slice) and (pmt.is_vector(self) or pmt.is_uniform_vector(self)):
+        _setslice(self, key, value)
+    elif pmt.is_vector(self):
         pmt.vector_set(self, _sequence_index(self, key), python_to_pmt(value))
     elif pmt.is_uniform_vector(self):
         _uvector_type(self)[3](self, _sequence_index(self, key), value)
