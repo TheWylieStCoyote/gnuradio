@@ -188,7 +188,7 @@ class test_pmt_compat(unittest.TestCase):
             self.assertTrue((back == arr.ravel()).all())
             self.assertTrue(back.flags.writeable)
         with self.assertRaises(ValueError):
-            pmt.to_pmt(np.arange(3, dtype=np.int64))
+            pmt.to_pmt(np.arange(3, dtype=np.float16))
         with self.assertRaises(ValueError):
             pmt.to_pmt(object())
 

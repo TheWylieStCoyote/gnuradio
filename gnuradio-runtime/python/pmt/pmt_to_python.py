@@ -7,8 +7,13 @@
 
 
 from . import pmt_python as pmt
+import array
+import collections
+import collections.abc
+import ctypes
 import numpy
 import threading
+import types
 
 # SWIG isn't taking in the #define PMT_NIL;
 # getting the singleton locally.
@@ -72,12 +77,11 @@ numpy_mappings = {
     numpy.dtype(numpy.int8): (pmt.init_s8vector, int, pmt.s8vector_elements, pmt.is_s8vector),
     numpy.dtype(numpy.int16): (pmt.init_s16vector, int, pmt.s16vector_elements, pmt.is_s16vector),
     numpy.dtype(numpy.int32): (pmt.init_s32vector, int, pmt.s32vector_elements, pmt.is_s32vector),
-    #    numpy.dtype(numpy.int64): (pmt.init_s64vector, int, pmt.s64vector_elements, pmt.is_s64vector),
+    numpy.dtype(numpy.int64): (pmt.init_s64vector, int, pmt.s64vector_elements, pmt.is_s64vector),
     numpy.dtype(numpy.uint8): (pmt.init_u8vector, int, pmt.u8vector_elements, pmt.is_u8vector),
     numpy.dtype(numpy.uint16): (pmt.init_u16vector, int, pmt.u16vector_elements, pmt.is_u16vector),
     numpy.dtype(numpy.uint32): (pmt.init_u32vector, int, pmt.u32vector_elements, pmt.is_u32vector),
-    #    numpy.dtype(numpy.uint64): (pmt.init_u64vector, int, pmt.u64vector_elements, pmt.is_u64vector),
-    numpy.dtype(numpy.byte): (pmt.init_u8vector, int, pmt.u8vector_elements, pmt.is_u8vector),
+    numpy.dtype(numpy.uint64): (pmt.init_u64vector, int, pmt.u64vector_elements, pmt.is_u64vector),
 }
 
 uvector_mappings = dict(
@@ -87,14 +91,15 @@ uvector_mappings = dict(
 # The entries of the mappings above for which the data can be copied as one
 # block: the uniform vector type has the item type of the numpy dtype.
 # (Entries that were changed or added from outside take the generic path.)
-_block_copy_dtypes = dict(
-    (key, numpy_mappings[key]) for key in numpy_mappings
-    if key != numpy.dtype(numpy.int8))
+_block_copy_dtypes = dict(numpy_mappings)
 _block_copy_checks = dict(
     (test_func, uvector_mappings[test_func]) for test_func in uvector_mappings)
 
 
 def numpy_to_uvector(numpy_array):
+    if not numpy_array.dtype.isnative:
+        # uniform vectors are in the byte order of the machine
+        numpy_array = numpy_array.astype(numpy_array.dtype.newbyteorder('='))
     try:
         mapping = numpy_mappings[numpy_array.dtype]
         if _block_copy_dtypes.get(numpy_array.dtype) is mapping:
@@ -120,12 +125,59 @@ def uvector_to_numpy(uvector):
             "unsupported uvector data type for conversion to numpy array %s" % (uvector))
 
 
+class IntegerRangeError(OverflowError, TypeError):
+    """
+    Raised for a Python int that no PMT can hold. (Also a TypeError, as that
+    is what such an int used to be reported with.)
+    """
+
+
+# pmt.from_long() takes a C long, which is 32 bits wide on some platforms
+_LONG_MAX = (1 << (8 * ctypes.sizeof(ctypes.c_long) - 1)) - 1
+_LONG_MIN = -_LONG_MAX - 1
+
+
+def pmt_from_int(x):
+    """ An integer PMT, or a uint64 PMT if the value only fits into that """
+    x = int(x)
+    if _LONG_MIN <= x <= _LONG_MAX:
+        return pmt.from_long(x)
+    if 0 <= x < (1 << 64):
+        return pmt.from_uint64(x)
+    raise IntegerRangeError("integer %d is out of range for a PMT" % x)
+
+
+def pmt_from_buffer(p):
+    """ A uniform vector PMT with a copy of the data of a buffer object """
+    if isinstance(p, (bytes, bytearray)):
+        return numpy_to_uvector(numpy.frombuffer(p, dtype=numpy.uint8))
+    # memoryview and array.array have an item type of their own
+    return numpy_to_uvector(numpy.asarray(p))
+
+
+# Python types without a row in type_mappings below; these are only looked
+# at for values none of the rows accepts. (type or types, from python)
+_iterable_types = (set, frozenset, range, collections.deque, types.GeneratorType,
+                   collections.abc.KeysView, collections.abc.ValuesView,
+                   collections.abc.ItemsView)
+_more_type_mappings = (
+    (numpy.bool_, lambda x: pmt.from_bool(bool(x))),
+    (numpy.integer, pmt_from_int),
+    (numpy.floating, lambda x: pmt.from_double(float(x))),
+    (numpy.complexfloating, lambda x: pmt.from_complex(complex(x))),
+    ((bytes, bytearray, memoryview, array.array), pmt_from_buffer),
+    (collections.abc.Mapping, lambda x: pmt_from_dict(x)),
+    (_iterable_types, lambda x: pmt_from_vector(list(x))),
+)
+_container_types = (list, tuple, dict, collections.abc.Mapping) + _iterable_types
+
+
 type_mappings = (  # python type, check pmt type, to python, from python
     (None, pmt.is_null, lambda x: None, lambda x: PMT_NIL),
     (bool, pmt.is_bool, pmt.to_bool, pmt.from_bool),
     (str, pmt.is_symbol, pmt.symbol_to_string, pmt.string_to_symbol),
     (str, lambda x: False, None, lambda x: pmt.string_to_symbol(x.encode('utf-8'))),
-    (int, pmt.is_integer, pmt.to_long, pmt.from_long),
+    (int, pmt.is_integer, pmt.to_long, lambda x: pmt_from_int(x)),
     (int, pmt.is_uint64, lambda x: int(pmt.to_uint64(x)), pmt.from_uint64),
     (float, pmt.is_real, pmt.to_double, pmt.from_double),
     (complex, pmt.is_complex, pmt.to_complex, pmt.from_complex),
@@ -160,7 +212,7 @@ def python_to_pmt(p):
     # in Python containers.
     if isinstance(p, pmt.pmt_base):
         return p
-    if isinstance(p, (list, tuple, dict)):
+    if isinstance(p, _container_types):
         ids = _active.__dict__.setdefault('ids', set())
         if id(p) in ids:
             raise ValueError(
@@ -179,6 +231,9 @@ def _python_to_pmt(p):
             if p is None:
                 return from_python(p)
         elif isinstance(p, python_type):
+            return from_python(p)
+    for python_type, from_python in _more_type_mappings:
+        if isinstance(p, python_type):
             return from_python(p)
     raise ValueError("can't convert %s type to pmt (%s)" % (type(p), p))
 

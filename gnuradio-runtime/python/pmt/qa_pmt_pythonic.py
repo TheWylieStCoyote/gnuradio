@@ -736,18 +736,15 @@ class test_arrays(unittest.TestCase):
 
     def test_legacy_mappings_still_honoured(self):
         from pmt import pmt_to_python as pmt2py
-        # int8 arrays keep their (odd) historic conversion to u8vectors
-        p = pmt.to_pmt(np.array([1, 2], dtype=np.int8))
-        self.assertTrue(pmt.is_u8vector(p))
         # entries added to the mapping tables are used
-        key = np.dtype(np.int64)
+        key = np.dtype(np.float16)
         self.assertNotIn(key, pmt2py.numpy_mappings)
-        pmt2py.numpy_mappings[key] = (pmt.init_s64vector, int, pmt.s64vector_elements,
-                                      pmt.is_s64vector)
+        pmt2py.numpy_mappings[key] = (pmt.init_f32vector, float, pmt.f32vector_elements,
+                                      pmt.is_f32vector)
         try:
-            p = pmt.to_pmt(np.array([-1, 2], dtype=np.int64))
-            self.assertTrue(pmt.is_s64vector(p))
-            self.assertEqual(pmt.s64vector_elements(p), [-1, 2])
+            p = pmt.to_pmt(np.array([-1, 2.5], dtype=np.float16))
+            self.assertTrue(pmt.is_f32vector(p))
+            self.assertEqual(pmt.f32vector_elements(p), [-1, 2.5])
         finally:
             del pmt2py.numpy_mappings[key]
 

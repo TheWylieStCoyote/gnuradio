@@ -16,6 +16,8 @@ is in addition to the functional API (pmt.dict_ref(), pmt.to_long(), ...),
 which keeps working as before.
 """
 
+import array
+import collections
 import copy
 import pickle
 import sys
@@ -62,6 +64,39 @@ def conversion():
     loop = [1]
     loop.append(loop)
     show_error("pmt.to_pmt(loop)", lambda: pmt.to_pmt(loop))
+
+
+def more_inputs():
+    section("What to_pmt() accepts")
+    # numpy scalars, as they come out of arrays and numpy functions
+    show("to_pmt(np.int32(3))", pmt.to_pmt(np.int32(3)).type_name())
+    show("to_pmt(np.float32(0.5))", pmt.to_pmt(np.float32(0.5)).type_name())
+    show("to_pmt(np.complex64(1j))", pmt.to_pmt(np.complex64(1j)).type_name())
+    show("to_pmt(np.float32(1) > 0)", pmt.to_pmt(np.float32(1) > 0))
+
+    # ints that only fit into an unsigned 64 bit integer
+    show("to_pmt(2**64 - 1)", pmt.to_pmt(2**64 - 1).type_name())
+    show_error("to_pmt(2**64)", lambda: pmt.to_pmt(2**64))
+
+    # arrays of every uniform vector type, in either byte order
+    for dtype in (np.int8, np.int64, np.uint64, '>f4'):
+        show("to_pmt(array of %s)" % np.dtype(dtype),
+             pmt.to_pmt(np.array([1, 2], dtype=dtype)).type_name())
+    show("int8 array, there and back",
+         pmt.to_python(pmt.to_pmt(np.array([-1, 1], dtype=np.int8))))
+    show_error("to_pmt(array of bool)", lambda: pmt.to_pmt(np.array([True])))
+
+    # bytes and other buffers become uniform vectors
+    show("to_pmt(b'\\x01\\xff')", pmt.to_pmt(b'\x01\xff'))
+    show("to_pmt(bytearray(2))", pmt.to_pmt(bytearray(2)).type_name())
+    show("to_pmt(array.array('f', [1.5]))", pmt.to_pmt(array.array('f', [1.5])).type_name())
+
+    # other iterables become vectors, other mappings become dicts
+    show("to_pmt(range(3))", pmt.to_pmt(range(3)))
+    show("to_pmt({1, 2})", pmt.to_pmt({1, 2}).type_name())
+    show("to_pmt(x * 2 for x in ...)", pmt.to_pmt(x * 2 for x in range(3)))
+    show("to_pmt({'a': 1}.keys())", pmt.to_pmt({'a': 1}.keys()))
+    show("to_pmt(OrderedDict(a=1))", pmt.to_pmt(collections.OrderedDict(a=1)))
 
 
 def dict_access():
@@ -291,6 +326,7 @@ def unchanged():
 
 def main():
     conversion()
+    more_inputs()
     dict_access()
     sequence_access()
     numbers()
