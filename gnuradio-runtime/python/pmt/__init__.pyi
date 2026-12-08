@@ -141,6 +141,7 @@ class out_of_range(exception, IndexError):
 class notimplemented(exception, NotImplementedError):
     """ The operation is not implemented for this type of PMT """
 
+class LossyConversionError(error, ValueError): ...
 class DataclassError(error, ValueError):
     path: str
     problem: str
@@ -153,7 +154,7 @@ PMT_EOF: pmt_base
 
 # Implemented in Python
 def to_python(p: pmt_base) -> Any: ...
-def to_pmt(p: Any) -> pmt_base: ...
+def to_pmt(p: Any, dtype: Any = None, strict: bool | None = None) -> pmt_base: ...
 @overload
 def register_converter(cls: type) -> Callable[[Callable[[Any], Any]], Callable[[Any], Any]]: ...
 @overload

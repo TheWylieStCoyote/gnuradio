@@ -30,7 +30,8 @@ class test_pmt_examples(unittest.TestCase):
 
     def test_pmt_python_api(self):
         output = self.run_example('pmt_python_api.py')
-        for title in ("Conversion", "What to_pmt() accepts", "Classes that convert themselves",
+        for title in ("Conversion", "What to_pmt() accepts", "to_pmt() with a dtype, and strict",
+                      "Classes that convert themselves",
                       "Python values as function arguments",
                       "Dicts as mappings", "Dict and list helpers",
                       "Vectors, tuples and uniform vectors as sequences", "Numbers",

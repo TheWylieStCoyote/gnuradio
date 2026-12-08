@@ -30,6 +30,7 @@ import ctypes
 import numpy
 import threading
 import types
+import warnings
 
 # SWIG isn't taking in the #define PMT_NIL;
 # getting the singleton locally.
@@ -411,7 +412,7 @@ def _converter(cls):
     return None, None
 
 
-def python_to_pmt(p):
+def python_to_pmt(p, dtype=None, strict=None):
     """
     Convert a Python object, with everything nested in it, to a PMT.
     Available as ``pmt.to_pmt(p)``.
@@ -477,11 +478,218 @@ def python_to_pmt(p):
     dtype without a uniform vector type (bool, float16, ...) and for a
     container that contains itself. An int that fits neither a long nor a
     uint64 raises an IntegerRangeError, which is an OverflowError.
+
+    **dtype** asks for numbers of one type. With it, a list, or any other
+    sequence or iterable of numbers, becomes a uniform vector, which is what
+    blocks expect as the data of a PDU, in place of a vector of PMTs:
+
+        >>> pmt.to_pmt([0.5, 1.5])
+        #(0.5 1.5)
+        >>> pmt.to_pmt([0.5, 1.5], dtype=numpy.float32).type_name()
+        'f32vector'
+        >>> pmt.to_pmt(range(4), dtype='uint8')
+        #[0 1 2 3]
+
+    An array or uniform vector PMT of another type is converted to it. A
+    single number becomes the PMT that holds numbers of that type: a uint64
+    for uint64, an integer for the other integer types, a real for the float
+    and a complex for the complex types.
+
+        >>> pmt.to_pmt(3, dtype=numpy.uint64).type_name()
+        'uint64'
+        >>> pmt.to_pmt(3, dtype=float)
+        3
+
+    The dtype is one of the twelve that have a uniform vector type, or a
+    ValueError is raised. It applies to p as a whole, not to what is nested
+    in it: anything that is neither a number nor made of numbers, like a
+    dict or a str, raises a TypeError. The numbers are converted as numpy
+    does with ``astype()``: 1.5 becomes 1 and 300 becomes 44 as a uint8. (A
+    number too large for 64 bits raises an OverflowError, though.)
+
+    **strict=True** raises a ``pmt.LossyConversionError``, which is a
+    ValueError, where something would be lost without notice otherwise:
+
+    - an empty dict, which becomes the null PMT and is read back as None
+    - an array that does not have one dimension, which is flattened
+    - a set, whose elements have no order that could be kept
+    - a dict with keys that become the same PMT, like 'a' and pmt.intern('a')
+    - with dtype, a number the dtype can't hold: a fraction or a number out
+      of range for an integer type, an imaginary part for a type that is not
+      complex. (Rounding to the precision of a float type does not count.)
+
+        >>> pmt.to_pmt({'meta': {}}, strict=True)
+        Traceback (most recent call last):
+            ...
+        pmt.pmt_to_python.LossyConversionError: an empty dict becomes the null PMT, which is read back as None
+        >>> pmt.to_pmt([1, 300], dtype=numpy.uint8, strict=True)
+        Traceback (most recent call last):
+            ...
+        pmt.pmt_to_python.LossyConversionError: 300 is out of range for uint8
+
+    This holds for everything nested in p as well. The default, None, is not
+    strict, except in a ``__pmt__()`` method or converter that is called by
+    a strict conversion: there it is as strict as that.
     """
+    if dtype is None and strict is None:
+        return _to_pmt(p)
+    state = _active.__dict__
+    outer = state.get('strict', False)
+    if strict is not None:
+        state['strict'] = bool(strict)
+    try:
+        if dtype is not None:
+            return _to_pmt_of_dtype(p, dtype, state.get('strict', False))
+        return _to_pmt(p)
+    finally:
+        state['strict'] = outer
+
+
+class LossyConversionError(pmt.error, ValueError):
+    """
+    Raised by ``pmt.to_pmt(p, strict=True)`` for a value that can't be
+    converted to a PMT without losing something. A ValueError.
+    """
+
+
+def _check_lossless(p):
+    """ Raise a LossyConversionError for what to_pmt() loses something of """
+    if isinstance(p, collections.abc.Mapping):
+        if len(p) == 0:
+            raise LossyConversionError(
+                "an empty dict becomes the null PMT, which is read back as None")
+    elif isinstance(p, (numpy.ndarray, memoryview)):
+        if p.ndim != 1:
+            raise LossyConversionError(
+                "an array of %d dimensions would be flattened: uniform vectors have one" % p.ndim)
+    elif isinstance(p, (set, frozenset)):
+        raise LossyConversionError(
+            "the elements of a %s have no order that could be kept in a vector" %
+            type(p).__name__)
+
+
+def _is_lossless(source, cast):
+    """ Whether all numbers of the array source are what they are in cast, or name one """
+    if cast.dtype.kind == 'c' or source.size == 0:
+        return None
+    if source.dtype.kind == 'c':
+        if numpy.any(source.imag != 0):
+            return source[source.imag != 0].flat[0]
+        source = source.real
+    if cast.dtype.kind == 'f':
+        return None
+    info = numpy.iinfo(cast.dtype)
+    flat = source.reshape(-1)
+    if source.dtype.kind == 'f':
+        bad = ~numpy.isfinite(flat) | (flat != numpy.floor(flat))
+        if numpy.any(bad):
+            return flat[bad][0]
+    for extreme in (flat.min(), flat.max()):
+        if not info.min <= int(extreme) <= info.max:
+            return extreme
+    return None
+
+
+def _cast(source, dtype, strict):
+    """ The array source as one of the dtype, as astype() makes it """
+    if source.dtype == dtype:
+        return source
+    with warnings.catch_warnings():
+        # that an imaginary part is dropped is what was asked for, or an error
+        warnings.simplefilter('ignore')
+        with numpy.errstate(all='ignore'):
+            cast = source.astype(dtype)
+    if strict:
+        lost = _is_lossless(source, cast)
+        if lost is not None:
+            value = lost.item()
+            raise LossyConversionError(
+                "%r %s %s" % (value, "is out of range for" if isinstance(value, int) or (
+                    isinstance(value, float) and value == numpy.floor(value))
+                    else "can't be held by", dtype))
+    return cast
+
+
+_numbers = (bool, int, float, complex, numpy.number, numpy.bool_)
+
+
+def _to_pmt_of_dtype(p, dtype, strict):
+    dtype = numpy.dtype(dtype)
+    if not dtype.isnative:
+        dtype = dtype.newbyteorder('=')
+    if dtype not in numpy_mappings:
+        raise ValueError("no uniform vector type for dtype %s" % dtype)
+    if isinstance(p, pmt.pmt_base):
+        if not pmt.is_uniform_vector(p):
+            raise TypeError("dtype is for numbers and sequences of numbers, not for a PMT "
+                            "that is not a uniform vector")
+        source = uvector_to_numpy(p)
+        if source.dtype == dtype:
+            return p
+        return numpy_to_uvector(_cast(source, dtype, strict))
+    if isinstance(p, _numbers):
+        value = _cast(numpy.asarray(p), dtype, strict)[()]
+        if dtype.kind == 'c':
+            return pmt.from_complex(complex(value))
+        if dtype.kind == 'f':
+            return pmt.from_double(float(value))
+        if dtype == numpy.uint64:
+            return pmt.from_uint64(int(value))
+        return pmt_from_int(int(value))
+    if p is None or isinstance(p, (str, collections.abc.Mapping)) or not isinstance(
+            p, (collections.abc.Iterable, memoryview)):
+        raise TypeError("dtype is for numbers and sequences of numbers, not for %s" %
+                        type(p).__name__)
+    if strict:
+        _check_lossless(p)
+    if isinstance(p, (bytes, bytearray)):
+        source = numpy.frombuffer(p, dtype=numpy.uint8)
+    else:
+        if not isinstance(p, (numpy.ndarray, memoryview, array.array, list, tuple)):
+            p = list(p)
+        source = numpy.asarray(p)
+    if strict and source.ndim != 1:
+        raise LossyConversionError(
+            "an array of %d dimensions would be flattened: uniform vectors have one" %
+            source.ndim)
+    if source.size == 0:
+        source = source.astype(dtype)
+    kind = source.dtype.kind
+    if kind in 'biufc' and not (
+            dtype.kind in 'iu' and kind == 'f' and isinstance(p, (list, tuple)) and
+            numpy.any(numpy.abs(source) >= 2.0 ** 53) and
+            any(isinstance(e, int) and abs(e) >= 2 ** 53 for e in p)):
+        return numpy_to_uvector(_cast(source, dtype, strict))
+    # Not what numpy has a type of numbers for, or one that does not hold
+    # them exactly: ints that need more than 64 bits, or 64 bits next to
+    # negative ones. numpy is given the numbers one by one.
+    elements = source.reshape(-1).tolist() if kind == 'O' else list(p)
+    if not all(isinstance(e, _numbers) for e in elements):
+        raise TypeError("dtype is for numbers and sequences of numbers, not for a sequence "
+                        "with %s" % next(type(e).__name__ for e in elements
+                                         if not isinstance(e, _numbers)))
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            cast = numpy.asarray(elements, dtype=dtype)
+    except OverflowError:
+        if strict:
+            raise LossyConversionError("not all of the numbers are in the range of %s" %
+                                       dtype) from None
+        raise
+    if strict and cast.astype(object).tolist() != elements:
+        raise LossyConversionError("not all of the numbers can be held by %s" % dtype)
+    return numpy_to_uvector(cast)
+
+
+def _to_pmt(p):
     # PMTs are passed through, so already-converted values can be nested
     # in Python containers.
     if isinstance(p, pmt.pmt_base):
         return p
+    strict = _active.__dict__.get('strict')
+    if strict:
+        _check_lossless(p)
     cls = type(p)
     if cls not in _plain_types:
         convert, name = _converter(cls)
@@ -503,9 +711,14 @@ def python_to_pmt(p):
                 "can't convert self-referential %s to pmt" % (type(p).__name__))
         ids.add(id(p))
         try:
-            return _python_to_pmt(p)
+            result = _python_to_pmt(p)
         finally:
             ids.discard(id(p))
+        if strict and isinstance(p, collections.abc.Mapping) and pmt.length(result) != len(p):
+            raise LossyConversionError(
+                "%d of the keys of a dict become the same PMT as another key" %
+                (len(p) - pmt.length(result)))
+        return result
     return _python_to_pmt(p)
 
 

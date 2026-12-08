@@ -101,6 +101,29 @@ def more_inputs():
     show("to_pmt(OrderedDict(a=1))", pmt.to_pmt(collections.OrderedDict(a=1)))
 
 
+def dtype_and_strict():
+    section("to_pmt() with a dtype, and strict")
+    # A list is a vector of PMTs; with a dtype it is a uniform vector
+    show("to_pmt([0.5, 1.5])", pmt.to_pmt([0.5, 1.5]).to_repr())
+    show("to_pmt([0.5, 1.5], dtype=np.float32)", pmt.to_pmt([0.5, 1.5], dtype=np.float32).to_repr())
+    show("to_pmt(range(4), dtype='uint8')", pmt.to_pmt(range(4), dtype='uint8'))
+    # ... a number the PMT for numbers of that type
+    show("to_pmt(3, dtype=np.uint64)", pmt.to_pmt(3, dtype=np.uint64).type_name())
+    show("to_pmt(3, dtype=float)", pmt.to_pmt(3, dtype=float).type_name())
+    show_error("to_pmt({'a': 1}, dtype=float)", lambda: pmt.to_pmt({'a': 1}, dtype=float))
+
+    # Numbers are converted as numpy does; strict=True raises for what is lost
+    show("to_pmt([1.5, 300], dtype=np.uint8)", pmt.to_pmt([1.5, 300], dtype=np.uint8))
+    show_error("... strict=True", lambda: pmt.to_pmt([1.5, 300], dtype=np.uint8, strict=True))
+
+    # ... and for the other things that are lost without notice
+    show("to_pmt({'meta': {}})", pmt.to_pmt({'meta': {}}).to_python())
+    show_error("to_pmt({'meta': {}}, strict=True)", lambda: pmt.to_pmt({'meta': {}}, strict=True))
+    show_error("to_pmt(2-D array, strict=True)",
+               lambda: pmt.to_pmt(np.zeros((2, 2), dtype=np.float32), strict=True))
+    show_error("to_pmt({1, 2}, strict=True)", lambda: pmt.to_pmt({1, 2}, strict=True))
+
+
 class Tune:
     """ A class that says how its instances become PMTs """
 
@@ -575,6 +598,7 @@ def unchanged():
 def main():
     conversion()
     more_inputs()
+    dtype_and_strict()
     own_classes()
     function_arguments()
     dict_access()

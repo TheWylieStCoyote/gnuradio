@@ -8,6 +8,7 @@
 #
 #
 
+import array
 import collections
 import datetime
 import decimal
@@ -240,6 +241,202 @@ class test_register_converter(PmtTestCase):
         pmt.register_converter(Plain, lambda x: x)
         with self.assertRaisesRegex(ValueError, 'the converter of Plain gives the object itself'):
             pmt.to_pmt(Plain())
+
+
+class test_dtype(PmtTestCase):
+
+    DTYPES = (('u8', np.uint8), ('s8', np.int8), ('u16', np.uint16), ('s16', np.int16),
+              ('u32', np.uint32), ('s32', np.int32), ('u64', np.uint64), ('s64', np.int64),
+              ('f32', np.float32), ('f64', np.float64), ('c32', np.complex64),
+              ('c64', np.complex128))
+
+    def test_sequences(self):
+        for tag, dtype in self.DTYPES:
+            for values in ([1, 2, 3], (1, 2, 3), range(1, 4), (x for x in (1, 2, 3)),
+                           np.array([1, 2, 3]), np.array([1.0, 2.0, 3.0], dtype=np.float32),
+                           array.array('h', [1, 2, 3]), b'\x01\x02\x03',
+                           bytearray(b'\x01\x02\x03'), memoryview(b'\x01\x02\x03'),
+                           collections.deque([1, 2, 3]), {1: 'a', 2: 'b', 3: 'c'}.keys()):
+                p = pmt.to_pmt(values, dtype=dtype)
+                self.assertEqual(p.type_name(), tag + 'vector')
+                np.testing.assert_array_equal(p.to_numpy(), np.array([1, 2, 3], dtype=dtype))
+            self.assertEqual(pmt.to_pmt([], dtype=dtype).type_name(), tag + 'vector')
+            self.assertEqual(len(pmt.to_pmt([], dtype=dtype)), 0)
+
+    def test_dtype_spellings(self):
+        for dtype in (np.float32, 'float32', 'f4', np.dtype('float32'), '<f4', '>f4'):
+            self.assertEqual(pmt.to_pmt([1], dtype=dtype).type_name(), 'f32vector')
+        self.assertEqual(pmt.to_pmt([1], dtype=float).type_name(), 'f64vector')
+        self.assertEqual(pmt.to_pmt([1], dtype=complex).type_name(), 'c64vector')
+
+    def test_without_dtype_as_it_was(self):
+        self.assertTrue(pmt.is_vector(pmt.to_pmt([1, 2])))
+        self.assertTrue(pmt.is_vector(pmt.to_pmt([1, 2], dtype=None)))
+        self.assertTrue(pmt.is_tuple(pmt.to_pmt((1, 2))))
+
+    def test_uniform_vectors(self):
+        u = pmt.init_u8vector(3, [1, 2, 3])
+        self.assertIs(pmt.to_pmt(u, dtype=np.uint8), u)
+        f = pmt.to_pmt(u, dtype=np.float32)
+        self.assertEqual(f.type_name(), 'f32vector')
+        self.assertEqual(list(f), [1.0, 2.0, 3.0])
+        self.assertEqual(list(u), [1, 2, 3])
+        a = np.array([1, 2], dtype=np.int16)
+        self.assertEqual(pmt.to_pmt(a, dtype=np.int16).type_name(), 's16vector')
+
+    def test_numbers(self):
+        self.assertTrue(pmt.is_uint64(pmt.to_pmt(3, dtype=np.uint64)))
+        for dtype in (np.int8, np.uint8, np.int32, np.int64, int):
+            p = pmt.to_pmt(3, dtype=dtype)
+            self.assertTrue(pmt.is_integer(p), dtype)
+            self.assertEqual(pmt.to_long(p), 3)
+        for dtype in (np.float32, np.float64, float):
+            for value in (3, 3.0, True, np.int16(3), np.float32(3), 3 + 0j):
+                p = pmt.to_pmt(value, dtype=dtype)
+                self.assertTrue(pmt.is_real(p), (dtype, value))
+                self.assertEqual(pmt.to_double(p), float(value.real))
+        for dtype in (np.complex64, complex):
+            p = pmt.to_pmt(3, dtype=dtype)
+            self.assertTrue(pmt.is_complex(p))
+            self.assertEqual(pmt.to_complex(p), 3 + 0j)
+        self.assertEqual(pmt.to_long(pmt.to_pmt(3.7, dtype=int)), 3)
+        self.assertEqual(pmt.to_double(pmt.to_pmt(0.1, dtype=np.float32)), float(np.float32(0.1)))
+
+    def test_converted_as_astype_does(self):
+        self.assertEqual(list(pmt.to_pmt([1.5, 300, -1], dtype=np.uint8)), [1, 44, 255])
+        self.assertEqual(list(pmt.to_pmt([1 + 2j], dtype=np.float32)), [1.0])
+        self.assertEqual(list(pmt.to_pmt([[1, 2], [3, 4]], dtype=np.int8)), [1, 2, 3, 4])
+
+    def test_large_ints_are_exact(self):
+        self.assertEqual(list(pmt.to_pmt([2 ** 64 - 1, 0], dtype=np.uint64)), [2 ** 64 - 1, 0])
+        self.assertEqual(list(pmt.to_pmt([2 ** 63 - 1, -2 ** 63], dtype=np.int64)),
+                         [2 ** 63 - 1, -2 ** 63])
+        self.assertEqual(list(pmt.to_pmt([2 ** 53 + 1, -1], dtype=np.int64)), [2 ** 53 + 1, -1])
+        with self.assertRaises(OverflowError):
+            pmt.to_pmt([2 ** 64, 0], dtype=np.uint64)
+        self.assertEqual(list(pmt.to_pmt([2 ** 64, 0], dtype=np.float64)), [2.0 ** 64, 0.0])
+
+    def test_errors(self):
+        for dtype in (bool, np.float16, 'U3', object, 'datetime64[s]'):
+            with self.assertRaises(ValueError, msg=dtype):
+                pmt.to_pmt([1], dtype=dtype)
+        with self.assertRaises(TypeError):
+            pmt.to_pmt([1], dtype='no such dtype')
+        for value in ('12', {'a': 1}, None, object(), pmt.from_long(1), pmt.to_pmt([1, 2]),
+                      [1, 'a'], ['1', '2'], [1, None], [pmt.from_long(1)]):
+            with self.assertRaises(TypeError, msg=value):
+                pmt.to_pmt(value, dtype=np.int8)
+        with self.assertRaises(ValueError):
+            pmt.to_pmt([[1, 2], [3]], dtype=np.int8)
+
+
+class test_strict(PmtTestCase):
+
+    def assertLossy(self, *args, **kwargs):
+        with self.assertRaises(pmt.LossyConversionError):
+            pmt.to_pmt(*args, strict=True, **kwargs)
+        # without, it is converted
+        self.assertIsInstance(pmt.to_pmt(*args, **kwargs), pmt.pmt_base)
+        self.assertIsInstance(pmt.to_pmt(*args, strict=False, **kwargs), pmt.pmt_base)
+
+    def test_error_class(self):
+        self.assertTrue(issubclass(pmt.LossyConversionError, ValueError))
+        self.assertTrue(issubclass(pmt.LossyConversionError, pmt.error))
+
+    def test_lossy(self):
+        self.assertLossy({})
+        self.assertLossy(collections.OrderedDict())
+        self.assertLossy({'a': [1, {}]})
+        self.assertLossy(({},))
+        self.assertLossy(np.zeros((2, 2), dtype=np.float32))
+        self.assertLossy(np.array(1.0))
+        self.assertLossy({'x': np.zeros((1, 3), dtype=np.int16)})
+        self.assertLossy({1, 2})
+        self.assertLossy([frozenset([1])])
+        self.assertLossy({'a': 1, pmt.intern('a'): 2})
+
+    def test_not_lossy(self):
+        for value in (None, True, 'a', 5, 2 ** 64 - 1, 2.5, 1j, (1, 'a'), [1, [2]], {'a': {'b': 1}},
+                      np.arange(3, dtype=np.int16), np.zeros(0, dtype=np.float32), np.float32(1.5),
+                      b'ab', b'', range(3), [], (), collections.deque([1]), pmt.PMT_NIL,
+                      {'a': pmt.make_dict()}, {1: 'a', 'b': 2, (1, 2): 3}):
+            self.assertPmtEqual(pmt.to_pmt(value, strict=True), pmt.to_pmt(value))
+
+    def test_with_dtype(self):
+        self.assertLossy([1.5], dtype=np.uint8)
+        self.assertLossy([300], dtype=np.uint8)
+        self.assertLossy([-1], dtype=np.uint64)
+        self.assertLossy([1 + 2j], dtype=np.float32)
+        self.assertLossy([float('nan')], dtype=np.int32)
+        self.assertLossy([float('inf')], dtype=np.int32)
+        self.assertLossy([[1, 2], [3, 4]], dtype=np.int8)
+        self.assertLossy({1, 2}, dtype=np.int8)
+        self.assertLossy(3.7, dtype=int)
+        self.assertLossy(-1, dtype=np.uint64)
+        self.assertLossy(1j, dtype=float)
+        self.assertLossy(pmt.init_f32vector(2, [1.5, 2]), dtype=np.uint8)
+        self.assertLossy(np.array([70000]), dtype=np.int16)
+        with self.assertRaises(pmt.LossyConversionError):
+            pmt.to_pmt([2 ** 64 - 1, 0], dtype=np.int64, strict=True)
+        with self.assertRaises(pmt.LossyConversionError):
+            pmt.to_pmt([2.0 ** 60, 1.5], dtype=np.int64, strict=True)
+
+    def test_with_dtype_not_lossy(self):
+        for value, dtype in (([0.1], np.float32), ([1 + 0j, 2], np.int16), ([255, 0], np.uint8),
+                             ([-128, 127], np.int8), ([2 ** 64 - 1, 0], np.uint64),
+                             ([2.0 ** 60], np.int64), ([float('nan')], np.float32),
+                             ([True, False], np.int8), ([1, 2.5, 3j], np.complex64),
+                             ([], np.uint8), (3, np.uint64), (3.0, np.int8), (1, complex)):
+            self.assertPmtEqual(pmt.to_pmt(value, dtype=dtype, strict=True),
+                                pmt.to_pmt(value, dtype=dtype))
+
+    def test_does_not_outlast_the_call(self):
+        with self.assertRaises(pmt.LossyConversionError):
+            pmt.to_pmt([{}], strict=True)
+        self.assertTrue(pmt.is_null(pmt.to_pmt({})))
+        pmt.to_pmt([1], strict=True)
+        self.assertTrue(pmt.is_null(pmt.to_pmt({})))
+        self.assertTrue(pmt.is_null(pmt.dict_ref(pmt.to_pmt({'a': {}}), 'a', 0)))
+
+    def test_in_pmt_methods(self):
+        class Empty:
+            def __pmt__(self):
+                return {}
+
+        class Explicit:
+            def __pmt__(self):
+                return pmt.to_pmt({}, strict=False)
+
+        class Inherits:
+            def __pmt__(self):
+                return pmt.to_pmt({})
+
+        self.assertLossy([Empty()])
+        self.assertLossy([Inherits()])
+        self.assertTrue(pmt.is_null(pmt.to_pmt(Explicit(), strict=True)))
+        # after a method that was not strict, the conversion still is
+        with self.assertRaises(pmt.LossyConversionError):
+            pmt.to_pmt([Explicit(), {}], strict=True)
+
+    def test_per_thread(self):
+        seen = []
+
+        class Slow:
+            def __pmt__(self):
+                ready.set()
+                proceed.wait(5)
+                return 1
+
+        def other():
+            ready.wait(5)
+            seen.append(pmt.is_null(pmt.to_pmt({})))
+            proceed.set()
+        ready, proceed = threading.Event(), threading.Event()
+        thread = threading.Thread(target=other)
+        thread.start()
+        pmt.to_pmt(Slow(), strict=True)
+        thread.join()
+        self.assertEqual(seen, [True])
 
 
 if __name__ == '__main__':
