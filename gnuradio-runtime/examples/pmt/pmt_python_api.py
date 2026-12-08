@@ -243,6 +243,36 @@ def introspection():
     show("pmt.PMT_NIL.is_null()", pmt.PMT_NIL.is_null())
 
 
+def exceptions():
+    section("Exceptions")
+    vector = pmt.to_pmt([1, 2, 3])
+    # The exceptions of the functional API have classes of their own ...
+    show_error("pmt.to_long(pmt.intern('a'))", lambda: pmt.to_long(pmt.intern('a')))
+    show_error("pmt.vector_ref(vector, 5)", lambda: pmt.vector_ref(vector, 5))
+    show_error("pmt.deserialize_str(b'\\xff')", lambda: pmt.deserialize_str(b'\xff'))
+
+    # ... which can be caught one by one, or all at once as pmt.error
+    try:
+        pmt.to_long(pmt.intern('a'))
+    except pmt.wrong_type as error:
+        show("caught as pmt.wrong_type", str(error))
+    for function in (lambda: pmt.to_long(vector), lambda: pmt.vector_ref(vector, 5),
+                     lambda: pmt.deserialize_str(b'\xff')):
+        try:
+            function()
+        except pmt.error as error:
+            show("caught as pmt.error", type(error).__name__)
+
+    # They still are the builtin exceptions they were before ...
+    show("wrong_type is a ValueError", issubclass(pmt.wrong_type, ValueError))
+    show("out_of_range is a RuntimeError", issubclass(pmt.out_of_range, RuntimeError))
+    show("exception is a RuntimeError", issubclass(pmt.exception, RuntimeError))
+    # ... and also the ones that Python code expects
+    show("out_of_range is an IndexError", issubclass(pmt.out_of_range, IndexError))
+    show("notimplemented is a NotImplementedError",
+         issubclass(pmt.notimplemented, NotImplementedError))
+
+
 # match statements need Python 3.10, while GNU Radio also supports older
 # versions that cannot even parse them, so this example is kept as text.
 MATCH_EXAMPLE = '''
@@ -333,6 +363,7 @@ def main():
     numpy_arrays()
     serialization()
     introspection()
+    exceptions()
     matching()
     dataclasses_()
     unchanged()

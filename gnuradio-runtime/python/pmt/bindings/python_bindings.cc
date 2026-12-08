@@ -16,6 +16,7 @@
 namespace py = pybind11;
 
 void bind_pmt(py::module&);
+void bind_pmt_exceptions(py::module&);
 void bind_pmt_numpy(py::module&);
 void bind_pmt_pool(py::module&);
 void bind_pmt_protocols(py::module&);
@@ -41,6 +42,7 @@ PYBIND11_MODULE(pmt_python, m)
     // Allow access to base block methods
     // py::module::import("gnuradio.gr");
 
+    bind_pmt_exceptions(m);
     bind_pmt(m);
     bind_pmt_pool(m);
     // bind_pmt_serial_tags(m);

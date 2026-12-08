@@ -111,7 +111,22 @@ class pmt_pool:
     def malloc(self) -> Any: ...
     def free(self, p: Any) -> None: ...
 
-class DataclassError(ValueError):
+class error(Exception):
+    """ Base class of the exceptions raised by PMT functions """
+
+class exception(error, RuntimeError):
+    """ A PMT function failed, for instance on malformed serialized data """
+
+class wrong_type(error, ValueError):
+    """ A PMT function was called with a PMT of a type it does not work on """
+
+class out_of_range(exception, IndexError):
+    """ An index is beyond the end of a PMT vector, tuple or list """
+
+class notimplemented(exception, NotImplementedError):
+    """ The operation is not implemented for this type of PMT """
+
+class DataclassError(error, ValueError):
     path: str
     problem: str
     def __init__(self, path: str, problem: str) -> None: ...

@@ -65,7 +65,7 @@ _LONG_MAX = (1 << (8 * ctypes.sizeof(ctypes.c_long) - 1)) - 1
 _LONG_MIN = -_LONG_MAX - 1
 
 
-class DataclassError(ValueError):
+class DataclassError(pmt.error, ValueError):
     """
     A PMT doesn't fit the dataclass it is to be read into, or a dataclass
     holds a value that doesn't fit its field's type.
