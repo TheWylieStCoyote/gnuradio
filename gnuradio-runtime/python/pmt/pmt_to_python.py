@@ -8,6 +8,7 @@
 
 from . import pmt_python as pmt
 import numpy
+import threading
 
 # SWIG isn't taking in the #define PMT_NIL;
 # getting the singleton locally.
@@ -134,7 +135,30 @@ def pmt_to_python(p):
     raise ValueError("can't convert %s type to pmt (%s)" % (type(p), p))
 
 
+# Containers currently being converted by python_to_pmt (per thread), used
+# to detect self-referential containers.
+_active = threading.local()
+
+
 def python_to_pmt(p):
+    # PMTs are passed through, so already-converted values can be nested
+    # in Python containers.
+    if isinstance(p, pmt.pmt_base):
+        return p
+    if isinstance(p, (list, tuple, dict)):
+        ids = _active.__dict__.setdefault('ids', set())
+        if id(p) in ids:
+            raise ValueError(
+                "can't convert self-referential %s to pmt" % (type(p).__name__))
+        ids.add(id(p))
+        try:
+            return _python_to_pmt(p)
+        finally:
+            ids.discard(id(p))
+    return _python_to_pmt(p)
+
+
+def _python_to_pmt(p):
     for python_type, pmt_check, to_python, from_python in type_mappings:
         if python_type is None:
             if p is None:

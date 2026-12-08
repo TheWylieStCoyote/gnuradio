@@ -10,7 +10,8 @@ include(GrPython)
 ########################################################################
 # Install python files
 ########################################################################
-gr_python_install(FILES __init__.py pmt_to_python.py DESTINATION ${GR_PYTHON_DIR}/pmt)
+gr_python_install(FILES __init__.py pmt_extensions.py pmt_to_python.py
+                  DESTINATION ${GR_PYTHON_DIR}/pmt)
 
 ########################################################################
 # Setup unit tests
