@@ -980,5 +980,51 @@ class test_stubs(unittest.TestCase):
             self.assertIn(name, declared)
 
 
+class test_all(unittest.TestCase):
+    """ pmt.__all__, the names "from pmt import *" imports """
+
+    def star_import(self):
+        names = {}
+        exec("from pmt import *", names)
+        del names['__builtins__']
+        return names
+
+    def test_names_exist(self):
+        self.assertEqual(len(pmt.__all__), len(set(pmt.__all__)))
+        for name in pmt.__all__:
+            self.assertTrue(hasattr(pmt, name), name)
+
+    def test_star_import(self):
+        names = self.star_import()
+        self.assertEqual(set(names), set(pmt.__all__))
+        self.assertIs(names['to_pmt'], pmt.to_pmt)
+        self.assertIs(names['PMT_NIL'], pmt.PMT_NIL)
+
+    def test_nothing_is_lost(self):
+        # all that "from pmt import *" imported before there was an __all__:
+        # the wrapped library, the constants, the conversion functions and
+        # the modules that the package imports
+        names = self.star_import()
+        for name in vars(pmt.pmt_python):
+            if not name.startswith('_'):
+                self.assertIn(name, names)
+        for name in ('PMT_NIL', 'PMT_T', 'PMT_F', 'PMT_EOF', 'to_python', 'to_pmt', 'to_pair',
+                     'os', 'pmt_python', 'pmt_to_python'):
+            self.assertIn(name, names)
+
+    def test_api_is_exported(self):
+        # functions, classes and PMT constants of the package
+        public = {name for name in dir(pmt)
+                  if not name.startswith('_') and
+                  (callable(getattr(pmt, name)) or isinstance(getattr(pmt, name), pmt.pmt_base))}
+        self.assertEqual(public - set(pmt.__all__), set())
+
+    def test_no_new_leaks(self):
+        names = self.star_import()
+        for name in ('pmt_extensions', 'pmt_dataclass', 'pmt_pdu', 'dirname', 'filename',
+                     'root_dir', 'bin_dir'):
+            self.assertNotIn(name, names)
+
+
 if __name__ == '__main__':
     unittest.main()
