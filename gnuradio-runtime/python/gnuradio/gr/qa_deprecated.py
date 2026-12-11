@@ -8,15 +8,21 @@
 #
 #
 
+import contextlib
 import copy
 import inspect
+import io
+import linecache
+import os
 import pickle
 import sys
 import warnings
 from unittest import mock
 
+import gnuradio
+import pmt
 from gnuradio import gr, gr_unittest
-from gnuradio.gr import _deprecation
+from gnuradio.gr import _deprecation, packet_utils
 
 
 def next_line():
@@ -414,5 +420,100 @@ class test_deprecated(gr_unittest.TestCase):
             self.assertFalse(hasattr(gr, name), name)
 
 
+class test_notices(gr_unittest.TestCase):
+    """Notices that used to be printed to stdout."""
+
+    def run_package_init_on_windows(self, module, error):
+        """
+        Run the code of a package's __init__ again, in a scratch namespace,
+        the way it runs on Windows when os.add_dll_directory() fails.
+        Returns the code object, the warnings and what went to stdout.
+        """
+        # get_code() also works when only the .pyc is there (build tree)
+        code = module.__spec__.loader.get_code(module.__name__)
+        scope = {
+            '__name__': module.__name__,
+            '__package__': module.__name__,
+            '__file__': module.__file__,
+            '__path__': list(module.__path__),
+        }
+        stdout = io.StringIO()
+        with warnings.catch_warnings(record=True) as caught, \
+                contextlib.redirect_stdout(stdout), \
+                mock.patch.object(os, "name", "nt"), \
+                mock.patch.object(os.path, "exists", return_value=True), \
+                mock.patch.object(os, "add_dll_directory", create=True, side_effect=error) as add:
+            warnings.simplefilter("always")
+            exec(code, scope)
+        self.assertEqual(add.call_count, 1)
+        return code, add.call_args[0][0], caught, stdout.getvalue()
+
+    def check_dll_directory_notice(self, module):
+        code, bin_dir, caught, printed = self.run_package_init_on_windows(module, OSError("no such directory"))
+        self.assertEqual(printed, "")
+        self.assertEqual(len(caught), 1, [str(w.message) for w in caught])
+        self.assertIs(caught[0].category, RuntimeWarning)
+        self.assertEqual(str(caught[0].message), f"add_dll_directory({bin_dir}): no such directory")
+        self.assertEqual(os.path.basename(bin_dir), "bin")
+        # Attributed to the package's __init__.py: there is no calling line
+        self.assertEqual(caught[0].filename, code.co_filename)
+        self.assertTrue(code.co_filename.endswith("__init__.py"), code.co_filename)
+        source_line = linecache.getline(caught[0].filename, caught[0].lineno)
+        if source_line:  # the source may be missing next to an installed .pyc
+            self.assertIn("_warnings.warn('add_dll_directory(", source_line)
+
+    def test_001_gnuradio_dll_directory_notice(self):
+        self.check_dll_directory_notice(gnuradio)
+
+    def test_002_pmt_dll_directory_notice(self):
+        self.check_dll_directory_notice(pmt)
+
+    def test_003_dll_directory_notice_as_error(self):
+        code = pmt.__spec__.loader.get_code("pmt")
+        scope = {'__name__': "pmt", '__package__': "pmt", '__file__': pmt.__file__, '__path__': list(pmt.__path__)}
+        with warnings.catch_warnings(), \
+                mock.patch.object(os, "name", "nt"), \
+                mock.patch.object(os.path, "exists", return_value=True), \
+                mock.patch.object(os, "add_dll_directory", create=True, side_effect=OSError("boom")):
+            warnings.simplefilter("error")
+            with self.assertRaisesRegex(RuntimeWarning, r"^add_dll_directory\(.*bin\): boom$"):
+                exec(code, scope)
+
+    def test_004_dll_directory_success_is_silent(self):
+        code, bin_dir, caught, printed = self.run_package_init_on_windows(pmt, None)
+        self.assertEqual(caught, [])
+        self.assertEqual(printed, "")
+
+    def test_005_no_new_public_names(self):
+        self.assertFalse(hasattr(gnuradio, "warnings"))
+        self.assertFalse(hasattr(pmt, "warnings"))
+
+    def test_006_count_bursts_reports_in_exception(self):
+        data = list(range(8))
+        tags = packet_utils.make_lengthtags([4, 3], [0, 2])
+        stdout = io.StringIO()
+        with warnings.catch_warnings(record=True) as caught, contextlib.redirect_stdout(stdout):
+            warnings.simplefilter("always")
+            with self.assertRaises(Exception) as raised:
+                packet_utils.count_bursts(data, tags, 'length')
+        self.assertIs(type(raised.exception), Exception)
+        # The old message is still the start of the new one
+        self.assertEqual(
+            raised.exception.args,
+            ("Received packet tag while in packet. Got tag at pos 2 current packet_pos is 1",))
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertEqual(caught, [])
+
+    def test_007_count_bursts_unchanged(self):
+        data = list(range(10))
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            self.assertEqual(packet_utils.count_bursts(data, packet_utils.make_lengthtags([3, 3], [0, 3]), 'length'), 1)
+            self.assertEqual(packet_utils.count_bursts(data, packet_utils.make_lengthtags([3, 3], [0, 5]), 'length'), 2)
+            with self.assertRaisesRegex(ValueError, "^More than one tags with key length with the same offset=0.$"):
+                packet_utils.count_bursts(data, packet_utils.make_lengthtags([4, 3], [0, 0]), 'length')
+        self.assertEqual(stdout.getvalue(), "")
+
+
 if __name__ == '__main__':
-    gr_unittest.run(test_deprecated)
+    gr_unittest.main()
