@@ -1322,7 +1322,7 @@ class _guarded_callback(object):
 ########################################################################
 
 
-def msg_handler(port):
+def msg_handler(port, *, convert=False):
     """
     Make a method of a Python block the handler of an input message port.
 
@@ -1348,7 +1348,17 @@ def msg_handler(port):
 
     Args:
     port (str): name of the input message port. It is the only positional
-    argument; options that may be added later are keyword-only.
+    argument; the options are keyword-only.
+
+    convert (bool): False, the default, gives the method the message as it
+    arrives, a PMT. With True the method gets a Python value, what
+    ``pmt.to_python()`` makes of the message:
+
+        @gr.msg_handler("freq", convert=True)
+        def set_freq(self, freq):       # a float, not a PMT
+            self.freq = freq
+
+    See ``gr.pdu_handler()`` for a handler of PDUs.
 
     - Stack the decorator to have one method handle several ports.
     - Handlers are inherited. A subclass that overrides a handler without
@@ -1362,38 +1372,136 @@ def msg_handler(port):
     - Registering the port or setting another handler for it by hand in
       __init__ still works; whatever is set last is used.
 
+    More on convert=True:
+
+    - Only messages that arrive at the port are converted. A direct call,
+      ``blk.set_freq(915e6)``, calls the method with what it is given.
+    - The conversion belongs to the port, as declared where the port is
+      named. An override that is not decorated keeps the ports and with them
+      the conversion: it gets Python values too. A decorated override says
+      anew, for each port it names, whether to convert.
+    - Stacked decorators may differ: the method then gets a PMT from one
+      port and a Python value from the other. Naming one port both with and
+      without convert=True raises a ValueError when the class is defined.
+    - A message that can't be converted raises a ValueError that names the
+      block, the port and the handler, and the method is not called. That is
+      a message holding a PMT without a Python counterpart: a C++ object
+      (``p.is_any()``) or a symbol that is not valid UTF-8. The error is
+      raised where one raised by the method itself would be, in the thread of
+      the scheduler that delivers the message, with the same consequences.
+    - block.msg_handlers[pmt.intern(port)] is what is called with the PMT:
+      for such a port a function that converts and then calls the method.
+
     Raises TypeError if port is not a str (as when the parentheses are left
-    out: write @gr.msg_handler("in")) or if what is decorated is no function,
-    and ValueError if the name is empty.
+    out: write @gr.msg_handler("in")), if convert is not a bool or if what
+    is decorated is no function, and ValueError if the name is empty.
     """
+    if not isinstance(convert, bool):
+        # checked after the port, to keep the errors for a wrong port
+        _check_msg_port("msg_handler", port)
+        raise TypeError("msg_handler: convert must be True or False, not %s" %
+                        type(convert).__name__)
+    return _msg_handler_decorator("msg_handler", port, _CONVERT_PYTHON if convert else None)
+
+
+def pdu_handler(port):
+    """
+    Make a method of a Python block the handler of an input message port
+    that receives PDUs. The method gets the two parts of each PDU as Python
+    objects, the metadata as a dict and the data as a numpy array:
+
+        class my_block(gr.basic_block):
+            def __init__(self):
+                gr.basic_block.__init__(self, "my_block", None, None)
+
+            @gr.pdu_handler("pdus")
+            def handle(self, meta, data):
+                ...
+
+    The port is registered and the handler set as by ``gr.msg_handler()``,
+    and all that is said there about stacking, inheritance and overriding
+    holds: an override that is not decorated still gets (meta, data).
+
+    meta and data are what ``pmt.split_pdu()`` returns: the dict made by
+    ``pmt.to_python()`` of the metadata, empty if there is none, and a copy
+    of the data as an array of the dtype of the uniform vector. The copy
+    belongs to the handler, which may change it. A direct call of the method
+    calls it with what it is given.
+
+    A message that is not a PDU (a pair of a dict and a uniform vector)
+    raises a TypeError, as ``pmt.split_pdu()`` does, that names the block,
+    the port and the handler; metadata that can't be converted raises such a
+    ValueError. The method is not called. The error is raised where one
+    raised by the method itself would be, in the thread of the scheduler
+    that delivers the message, with the same consequences.
+
+    A method can't be both a pdu_handler and a msg_handler, as the two are
+    called with different arguments: that raises a ValueError when the class
+    is defined.
+
+    Raises TypeError if port is not a str (as when the parentheses are left
+    out: write @gr.pdu_handler("pdus")) or if what is decorated is no
+    function, and ValueError if the name is empty.
+    """
+    return _msg_handler_decorator("pdu_handler", port, _CONVERT_PDU)
+
+
+# How the message is converted for a handler; None is not at all. Kept by
+# port in the __gr_msg_convert__ of the function, for the ports that have one.
+_CONVERT_PYTHON = 'python'
+_CONVERT_PDU = 'pdu'
+
+
+def _check_msg_port(decorator, port):
     if not isinstance(port, str):
         if callable(port):
             raise TypeError(
-                "msg_handler needs the name of the port: write @gr.msg_handler(\"in\"), "
-                "not @gr.msg_handler")
-        raise TypeError("msg_handler: the name of the port must be a str, not %s" %
-                        type(port).__name__)
+                "%s needs the name of the port: write @gr.%s(\"%s\"), "
+                "not @gr.%s" % (decorator, decorator,
+                                "pdus" if decorator == "pdu_handler" else "in", decorator))
+        raise TypeError("%s: the name of the port must be a str, not %s" %
+                        (decorator, type(port).__name__))
     if not port:
-        raise ValueError("msg_handler: the name of the port is empty")
+        raise ValueError("%s: the name of the port is empty" % decorator)
 
-    def decorator(function):
+
+def _msg_handler_decorator(decorator, port, mode):
+    _check_msg_port(decorator, port)
+
+    def decorate(function):
         if not callable(function):
-            raise TypeError("msg_handler(%r) must decorate a method, not %s" %
-                            (port, type(function).__name__))
+            raise TypeError("%s(%r) must decorate a method, not %s" %
+                            (decorator, port, type(function).__name__))
+        ports = getattr(function, '__gr_msg_ports__', ())
+        modes = getattr(function, '__gr_msg_convert__', {})
+        name = getattr(function, '__name__', repr(function))
+        for other in ports:
+            if (modes.get(other) == _CONVERT_PDU) != (mode == _CONVERT_PDU):
+                raise ValueError(
+                    "%s: a method can't be both a msg_handler and a pdu_handler (ports %r and "
+                    "%r), as the two are called with different arguments" % (name, other, port))
+        if port in ports and modes.get(port) != mode:
+            raise ValueError(
+                "%s: the message port %r is named both with and without convert=True" %
+                (name, port))
         # in the order they are written, for stacked decorators
-        ports = (port,) + tuple(p for p in getattr(function, '__gr_msg_ports__', ()) if p != port)
-        function.__gr_msg_ports__ = ports
+        function.__gr_msg_ports__ = (port,) + tuple(p for p in ports if p != port)
+        if mode is not None:
+            modes = dict(modes)
+            modes[port] = mode
+            function.__gr_msg_convert__ = modes
         return function
 
-    return decorator
+    return decorate
 
 
-def _declared_msg_handlers(cls):
+def _msg_handler_declarations(cls):
     """
     The handlers that the methods of cls and of its bases declare with
-    msg_handler: a list of (name of the port, name of the method).
+    msg_handler and pdu_handler: a list of (name of the port, name of the
+    method, how the message is converted).
     """
-    handlers = {}   # port -> (method, class that declares it)
+    handlers = {}   # port -> (method, class that declares it, conversion)
     decided = set()  # methods of which a more derived class has declared the ports
     for klass in cls.__mro__:
         for name, attr in tuple(vars(klass).items()):
@@ -1403,19 +1511,70 @@ def _declared_msg_handlers(cls):
                 # removed by this class
                 decided.add(name)
                 continue
-            ports = getattr(attr, '__dict__', {}).get('__gr_msg_ports__')
+            declared = getattr(attr, '__dict__', {})
+            ports = declared.get('__gr_msg_ports__')
             if ports is None:
                 continue
             decided.add(name)
+            modes = declared.get('__gr_msg_convert__', {})
             for port in ports:
                 other = handlers.get(port)
                 if other is None:
-                    handlers[port] = (name, klass)
+                    handlers[port] = (name, klass, modes.get(port))
                 elif other[1] is klass and other[0] != name:
                     raise ValueError(
                         "%s: the message port %r has two handlers, %s and %s" %
                         (klass.__name__, port, other[0], name))
-    return [(port, name) for port, (name, _) in handlers.items()]
+    return [(port, name, mode) for port, (name, _, mode) in handlers.items()]
+
+
+def _declared_msg_handlers(cls):
+    """
+    The handlers that the methods of cls and of its bases declare with
+    msg_handler and pdu_handler: a list of (name of the port, name of the
+    method).
+    """
+    return [(port, name) for port, name, _ in _msg_handler_declarations(cls)]
+
+
+def _converting_handler(block, port, name, mode):
+    """
+    The function that C++ calls with a message for a port whose handler
+    wants Python values: it converts the message and calls the method called
+    name of block. The method is looked up for every message, as C++ does
+    for a handler that gets the PMT.
+    """
+    def error_prefix():
+        return "%s: message port %r, handler %s: " % (block.gateway.identifier(), port, name)
+
+    if mode == _CONVERT_PDU:
+        split_pdu = pmt.split_pdu
+
+        def handler(msg):
+            try:
+                meta, data = split_pdu(msg)
+            except TypeError as error:
+                raise TypeError(error_prefix() + str(error)) from error
+            except ValueError as error:
+                raise ValueError("%sthe PDU can't be converted to Python values: %s" %
+                                 (error_prefix(), error)) from error
+            return getattr(block, name)(meta, data)
+    else:
+        to_python = pmt.to_python
+
+        def handler(msg):
+            try:
+                value = to_python(msg)
+            except ValueError as error:
+                raise ValueError("%sthe message can't be converted to a Python value: %s" %
+                                 (error_prefix(), error)) from error
+            return getattr(block, name)(value)
+
+    # The name of the attribute of the block that C++ looks up. No method
+    # has a name with a colon; set_msg_handler() takes the name from here.
+    handler.__name__ = "_gr_msg_handler:" + port
+    handler.__qualname__ = "%s.%s" % (type(block).__name__, handler.__name__)
+    return handler
 
 
 ########################################################################
@@ -1591,16 +1750,27 @@ class gateway_block(object):
 
         self.msg_handlers = {}
 
-        # The handlers declared with @msg_handler. C++ looks the handler up
-        # by name on this object, as for set_msg_handler().
-        for port, name in _declared_msg_handlers(type(self)):
+        # The handlers declared with @msg_handler and @pdu_handler. C++ looks
+        # the handler up by name on this object, as for set_msg_handler().
+        for port, name, mode in _msg_handler_declarations(type(self)):
             port_id = pmt.intern(port)
             self.gateway.message_port_register_in(port_id)
-            self.gateway.set_msg_handler_pybind(port_id, name)
-            self.msg_handlers[port_id] = getattr(self, name)
-            # for raise_block_errors: the name C++ calls, which need not
-            # be the __name__ of the handler
-            self.__dict__.setdefault('_declared_handler_names', []).append(name)
+            if mode is None:
+                self.gateway.set_msg_handler_pybind(port_id, name)
+                self.msg_handlers[port_id] = getattr(self, name)
+                called = name
+            else:
+                # What C++ calls is a function that converts the message and
+                # calls the method. It is an attribute of this object under
+                # a name no method can have.
+                handler = _converting_handler(self, port, name, mode)
+                setattr(self, handler.__name__, handler)
+                self.gateway.set_msg_handler_pybind(port_id, handler.__name__)
+                self.msg_handlers[port_id] = handler
+                called = handler.__name__
+            # for raise_block_errors: the name C++ calls, which need not be
+            # the __name__ of the handler, and the method to name in errors
+            self.__dict__.setdefault('_declared_handler_names', {})[called] = name
 
         # The output message ports declared on the class with msg_outputs
         declared = _declared_msg_outputs(type(self))
@@ -1823,10 +1993,11 @@ class gateway_block(object):
         self._block_error_sink = sink
         self._guard_callback("start", "start", False)
         self._guard_callback("stop", "stop", False)
+        # first those of the decorators, which know the method behind the name
+        for name, method in self.__dict__.get('_declared_handler_names', {}).items():
+            self._guard_callback(name, "message handler " + method, None)
         for handler in list(self.msg_handlers.values()):
             self._guard_msg_handler(handler)
-        for name in self.__dict__.get('_declared_handler_names', ()):
-            self._guard_callback(name, "message handler " + name, None)
 
     def _disarm_block_errors(self, sink):
         """
