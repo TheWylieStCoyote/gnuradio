@@ -122,6 +122,17 @@ def _remember_python_blocks(parent, candidates):
             pass
 
 
+def _named(name):
+    """
+    Give a function the name of the public method it implements, so that the error messages of the
+    decorators below keep naming that method.
+    """
+    def decorator(func):
+        func.__name__ = name
+        return func
+    return decorator
+
+
 def _multiple_endpoints(func):
     @functools.wraps(func)
     def wrapped(self, *points):
@@ -448,6 +459,7 @@ class hier_block2(object):
         return self._passed_blocks.get(_block_key(basic_block), basic_block)
 
     @_multiple_endpoints
+    @_named("connect")
     def _connect_and_log(self, *args):
         self.primitive_connect(*args)
         if len(args) == 1:
@@ -461,6 +473,7 @@ class hier_block2(object):
             self._connection_log.append((_STREAM, record, _block_key(src), _block_key(dst)))
 
     @_multiple_endpoints
+    @_named("disconnect")
     def _disconnect_and_log(self, *args):
         self.primitive_disconnect(*args)
         log = self._connection_log

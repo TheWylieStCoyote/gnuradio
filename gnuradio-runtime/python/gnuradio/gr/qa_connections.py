@@ -474,6 +474,21 @@ class test_connections(gr_unittest.TestCase):
         self.assertEqual([2.0 * x for x in data], self.snk2.data)
         self.assertEqual(2, len(self.tb.connections()))
 
+    def test_022_error_messages_name_the_method(self):
+        # The messages of connect() and disconnect() are the same as before connections were recorded
+        with self.assertRaises(ValueError) as ctx:
+            self.tb.connect()
+        self.assertEqual(str(ctx.exception), "At least one block required for connect")
+        with self.assertRaises(ValueError) as ctx:
+            self.tb.disconnect()
+        self.assertEqual(str(ctx.exception), "At least one block required for disconnect")
+        with self.assertRaises(ValueError) as ctx:
+            self.tb.connect((5, 0))
+        self.assertEqual(str(ctx.exception), "At least two endpoints required for connect")
+        with self.assertRaises(ValueError) as ctx:
+            self.tb.disconnect((5, 0))
+        self.assertEqual(str(ctx.exception), "At least two endpoints required for disconnect")
+
 
 if __name__ == '__main__':
     gr_unittest.run(test_connections)
