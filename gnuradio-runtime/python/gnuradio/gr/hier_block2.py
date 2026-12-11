@@ -8,6 +8,7 @@
 #
 #
 
+import contextlib as _contextlib
 import functools
 
 from .gr_python import hier_block2_pb
@@ -166,6 +167,32 @@ class hier_block2(object):
         Register a message port for this hier block
         """
         self.primitive_message_port_register_hier_out(pmt.intern(portname))
+
+    @_contextlib.contextmanager
+    def locked(self):
+        """
+        Return a context manager that locks the flowgraph for reconfiguration.
+
+        `lock()` is called when the `with` block is entered, and `unlock()` when it is left, be it normally or through
+        an exception; an exception from the body is not suppressed. This allows for reconnecting blocks in a running
+        flowgraph without forgetting to unlock it afterwards:
+
+            with tb.locked():
+                tb.disconnect(src, old)
+                tb.connect(src, new)
+
+        As with `lock()` and `unlock()`, this must not be used from within a flowgraph thread (e.g., a block's work
+        function), and the flowgraph is only restarted once the outermost lock is released.
+
+        This is exactly as (un)safe as calling `lock()` and `unlock()` by hand. In particular, only the `unlock()` of a
+        top block releases Python's global interpreter lock while the flowgraph is restarted; a running flowgraph that
+        contains blocks written in Python should hence be locked through its top block, not through a hier block in it.
+        """
+        self.lock()
+        try:
+            yield self
+        finally:
+            self.unlock()
 
     # def dot_graph(self):
     #     """
