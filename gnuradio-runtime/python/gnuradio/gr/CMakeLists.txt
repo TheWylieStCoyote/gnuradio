@@ -35,6 +35,7 @@ if(ENABLE_TESTING)
                             qa_python_logging.py
                             qa_random.py
                             qa_realtime.py
+                            qa_repr.py
                             qa_sys_paths.py
                             qa_tag_utils.py
                             qa_top_block_context.py

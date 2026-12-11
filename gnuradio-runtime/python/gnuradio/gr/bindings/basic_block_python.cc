@@ -27,6 +27,25 @@ namespace py = pybind11;
 // pydoc.h is automatically generated in the build directory
 #include <basic_block_pydoc.h>
 
+#include "repr_helpers.h"
+
+namespace {
+
+using gr::python::guarded_repr;
+using gr::python::repr_text;
+
+// What a block's repr says about it: the name, the unique id and, if set, the alias
+py::str block_details(const gr::basic_block& blk)
+{
+    if (blk.alias_set()) {
+        return py::str("{!r} (id {}, alias {!r})")
+            .format(repr_text(blk.name()), blk.unique_id(), repr_text(blk.alias()));
+    }
+    return py::str("{!r} (id {})").format(repr_text(blk.name()), blk.unique_id());
+}
+
+} // namespace
+
 void bind_basic_block(py::module& m)
 {
 
@@ -267,6 +286,13 @@ void bind_basic_block(py::module& m)
 
 
         .def("log_level", &basic_block::log_level, D(basic_block, log_level))
+
+
+        // Inherited by every bound block class, hence the Python type of self
+        .def("__repr__",
+             [](py::handle self) {
+                 return guarded_repr<basic_block>(self, block_details);
+             })
 
         ;
 
