@@ -63,6 +63,7 @@ add_library(
     buffer_reader_sm.cc
     buffer_single_mapped.cc
     dictionary_logger_backend.cc
+    exceptions.cc
     flat_flowgraph.cc
     flowgraph.cc
     hier_block2.cc
@@ -330,6 +331,7 @@ if(ENABLE_TESTING)
         qa_logger.cc
         qa_fmt_formatters.cc
         qa_dictionary_logger.cc
+        qa_exceptions.cc
         qa_host_buffer.cc
         qa_tags.cc
         qa_vmcircbuf.cc)

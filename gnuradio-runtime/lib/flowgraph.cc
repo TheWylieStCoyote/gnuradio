@@ -8,6 +8,7 @@
  *
  */
 
+#include <gnuradio/exceptions.h>
 #include <gnuradio/flowgraph.h>
 #include <iterator>
 #include <sstream>
@@ -62,7 +63,7 @@ void flowgraph::disconnect(const endpoint& src, const endpoint& dst)
 
     std::stringstream msg;
     msg << "cannot disconnect edge " << edge(src, dst) << ", not found";
-    throw std::invalid_argument(msg.str());
+    throw not_connected(msg.str());
 }
 
 void flowgraph::validate()
@@ -87,7 +88,7 @@ void flowgraph::validate()
             std::stringstream msg;
             msg << "check topology failed on " << (*p) << " using ninputs=" << ninputs
                 << ", noutputs=" << noutputs;
-            throw std::runtime_error(msg.str());
+            throw flowgraph_invalid(msg.str());
         }
     }
 }
@@ -105,7 +106,7 @@ void flowgraph::check_valid_port(gr::io_signature::sptr sig, int port)
 
     if (port < 0) {
         msg << "negative port number " << port << " is invalid";
-        throw std::invalid_argument(msg.str());
+        throw invalid_port(msg.str());
     }
 
     int max = sig->max_streams();
@@ -115,7 +116,7 @@ void flowgraph::check_valid_port(gr::io_signature::sptr sig, int port)
             msg << "(none)";
         else
             msg << max - 1;
-        throw std::invalid_argument(msg.str());
+        throw invalid_port(msg.str());
     }
 }
 
@@ -131,7 +132,7 @@ void flowgraph::check_valid_port(const msg_endpoint& e)
              it != msg_map.end();
              ++it)
             d_logger->warn("  {}", pmt::write_string(it->first));
-        throw std::invalid_argument("invalid msg port in connect() or disconnect()");
+        throw invalid_port("invalid msg port in connect() or disconnect()");
     }
 }
 
@@ -142,7 +143,7 @@ void flowgraph::check_dst_not_used(const endpoint& dst)
         if (p->dst() == dst) {
             std::stringstream msg;
             msg << "destination already in use by edge " << (*p);
-            throw std::invalid_argument(msg.str());
+            throw already_connected(msg.str());
         }
 }
 
@@ -155,7 +156,7 @@ void flowgraph::check_type_match(const endpoint& src, const endpoint& dst)
         std::stringstream msg;
         msg << "itemsize mismatch: " << src << " using " << src_size << ", " << dst
             << " using " << dst_size;
-        throw std::invalid_argument(msg.str());
+        throw itemsize_mismatch(msg.str());
     }
 }
 
@@ -233,14 +234,14 @@ void flowgraph::check_contiguity(basic_block_sptr block,
         msg << block << ": insufficient connected "
             << (check_inputs ? "input ports " : "output ports ") << "(" << min_ports
             << " needed, " << nports << " connected)";
-        throw std::runtime_error(msg.str());
+        throw flowgraph_invalid(msg.str());
     }
 
     if (nports > max_ports && max_ports != io_signature::IO_INFINITE) {
         msg << block << ": too many connected "
             << (check_inputs ? "input ports " : "output ports ") << "(" << max_ports
             << " allowed, " << nports << " connected)";
-        throw std::runtime_error(msg.str());
+        throw flowgraph_invalid(msg.str());
     }
 
     if (used_ports[nports - 1] + 1 != nports) {
@@ -248,7 +249,7 @@ void flowgraph::check_contiguity(basic_block_sptr block,
             if (used_ports[i] != i) {
                 msg << block << ": missing connection "
                     << (check_inputs ? "to input port " : "from output port ") << i;
-                throw std::runtime_error(msg.str());
+                throw flowgraph_invalid(msg.str());
             }
         }
     }
@@ -434,7 +435,7 @@ void flowgraph::topological_dfs_visit(basic_block_sptr block,
             break;
 
         case basic_block::GREY:
-            throw std::runtime_error("flow graph has loops!");
+            throw flowgraph_invalid("flow graph has loops!");
 
         case basic_block::BLACK:
             continue;

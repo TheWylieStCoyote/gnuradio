@@ -13,6 +13,7 @@
 #include "scheduler_tpb.h"
 #include "terminate_handler.h"
 #include "top_block_impl.h"
+#include <gnuradio/exceptions.h>
 #include <gnuradio/logger.h>
 #include <gnuradio/prefs.h>
 #include <gnuradio/top_block.h>
@@ -94,11 +95,12 @@ void top_block_impl::start(int max_noutput_items)
     d_max_noutput_items = max_noutput_items;
 
     if (d_state != IDLE)
-        throw std::runtime_error("top_block::start: top block already running or wait() "
-                                 "not called after previous stop()");
+        throw top_block_state_error("top_block::start: top block already running or "
+                                    "wait() not called after previous stop()");
 
     if (d_lock_count > 0)
-        throw std::runtime_error("top_block::start: can't start with flow graph locked");
+        throw top_block_state_error(
+            "top_block::start: can't start with flow graph locked");
 
     // Create new flat flow graph by flattening hierarchy
     d_ffg = d_owner->flatten();
@@ -171,7 +173,7 @@ void top_block_impl::unlock()
 
     if (d_lock_count <= 0) {
         d_lock_count = 0; // fix it, then complain
-        throw std::runtime_error("unpaired unlock() call");
+        throw top_block_state_error("unpaired unlock() call");
     }
 
     d_lock_count--;

@@ -34,6 +34,7 @@ install(
           custom_lock.h
           dictionary_logger_backend.h
           endianness.h
+          exceptions.h
           expj.h
           flowgraph.h
           fxpt.h
