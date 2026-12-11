@@ -29,6 +29,26 @@ namespace py = pybind11;
 // pydoc.h is automatically generated in the build directory
 #include <tags_pydoc.h>
 
+namespace {
+
+// pmt::equal() for the fields of a tag, which can be made a null pointer
+// (None) from Python
+bool tag_fields_equal(const pmt::pmt_t& x, const pmt::pmt_t& y)
+{
+    if (!x || !y) {
+        return !x && !y;
+    }
+    return pmt::equal(x, y);
+}
+
+bool tags_equal(const gr::tag_t& x, const gr::tag_t& y)
+{
+    return x.offset == y.offset && tag_fields_equal(x.key, y.key) &&
+           tag_fields_equal(x.value, y.value) && tag_fields_equal(x.srcid, y.srcid);
+}
+
+} // namespace
+
 void bind_tags(py::module& m)
 {
 
@@ -53,6 +73,34 @@ void bind_tags(py::module& m)
         .def_readwrite("value", &tag_t::value)
         .def_readwrite("srcid", &tag_t::srcid)
 
-        // TODO - put in operators
-        ;
+        // A tag as a value in Python: equality of all four fields, a hash
+        // that goes with it, and unpacking. What is not a tag is left to
+        // Python (py::is_operator), which then compares by identity.
+        .def(
+            "__eq__",
+            [](const tag_t& x, const tag_t& y) { return tags_equal(x, y); },
+            py::is_operator(),
+            "True if both tags have the same offset and their keys, values and "
+            "srcids are equal as pmt.equal() has it. This is stricter than the "
+            "ordering of tags, which looks at the offset only: of two tags at "
+            "the same offset neither is less than the other, and they still "
+            "are equal only if they agree in everything else.")
+        .def(
+            "__ne__",
+            [](const tag_t& x, const tag_t& y) { return !tags_equal(x, y); },
+            py::is_operator(),
+            "True if the tags differ in their offset, key, value or srcid.")
+        .def(
+            "__hash__",
+            [](const tag_t& x) { return py::hash(py::int_(x.offset)); },
+            "The hash of the offset, so that equal tags have equal hashes. A "
+            "tag is mutable: don't change the offset of one that is a key of a "
+            "dict or in a set.")
+        .def(
+            "__iter__",
+            [](const tag_t& x) {
+                return py::iter(py::make_tuple(x.offset, x.key, x.value, x.srcid));
+            },
+            "Iterates over offset, key, value and srcid, for unpacking: "
+            "offset, key, value, srcid = tag");
 }

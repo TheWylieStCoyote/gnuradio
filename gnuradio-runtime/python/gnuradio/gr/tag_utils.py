@@ -1,16 +1,50 @@
+import numpy as _numpy
 import pmt
 
 from . import gr_python as gr
 
 
+def _python_values_equal(x, y):
+    """ x == y for the Python values of tags, which may be or hold numpy arrays """
+    if isinstance(x, _numpy.ndarray) or isinstance(y, _numpy.ndarray):
+        return (isinstance(x, _numpy.ndarray) and isinstance(y, _numpy.ndarray) and
+                x.dtype == y.dtype and x.shape == y.shape and bool((x == y).all()))
+    if isinstance(x, dict) and isinstance(y, dict):
+        return x.keys() == y.keys() and all(_python_values_equal(x[k], y[k]) for k in x)
+    if isinstance(x, (list, tuple)) and isinstance(y, (list, tuple)):
+        return type(x) is type(y) and len(x) == len(y) and all(
+            _python_values_equal(i, j) for i, j in zip(x, y))
+    return bool(x == y)
+
+
 class PythonTag(object):
-    " Python container for tags "
+    """
+    Python container for tags: what gr.tag_to_python() makes of a gr.tag_t,
+    with the key, the value and the srcid as Python values.
+
+    Two of them are equal if their offsets, keys, values and srcids are. They
+    are hashed by their offset, so that equal ones have equal hashes: don't
+    change the offset of one that is a key of a dict or in a set.
+    """
 
     def __init__(self):
         self.offset = None
         self.key = None
         self.value = None
         self.srcid = False
+
+    def __repr__(self):
+        return "<gr.PythonTag offset=%r key=%r value=%r srcid=%r>" % (
+            self.offset, self.key, self.value, self.srcid)
+
+    def __eq__(self, other):
+        if not isinstance(other, PythonTag):
+            return NotImplemented
+        return all(_python_values_equal(getattr(self, name), getattr(other, name))
+                   for name in ('offset', 'key', 'value', 'srcid'))
+
+    def __hash__(self):
+        return hash(self.offset)
 
 
 def tag_to_python(tag):
@@ -118,6 +152,17 @@ def python_to_tag(tag_struct):
 # What is added here is only tried where the tag_t of the C++ library
 # rejects what it is given with a TypeError: tag_t(), tag_t(other_tag) and
 # assigning a PMT, or None, do what they always did.
+#
+# A tag is a value (this is in bindings/tags_python.cc): tags are equal if
+# they have the same offset and keys, values and srcids that are pmt.equal(),
+# they are hashed by their offset, and they unpack into their four fields:
+#
+#     gr.tag_t(10, 'rx_freq', 915e6) == gr.tag_t(10, 'rx_freq', 915e6)
+#     offset, key, value, srcid = tag
+#
+# Tags are ordered by their offset alone, as they always were, so that ==
+# is stricter than the ordering: of two tags at the same offset neither is
+# less than the other, and they are equal only if the other fields are.
 # ---------------------------------------------------------------------------
 
 _TAG_FIELDS = ('offset', 'key', 'value', 'srcid')
@@ -175,6 +220,14 @@ def _tag_t_init(self, *args, **kwargs):
     which are converted as pmt.to_pmt() does:
 
         tag = gr.tag_t(offset=10, key='rx_freq', value=915e6)
+
+    Tags are equal if their offsets are the same and their keys, values and
+    srcids are equal as pmt.equal() has it; they are hashed by their offset.
+    They are ordered (<, sorted(), min(), max()) by their offset alone, so
+    that tags which are neither less nor greater than each other need not be
+    equal. A tag unpacks into its fields:
+
+        offset, key, value, srcid = tag
     """
     # no arguments, or a tag to copy, are what was always taken
     if not (args or kwargs) or 'rhs' in kwargs or (
