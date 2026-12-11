@@ -28,6 +28,8 @@ namespace py = pybind11;
 #include <gnuradio/logger.h>
 #include <logger_pydoc.h>
 
+#include "enum_helpers.h"
+
 namespace {
 
 /*
@@ -105,16 +107,25 @@ auto level_method(spdlog::level::level_enum level)
 
 void bind_logger(py::module& m)
 {
-    py::enum_<spdlog::level::level_enum>(m, "log_levels")
+    py::enum_<spdlog::level::level_enum> log_levels(
+        m,
+        "log_levels",
+        "Severity of a log message, from the least to the most severe; a logger "
+        "drops the messages below its level.\n\n"
+        "Spellings: gr.log_levels.warn, and the name where a level is expected: "
+        "gr.logging().set_default_level(\"warn\"). Names are looked up with "
+        "gr.log_levels.from_name(); case is ignored.");
+    log_levels
         // Values directly from spdlog/common.h
-        .value("trace", spdlog::level::trace)
-        .value("debug", spdlog::level::debug)
-        .value("info", spdlog::level::info)
-        .value("warn", spdlog::level::warn)
-        .value("err", spdlog::level::err)
-        .value("error", spdlog::level::err)
-        .value("critical", spdlog::level::critical)
-        .value("off", spdlog::level::off);
+        .value("trace", spdlog::level::trace, "Very detailed tracing output.")
+        .value("debug", spdlog::level::debug, "Information for debugging.")
+        .value("info", spdlog::level::info, "Normal operation.")
+        .value("warn", spdlog::level::warn, "Something unexpected, but not an error.")
+        .value("err", spdlog::level::err, "An error.")
+        .value("error", spdlog::level::err, "Same as err.")
+        .value("critical", spdlog::level::critical, "An error that cannot be recovered.")
+        .value("off", spdlog::level::off, "Log nothing.");
+    gr::python::enum_add_names(log_levels);
 
     using logger = gr::logger;
 
@@ -182,7 +193,22 @@ void bind_logger(py::module& m)
             &logger::get_string_level,
             [](py::object self, py::object level) { self.attr("set_level")(level); },
             "Level of this logger. Reads as the string get_string_level() returns; "
-            "accepts anything set_level() accepts.");
+            "accepts anything set_level() accepts.")
+        // Also accept the name of the level: "info", "WARN", ...
+        .def(
+            "log",
+            [](logger& log,
+               const py::str& level,
+               const std::string& msg,
+               const py::args& args) {
+                log_message(log,
+                            gr::python::enum_from_name<spdlog::level::level_enum>(level),
+                            msg,
+                            args);
+            },
+            py::arg("level"),
+            py::arg("msg"),
+            "Log a message at the level with the given name; see log_levels.");
 
     using logging = gr::logging;
 
@@ -197,6 +223,21 @@ void bind_logger(py::module& m)
              &logging::set_default_level,
              D(logging, set_default_level))
         .def("set_debug_level", &logging::set_debug_level, D(logging, set_debug_level))
+        // Also accept the name of the level: "info", "WARN", ...
+        .def(
+            "set_default_level",
+            [](logging& self, const py::str& level) {
+                self.set_default_level(
+                    gr::python::enum_from_name<spdlog::level::level_enum>(level));
+            },
+            "Set the default logging level by name; see log_levels.")
+        .def(
+            "set_debug_level",
+            [](logging& self, const py::str& level) {
+                self.set_debug_level(
+                    gr::python::enum_from_name<spdlog::level::level_enum>(level));
+            },
+            "Set the debug logging level by name; see log_levels.")
         .def("add_default_sink",
              &logging::add_default_sink,
              py::arg("sink"),

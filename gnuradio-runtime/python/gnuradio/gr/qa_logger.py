@@ -192,8 +192,9 @@ class test_logger(gr_unittest.TestCase):
                 self.logger.exception(msg)
         with self.assertRaises(TypeError):
             self.logger.info()
+        # a level given by name is accepted (see qa_enums.py), anything else is not
         with self.assertRaises(TypeError):
-            self.logger.log("info", "level has to be a gr.log_levels value")
+            self.logger.log(4, "level has to be a gr.log_levels value or a name")
         with self.assertRaises(TypeError):
             self.logger.info("unknown keyword", extra=1)
         self.assertEqual(self.logged(), [])

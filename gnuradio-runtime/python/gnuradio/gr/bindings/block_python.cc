@@ -28,6 +28,8 @@ namespace py = pybind11;
 #include <gnuradio/block_detail.h>
 #include <block_pydoc.h>
 
+#include "enum_helpers.h"
+
 void bind_block(py::module& m)
 {
 
@@ -206,6 +208,17 @@ void bind_block(py::module& m)
              &block::set_tag_propagation_policy,
              py::arg("p"),
              D(block, set_tag_propagation_policy))
+
+        // Also accept the name of the policy: "dont", "TPP_DONT", ...
+        .def(
+            "set_tag_propagation_policy",
+            [](block& self, const py::str& p) {
+                self.set_tag_propagation_policy(
+                    gr::python::enum_from_name<block::tag_propagation_policy_t>(p));
+            },
+            py::arg("p"),
+            "Set the tag propagation policy by name, e.g. \"dont\" or \"TPP_DONT\" "
+            "(case is ignored); see tag_propagation_policy_t.")
 
 
         .def("min_noutput_items", &block::min_noutput_items, D(block, min_noutput_items))
@@ -553,15 +566,53 @@ it was started, the lists have one entry per connected port.
           D(cast_to_block_sptr));
 
 
-    py::enum_<gr::block::work_return_t>(m, "work_return_t")
-        .value("WORK_CALLED_PRODUCE", gr::block::WORK_CALLED_PRODUCE) // -2
-        .value("WORK_DONE", gr::block::WORK_DONE)                     // -1
+    py::enum_<gr::block::work_return_t> work_return(
+        m,
+        "work_return_t",
+        "Magic values a block returns from general_work() or work() instead of a "
+        "number of produced items.\n\n"
+        "Spellings: gr.WORK_DONE, gr.work_return_t.DONE (or .WORK_DONE), and "
+        "gr.work_return_t.from_name(\"done\").");
+    work_return
+        .value("WORK_CALLED_PRODUCE",
+               gr::block::WORK_CALLED_PRODUCE, // -2
+               "Not all outputs got the same number of items; the block has called "
+               "produce() for each output itself.")
+        .value("WORK_DONE",
+               gr::block::WORK_DONE, // -1
+               "The block will not produce any more data.")
         .export_values();
-    py::enum_<gr::block::tag_propagation_policy_t>(m, "tag_propagation_policy_t")
-        .value("TPP_DONT", gr::block::TPP_DONT)             // 0
-        .value("TPP_ALL_TO_ALL", gr::block::TPP_ALL_TO_ALL) // 1
-        .value("TPP_ONE_TO_ONE", gr::block::TPP_ONE_TO_ONE) // 2
-        .value("TPP_CUSTOM", gr::block::TPP_CUSTOM)         // 3
-        .value("TPP_TSB", gr::block::TPP_TSB)               // 4
+    gr::python::enum_add_names(work_return, "WORK_");
+
+    py::enum_<gr::block::tag_propagation_policy_t> tag_propagation_policy(
+        m,
+        "tag_propagation_policy_t",
+        "How stream tags are propagated from the inputs of a block to its "
+        "outputs.\n\n"
+        "Spellings: gr.TPP_DONT, gr.tag_propagation_policy_t.DONT (or .TPP_DONT), "
+        "and the name where a policy is expected: "
+        "blk.set_tag_propagation_policy(\"dont\"). Names are looked up with "
+        "gr.tag_propagation_policy_t.from_name(); case is ignored and the TPP_ "
+        "prefix is optional.");
+    tag_propagation_policy
+        .value("TPP_DONT",
+               gr::block::TPP_DONT, // 0
+               "The scheduler does not propagate tags from inputs to outputs. The "
+               "block itself is free to insert tags as it wants.")
+        .value("TPP_ALL_TO_ALL",
+               gr::block::TPP_ALL_TO_ALL, // 1
+               "The scheduler propagates tags from all inputs to all outputs.")
+        .value("TPP_ONE_TO_ONE",
+               gr::block::TPP_ONE_TO_ONE, // 2
+               "The scheduler propagates tags from the n-th input to the n-th "
+               "output. Requires the same number of inputs and outputs.")
+        .value("TPP_CUSTOM",
+               gr::block::TPP_CUSTOM, // 3
+               "Like TPP_DONT, but signals the block that it should implement "
+               "application-specific forwarding behaviour.")
+        .value("TPP_TSB",
+               gr::block::TPP_TSB, // 4
+               "Like TPP_ALL_TO_ALL, but specific to tagged stream blocks.")
         .export_values();
+    gr::python::enum_add_names(tag_propagation_policy, "TPP_");
 }
