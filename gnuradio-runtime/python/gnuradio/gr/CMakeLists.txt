@@ -13,6 +13,7 @@ gr_python_install(
     FILES __init__.py
           _version.py
           _timer.py
+          _logging_handler.py
           exceptions.py
           tag_utils.py
           packet_utils.py
@@ -37,6 +38,7 @@ if(ENABLE_TESTING)
                             qa_connect_fan.py
                             qa_connections.py
                             qa_flowgraph.py
+                            qa_logging_handler.py
                             qa_msg_block.py
                             qa_packet_utils.py
                             qa_prefs.py

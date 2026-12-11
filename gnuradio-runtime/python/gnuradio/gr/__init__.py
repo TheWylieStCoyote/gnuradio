@@ -36,6 +36,7 @@ from .tag_utils import *
 from .gateway import basic_block, sync_block, decim_block, interp_block, msg_block, py_io_signature
 from ._version import *
 from ._timer import *
+from ._logging_handler import *
 
 log = gr.logger("log")
 log.set_level(prefs().get_string("LOG", "log_level", "notset"))
