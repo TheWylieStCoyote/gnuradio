@@ -59,6 +59,7 @@ if(ENABLE_TESTING)
                             qa_timer.py
                             qa_top_block_context.py
                             qa_top_block_wait.py
+                            qa_vector_type.py
                             qa_version_info.py
                             qa_work_errors.py
                             # Sadly, this still results in a deadlock due to
