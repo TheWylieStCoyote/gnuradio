@@ -13,6 +13,14 @@ import pmt
 
 
 def make_lengthtags(lengths, offsets, tagname='length', vlen=1):
+    """ Returns a list of length tags, one per (length, offset) pair.
+    Lengths and offsets are divided by vlen to give the tag values and
+    tag offsets.
+
+    >>> tags = make_lengthtags([3, 1], [0, 3], 'len')
+    >>> [(t.offset, pmt.to_long(t.value)) for t in tags]
+    [(0, 3), (3, 1)]
+    """
     tags = []
     assert(len(offsets) == len(lengths))
     for offset, length in zip(offsets, lengths):
@@ -25,30 +33,86 @@ def make_lengthtags(lengths, offsets, tagname='length', vlen=1):
 
 
 def string_to_vector(string):
-    v = []
-    for s in string:
-        v.append(ord(s))
-    return v
+    """ Returns the list of character codes of a str, or the list of
+    byte values of a bytes or bytearray object, as Python ints.
+
+    >>> string_to_vector("ab")
+    [97, 98]
+    >>> string_to_vector(b"\\x01\\x02")
+    [1, 2]
+    """
+    if isinstance(string, (bytes, bytearray)):
+        return list(string)
+    return [ord(s) for s in string]
 
 
 def strings_to_vectors(strings, tsb_tag_key):
+    """ Returns a single data vector and a list of length tags for a
+    sequence of packets given as str, bytes or bytearray objects.
+
+    >>> data, tags = strings_to_vectors(["ab", b"c"], "len")
+    >>> data
+    [97, 98, 99]
+    """
     vs = [string_to_vector(string) for string in strings]
     return packets_to_vectors(vs, tsb_tag_key)
 
 
 def vector_to_string(v):
-    s = []
-    for d in v:
-        s.append(chr(d))
-    return ''.join(s)
+    """ Returns the str made of the characters whose codes are in v
+    (a list, tuple, bytes or numpy integer array).
+
+    >>> vector_to_string([97, 98])
+    'ab'
+    """
+    return ''.join(map(chr, v))
+
+
+def vector_to_bytes(v):
+    """ Returns the bytes object made of the values in v (a list, tuple,
+    bytes or numpy integer array). The bytes counterpart of
+    vector_to_string(); a value outside 0..255 raises ValueError.
+
+    >>> vector_to_bytes([1, 2, 255])
+    b'\\x01\\x02\\xff'
+    """
+    return bytes(list(v))
 
 
 def vectors_to_strings(data, tags, tsb_tag_key):
+    """ Splits a tagged data vector into packets (see vectors_to_packets())
+    and returns them as a list of str.
+
+    >>> data, tags = strings_to_vectors(["ab", "c"], "len")
+    >>> vectors_to_strings(data, tags, "len")
+    ['ab', 'c']
+    """
     packets = vectors_to_packets(data, tags, tsb_tag_key)
     return [vector_to_string(packet) for packet in packets]
 
 
+def vectors_to_bytes(data, tags, tsb_tag_key):
+    """ Splits a tagged data vector into packets (see vectors_to_packets())
+    and returns them as a list of bytes. The bytes counterpart of
+    vectors_to_strings().
+
+    >>> data, tags = packets_to_vectors([b"ab", b"c"], "len")
+    >>> vectors_to_bytes(data, tags, "len")
+    [b'ab', b'c']
+    """
+    packets = vectors_to_packets(data, tags, tsb_tag_key)
+    return [vector_to_bytes(packet) for packet in packets]
+
+
 def count_bursts(data, tags, tsb_tag_key, vlen=1):
+    """ Returns the number of bursts in a tagged data vector. A burst is
+    a run of packets that follow each other without a gap. Only the
+    length of data is used, so it may be any sequence or numpy array.
+
+    >>> tags = make_lengthtags([2, 1, 2], [0, 2, 5], "len")
+    >>> count_bursts([0] * 8, tags, "len")
+    2
+    """
     lengthtags = [t for t in tags
                   if pmt.symbol_to_string(t.key) == tsb_tag_key]
     lengths = {}
@@ -86,6 +150,16 @@ def count_bursts(data, tags, tsb_tag_key, vlen=1):
 
 
 def vectors_to_packets(data, tags, tsb_tag_key, vlen=1):
+    """ Splits a tagged data vector into a list of packets, using the
+    tags with key tsb_tag_key. Every packet is a slice of data, so it
+    has the type of data (list, tuple, bytes, numpy array, ...).
+    Raises ValueError if the tags do not describe back-to-back packets
+    that cover all of data.
+
+    >>> data, tags = packets_to_vectors([[1, 2, 3], [4]], "len")
+    >>> vectors_to_packets(data, tags, "len")
+    [[1, 2, 3], [4]]
+    """
     lengthtags = [t for t in tags
                   if pmt.symbol_to_string(t.key) == tsb_tag_key]
     lengths = {}
@@ -118,7 +192,19 @@ def vectors_to_packets(data, tags, tsb_tag_key, vlen=1):
 def packets_to_vectors(packets, tsb_tag_key, vlen=1):
     """ Returns a single data vector and a set of tags.
     If used with blocks.vector_source_X, this set of data
-    and tags will produced a correct tagged stream. """
+    and tags will produced a correct tagged stream.
+
+    Every packet may be a list, tuple, bytes, bytearray or numpy array.
+    The data vector is always a list; its elements are the elements of
+    the packets, unconverted (ints for bytes, numpy scalars for numpy
+    arrays).
+
+    >>> data, tags = packets_to_vectors([[1, 2, 3], b"ab"], "len")
+    >>> data
+    [1, 2, 3, 97, 98]
+    >>> [(t.offset, pmt.to_long(t.value)) for t in tags]
+    [(0, 3), (3, 2)]
+    """
     tags = []
     data = []
     offset = 0
