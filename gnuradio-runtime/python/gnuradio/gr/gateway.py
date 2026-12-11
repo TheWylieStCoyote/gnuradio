@@ -648,3 +648,47 @@ class interp_block(gateway_block):
         # print("{},{},{}".format(noutput_items, ninputs, [self.fixed_rate_noutput_to_ninput(noutput_items)  for ii in range(ninputs)]))
 
         return [self.fixed_rate_noutput_to_ninput(noutput_items) for ii in range(ninputs)]
+
+
+class msg_block(gateway_block):
+    """
+    Base class for Python blocks that only have message ports.
+
+    Use it for a block that has no stream inputs or outputs and does all
+    of its work in message handlers. For a block with stream ports, use
+    gr.sync_block, gr.basic_block, gr.decim_block or gr.interp_block.
+
+    Args:
+    name (str): block name; defaults to the name of the class
+
+    Example::
+
+        class printer(gr.msg_block):
+            def __init__(self):
+                super().__init__()
+                self.message_port_register_in(pmt.intern("in"))
+                self.set_msg_handler(pmt.intern("in"), self.handle)
+
+            def handle(self, msg):
+                print(msg)
+
+    The block behaves like a gr.basic_block with in_sig=None and
+    out_sig=None. The scheduler never calls forecast or general_work on
+    a block without stream ports, so there is no need to define work or
+    general_work; if a derived class defines one, it is never called.
+
+    A flowgraph of message-only blocks does not finish by itself: use
+    start() and stop() on the top block instead of run().
+    """
+
+    def __init__(self, name=None):
+        if name is None:
+            name = type(self).__name__
+        if not isinstance(name, str):
+            raise TypeError("msg_block: name must be a str, not {}".format(type(name).__name__))
+        gateway_block.__init__(self,
+                               name=name,
+                               in_sig=None,
+                               out_sig=None,
+                               block_type=gr.GW_BLOCK_GENERAL
+                               )
