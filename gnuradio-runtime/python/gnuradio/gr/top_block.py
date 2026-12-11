@@ -15,7 +15,25 @@ from .gr_python import (top_block_pb,
                         top_block_unlock_unlocked, logger)  # , dot_graph_tb)
 
 from .hier_block2 import hier_block2
+import math as _math
+import numbers as _numbers
 import threading
+import time as _time
+
+
+def _check_timeout(timeout):
+    """
+    Validate a timeout given in seconds and return it as a float.
+
+    Raises TypeError for anything that is not a real number (booleans are
+    rejected, too) and ValueError for negative values and NaN.
+    """
+    if isinstance(timeout, bool) or not isinstance(timeout, _numbers.Real):
+        raise TypeError(f"timeout must be None or a number of seconds, not {type(timeout).__name__}")
+    timeout = float(timeout)
+    if _math.isnan(timeout) or timeout < 0:
+        raise ValueError(f"timeout must be a non-negative number of seconds, not {timeout}")
+    return timeout
 
 
 class _top_block_waiter(threading.Thread):
@@ -40,6 +58,11 @@ class _top_block_waiter(threading.Thread):
 
     See also top_block.wait (below), which uses this class to implement
     the interruptible wait.
+
+    A wait with a timeout (wait_for) may return before the flowgraph has
+    finished.  The thread then stays blocked in the C++ wait, so the top
+    block keeps the waiter and uses it again for its next wait instead of
+    starting one more thread; see top_block._get_waiter.
     """
 
     def __init__(self, tb):
@@ -62,6 +85,29 @@ class _top_block_waiter(threading.Thread):
                 raise
             self.tb.stop()
             self.wait()
+
+    def wait_for(self, timeout, handle_sigint=True):
+        """
+        Wait at most `timeout` seconds; return whether the flowgraph finished.
+
+        A KeyboardInterrupt is handled like in wait: the flowgraph is stopped
+        and waited for without a time limit, so that it can be cleaned up.
+        It has finished after that, hence True is returned.
+        """
+        deadline = _time.monotonic() + timeout
+        try:
+            while True:
+                remaining = deadline - _time.monotonic()
+                if self.event.wait(max(0.0, min(0.1, remaining))):
+                    return True
+                if remaining <= 0:
+                    return False
+        except KeyboardInterrupt:
+            if not handle_sigint:
+                raise
+            self.tb.stop()
+            self.wait()
+            return True
 
 
 #
@@ -96,6 +142,11 @@ class top_block(hier_block2):
         hier_block2.__init__(self, name, None, None, top_block_pb(name, catch_exceptions))
         self.logger = logger(f"Python Top Blk {name}")
         self.handle_sigint = True
+        # The waiter thread of a wait that timed out is kept and used again
+        self._waiter = None
+        self._waiter_lock = threading.Lock()
+        # True unless start() was called since the last stop()
+        self._stopped = True
 
     def __repr__(self):
         """
@@ -113,20 +164,57 @@ class top_block(hier_block2):
         """
         Start the flowgraph with the given number of output items and return.
         """
+        waiter = self._waiter
+        if self._stopped and waiter is not None and not waiter.event.is_set():
+            # A wait that timed out left its thread waiting for a flowgraph
+            # that has been stopped since. That thread is about to finish;
+            # let it, so it is not still looking at the old scheduler when
+            # the start below replaces it.
+            waiter.wait(self.handle_sigint)
         top_block_start_unlocked(self._impl, max_noutput_items)
+        self._stopped = False
+        # Whatever waiter is left belongs to the previous run
+        self._waiter = None
 
     def stop(self):
         """
         Stop the flowgraph
         """
         top_block_stop_unlocked(self._impl)
+        self._stopped = True
 
-    def run(self, max_noutput_items=10000000):
+    def run(self, max_noutput_items=10000000, timeout=None):
         """
         Start the flowgraph with the given number of output items and wait.
+
+        Without a timeout, this returns None once the flowgraph has finished.
+
+        With a timeout (in seconds, 0 or more), the flowgraph gets at most
+        that long: if it has not finished by then, it is stopped and waited
+        for. Returns True if the flowgraph finished within the timeout, and
+        False if it had to be stopped. An invalid timeout raises TypeError or
+        ValueError before the flowgraph is started.
+
+        If ^C interrupts the wait and handle_sigint is set, the flowgraph is
+        stopped and waited for, as without a timeout, and True is returned.
+
+        Example, capturing for at most two seconds:
+
+            finished = tb.run(timeout=2.0)
+            if not finished:
+                print("stopped after 2 s")
         """
+        if timeout is None:
+            self.start(max_noutput_items)
+            self.wait()
+            return None
+        timeout = _check_timeout(timeout)
         self.start(max_noutput_items)
+        if self.wait(timeout):
+            return True
+        self.stop()
         self.wait()
+        return False
 
     def unlock(self):
         """
@@ -134,11 +222,57 @@ class top_block(hier_block2):
         """
         top_block_unlock_unlocked(self._impl)
 
-    def wait(self):
+    def _get_waiter(self, reuse_finished=False):
+        """
+        Return the waiter thread to wait on.
+
+        This is the waiter of an earlier wait that timed out, as long as it
+        is still waiting, and a new one otherwise. Repeated waits with a
+        timeout hence share a single thread.
+
+        With reuse_finished, a waiter that has seen the flowgraph finish is
+        returned as well. It stays valid until the next start(), and lets
+        waits with a timeout keep reporting a finished flowgraph as such
+        right away.
+        """
+        with self._waiter_lock:
+            waiter = self._waiter
+            if waiter is None or (waiter.event.is_set() and not reuse_finished):
+                waiter = self._waiter = _top_block_waiter(self._impl)
+            return waiter
+
+    def wait(self, timeout=None):
         """
         Wait for the flowgraph to finish running
+
+        Without a timeout, this returns None once the flowgraph has finished.
+
+        With a timeout (in seconds, 0 or more), wait at most that long.
+        Returns True if the flowgraph has finished and False if the timeout
+        expired first. In the latter case the flowgraph is left running;
+        call stop() and then wait() to end it. An invalid timeout raises
+        TypeError or ValueError.
+
+        A timeout of 0 only checks, without blocking. As the check is done
+        by a helper thread, the first such call may still return False for a
+        flowgraph that has already finished. Once True was returned, it is
+        returned every time until the flowgraph is started again.
+
+        If ^C interrupts the wait and handle_sigint is set, the flowgraph is
+        stopped and waited for without a time limit, as without a timeout.
+        True is returned then, since the flowgraph has finished.
+
+        Example, reporting progress while the flowgraph runs:
+
+            tb.start()
+            while not tb.wait(timeout=0.5):
+                print("still running")
         """
-        _top_block_waiter(self._impl).wait(self.handle_sigint)
+        if timeout is None:
+            self._get_waiter().wait(self.handle_sigint)
+            return None
+        timeout = _check_timeout(timeout)
+        return self._get_waiter(reuse_finished=True).wait_for(timeout, self.handle_sigint)
 
     # def dot_graph(self):
     #     """
