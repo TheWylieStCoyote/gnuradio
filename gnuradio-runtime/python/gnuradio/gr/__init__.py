@@ -37,6 +37,7 @@ from .gateway import basic_block, sync_block, decim_block, interp_block, msg_blo
 from ._version import *
 from ._timer import *
 from ._logging_handler import *
+from ._deprecation import *
 
 log = gr.logger("log")
 log.set_level(prefs().get_string("LOG", "log_level", "notset"))

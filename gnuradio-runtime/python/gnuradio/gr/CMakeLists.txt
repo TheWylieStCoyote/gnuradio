@@ -21,6 +21,7 @@ gr_python_install(
           hier_block2.py
           top_block.py
           pubsub.py
+          _deprecation.py
     DESTINATION ${GR_PYTHON_DIR}/gnuradio/gr)
 
 ########################################################################
@@ -37,6 +38,7 @@ if(ENABLE_TESTING)
                             qa_chain.py
                             qa_connect_fan.py
                             qa_connections.py
+                            qa_deprecated.py
                             qa_flowgraph.py
                             qa_logger.py
                             qa_logging_handler.py
