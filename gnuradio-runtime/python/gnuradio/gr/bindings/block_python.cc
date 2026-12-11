@@ -405,6 +405,69 @@ void bind_block(py::module& m)
              D(block, reset_perf_counters))
 
 
+        .def(
+            "perf_counters",
+            [](block& self) {
+                // Insertion order is the order of the keys in the returned dict
+                py::dict d;
+                d["noutput_items"] = self.pc_noutput_items();
+                d["noutput_items_avg"] = self.pc_noutput_items_avg();
+                d["noutput_items_var"] = self.pc_noutput_items_var();
+                d["nproduced"] = self.pc_nproduced();
+                d["nproduced_avg"] = self.pc_nproduced_avg();
+                d["nproduced_var"] = self.pc_nproduced_var();
+                d["input_buffers_full"] = self.pc_input_buffers_full();
+                d["input_buffers_full_avg"] = self.pc_input_buffers_full_avg();
+                d["input_buffers_full_var"] = self.pc_input_buffers_full_var();
+                d["output_buffers_full"] = self.pc_output_buffers_full();
+                d["output_buffers_full_avg"] = self.pc_output_buffers_full_avg();
+                d["output_buffers_full_var"] = self.pc_output_buffers_full_var();
+                d["work_time"] = self.pc_work_time();
+                d["work_time_avg"] = self.pc_work_time_avg();
+                d["work_time_var"] = self.pc_work_time_var();
+                d["work_time_total"] = self.pc_work_time_total();
+                d["throughput_avg"] = self.pc_throughput_avg();
+                return d;
+            },
+            R"doc(
+Returns all performance counters of this block as one dict.
+
+Each key is the name of the corresponding pc_*() method without the
+"pc_" prefix, and each value is what that method returns at the time
+of the call, unchanged:
+
+    noutput_items, noutput_items_avg, noutput_items_var
+        noutput_items passed to work: last call, average, variance.
+    nproduced, nproduced_avg, nproduced_var
+        Items produced by work: last call, average, variance.
+    input_buffers_full, input_buffers_full_avg, input_buffers_full_var
+    output_buffers_full, output_buffers_full_avg, output_buffers_full_var
+        Buffer fullness as a fraction (0 to 1), as a list with one float
+        per port (the pc_*() overloads without argument).
+    work_time, work_time_avg, work_time_var, work_time_total
+        Time spent in work, in ticks of the high resolution timer
+        (gr.high_res_timer_tps() ticks per second; nanoseconds on Linux):
+        last call, average, variance, sum. The clock is chosen by the
+        preference [PerfCounters] clock (thread CPU time by default).
+    throughput_avg
+        Average throughput, in noutput_items per second.
+
+All scalar values are floats. The counters are read one after the other,
+so the dict is a snapshot that is not atomic while the flowgraph runs.
+
+The counters are only updated if GNU Radio was built with
+ENABLE_PERFORMANCE_COUNTERS (the default) and the preference
+"[PerfCounters] on = True" is set, in the config file or with the
+environment variable GR_CONF_PERFCOUNTERS_ON=True, when the flowgraph
+is started. Otherwise the values are those the pc_*() methods return
+for counters that were never updated; they carry no information.
+
+A block that was never part of a started flowgraph returns 0.0 for
+every scalar and [0.0] for every list, as the pc_*() methods do. Once
+it was started, the lists have one entry per connected port.
+)doc")
+
+
         .def("setup_pc_rpc", &block::setup_pc_rpc, D(block, setup_pc_rpc))
 
 
