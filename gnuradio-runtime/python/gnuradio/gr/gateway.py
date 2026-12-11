@@ -95,9 +95,51 @@ class py_io_signature(object):
 ########################################################################
 
 
-class gateway_block(object):
+def _block_name(block, name):
+    """
+    Return the name to give to a block: the name passed by the user or,
+    if there is none, the name of the class of the block.
+    """
+    if name is None:
+        return type(block).__name__
+    # bytes is accepted for backward compatibility only
+    if not isinstance(name, (str, bytes)):
+        raise TypeError(
+            "{0}: the block name must be a str (or None to use the class "
+            "name), not {1}; pass in_sig and out_sig after the name or as "
+            "keyword arguments".format(type(block).__name__, type(name).__name__))
+    return name
 
-    def __init__(self, name, in_sig, out_sig, block_type):
+
+def _missing_argument(cls, arg):
+    """
+    Message of the TypeError for a required argument that had to be
+    given a default value because it follows the optional block name.
+    """
+    return "{0}.__init__() missing 1 required positional argument: '{1}'".format(cls.__name__, arg)
+
+
+class gateway_block(object):
+    """
+    Common base of the Python block classes below; derive from
+    basic_block, sync_block, decim_block or interp_block instead.
+
+    Args:
+    name (str): block name. Optional: if omitted or None, the name of
+    the class of the instance, type(self).__name__, is used.
+
+    in_sig (gr.py_io_signature): input port signature; None for no ports
+
+    out_sig (gr.py_io_signature): output port signature; None for no ports
+
+    block_type: one of the gr.GW_BLOCK_* values (required)
+    """
+
+    def __init__(self, name=None, in_sig=None, out_sig=None, block_type=None):
+        if block_type is None:
+            raise TypeError(_missing_argument(gateway_block, 'block_type'))
+        name = _block_name(self, name)
+
         self._decim = 1
         self._interp = 1
         self._block_type = block_type
@@ -269,17 +311,23 @@ class gateway_block(object):
 class basic_block(gateway_block):
     """
     Args:
-    name (str): block name
+    name (str): block name. Optional: if omitted or None, the name of
+    the class of the instance, type(self).__name__, is used, so a
+    subclass gets its own name. This is the plain class name and not
+    __qualname__: a nested class does not get a dotted name. A name that
+    is passed, including the empty string, is used as it is.
 
-    in_sig (gr.py_io_signature): input port signature
+    in_sig (gr.py_io_signature): input port signature; None (the
+    default) for no input ports
 
-    out_sig (gr.py_io_signature): output port signature
+    out_sig (gr.py_io_signature): output port signature; None (the
+    default) for no output ports
 
     For backward compatibility, a sequence of numpy type names is also
     accepted as an io signature.
     """
 
-    def __init__(self, name, in_sig, out_sig):
+    def __init__(self, name=None, in_sig=None, out_sig=None):
         gateway_block.__init__(self,
                                name=name,
                                in_sig=in_sig,
@@ -294,17 +342,30 @@ class basic_block(gateway_block):
 class sync_block(gateway_block):
     """
     Args:
-    name (str): block name
+    name (str): block name. Optional: if omitted or None, the name of
+    the class of the instance, type(self).__name__, is used, so a
+    subclass gets its own name. This is the plain class name and not
+    __qualname__: a nested class does not get a dotted name. A name that
+    is passed, including the empty string, is used as it is.
 
-    in_sig (gr.py_io_signature): input port signature
+    in_sig (gr.py_io_signature): input port signature; None (the
+    default) for no input ports
 
-    out_sig (gr.py_io_signature): output port signature
+    out_sig (gr.py_io_signature): output port signature; None (the
+    default) for no output ports
 
     For backward compatibility, a sequence of numpy type names is also
     accepted as an io signature.
+
+    Example:
+        class my_scaler(gr.sync_block):
+            def __init__(self):
+                super().__init__(in_sig=[numpy.float32], out_sig=[numpy.float32])
+
+        my_scaler().name()  # 'my_scaler'
     """
 
-    def __init__(self, name, in_sig, out_sig):
+    def __init__(self, name=None, in_sig=None, out_sig=None):
         gateway_block.__init__(self,
                                name=name,
                                in_sig=in_sig,
@@ -322,17 +383,30 @@ class sync_block(gateway_block):
 class decim_block(gateway_block):
     """
     Args:
-    name (str): block name
+    name (str): block name. Optional: if omitted or None, the name of
+    the class of the instance, type(self).__name__, is used, so a
+    subclass gets its own name. This is the plain class name and not
+    __qualname__: a nested class does not get a dotted name. A name that
+    is passed, including the empty string, is used as it is.
 
-    in_sig (gr.py_io_signature): input port signature
+    in_sig (gr.py_io_signature): input port signature; None (the
+    default) for no input ports
 
-    out_sig (gr.py_io_signature): output port signature
+    out_sig (gr.py_io_signature): output port signature; None (the
+    default) for no output ports
+
+    decim (int): decimation factor (required; it only has a default
+    value because it follows the optional arguments)
 
     For backward compatibility, a sequence of numpy type names is also
     accepted as an io signature.
     """
 
-    def __init__(self, name, in_sig, out_sig, decim):
+    def __init__(self, name=None, in_sig=None, out_sig=None, decim=None):
+        # Check the name first: a misplaced signature is the likelier mistake
+        name = _block_name(self, name)
+        if decim is None:
+            raise TypeError(_missing_argument(decim_block, 'decim'))
         gateway_block.__init__(self,
                                name=name,
                                in_sig=in_sig,
@@ -355,17 +429,30 @@ class decim_block(gateway_block):
 class interp_block(gateway_block):
     """
     Args:
-    name (str): block name
+    name (str): block name. Optional: if omitted or None, the name of
+    the class of the instance, type(self).__name__, is used, so a
+    subclass gets its own name. This is the plain class name and not
+    __qualname__: a nested class does not get a dotted name. A name that
+    is passed, including the empty string, is used as it is.
 
-    in_sig (gr.py_io_signature): input port signature
+    in_sig (gr.py_io_signature): input port signature; None (the
+    default) for no input ports
 
-    out_sig (gr.py_io_signature): output port signature
+    out_sig (gr.py_io_signature): output port signature; None (the
+    default) for no output ports
+
+    interp (int): interpolation factor (required; it only has a default
+    value because it follows the optional arguments)
 
     For backward compatibility, a sequence of numpy type names is also
     accepted as an io signature.
     """
 
-    def __init__(self, name, in_sig, out_sig, interp):
+    def __init__(self, name=None, in_sig=None, out_sig=None, interp=None):
+        # Check the name first: a misplaced signature is the likelier mistake
+        name = _block_name(self, name)
+        if interp is None:
+            raise TypeError(_missing_argument(interp_block, 'interp'))
         gateway_block.__init__(self,
                                name=name,
                                in_sig=in_sig,
