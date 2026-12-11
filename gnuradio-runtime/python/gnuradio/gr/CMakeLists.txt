@@ -38,6 +38,7 @@ if(ENABLE_TESTING)
                             qa_connect_fan.py
                             qa_connections.py
                             qa_flowgraph.py
+                            qa_logger.py
                             qa_logging_handler.py
                             qa_msg_block.py
                             qa_packet_utils.py
