@@ -33,7 +33,7 @@ from .exceptions import *
 from .top_block import *
 from .hier_block2 import *
 from .tag_utils import *
-from .gateway import basic_block, sync_block, decim_block, interp_block, msg_block, py_io_signature, BlockDefinitionWarning, vector
+from .gateway import basic_block, sync_block, decim_block, interp_block, msg_block, py_io_signature, BlockDefinitionWarning, vector, ports
 from ._version import *
 from ._timer import *
 from ._logging_handler import *

@@ -8,13 +8,16 @@
 #
 
 
-import numpy
+import collections
 import ctypes
-import operator
-import traceback
+import functools
 import inspect
+import operator
 import sys
+import traceback
 import warnings
+
+import numpy
 
 from . import gr_python as gr
 from .gr_python import io_signature  # , io_signaturev
@@ -596,6 +599,440 @@ def _instantiation_mistake(block, block_type, in_sig, out_sig):
 
 
 ########################################################################
+# gr.ports: the ports of a block, taken from the signature of work()
+########################################################################
+
+
+class _unset_type(object):
+    # The default of in_sig/out_sig: "not given". None cannot be used for
+    # this, because in_sig=None has always meant "no ports".
+    __slots__ = ()
+
+    def __repr__(self):
+        return '<not given>'
+
+
+_UNSET = _unset_type()
+
+_ports_spec = collections.namedtuple(
+    '_ports_spec', 'in_names in_types out_types out_tuple size_param')
+
+
+class _ports_info(object):
+    """
+    What gr.ports found in the signature of a work function. Reachable
+    as ``type(blk).work.__gr_ports__``. Read-only and provisional: the
+    attributes may change when ports become objects of their own.
+
+    in_names (tuple[str]): the names of the input ports (parameter names).
+
+    in_types (tuple[numpy.dtype]): the item types of the input ports.
+
+    out_types (tuple[numpy.dtype]): the item types of the output ports.
+
+    size_param (str or None): the name of the ``int`` parameter of a
+    source, which receives the number of items wanted.
+    """
+    __slots__ = ('_fn', '_spec')
+
+    def __init__(self, fn, spec=None):
+        self._fn = fn
+        self._spec = spec
+
+    def _resolve(self):
+        # Only does work when an annotation was a string that could not
+        # be evaluated when the function was decorated.
+        if self._spec is None:
+            try:
+                self._spec = _parse_ports(self._fn)
+            except NameError as e:
+                raise TypeError("gr.ports: cannot evaluate the annotations of {}(): {}".format(
+                    self._fn.__qualname__, e)) from None
+        return self._spec
+
+    in_names = property(lambda self: self._resolve().in_names)
+    in_types = property(lambda self: self._resolve().in_types)
+    out_types = property(lambda self: self._resolve().out_types)
+    size_param = property(lambda self: self._resolve().size_param)
+
+    def __repr__(self):
+        if self._spec is None:
+            return '<gr.ports of {}: annotations not evaluated yet>'.format(self._fn.__qualname__)
+        return '<gr.ports of {}: in ({}) out ({})>'.format(
+            self._fn.__qualname__,
+            ', '.join('{}: {}'.format(n, t) for n, t in zip(self.in_names, self.in_types)),
+            ', '.join(str(t) for t in self.out_types))
+
+
+def _eval_str_signature(fn):
+    """inspect.signature(fn, eval_str=True) for Python < 3.10."""
+    def evaluate(annotation):
+        if isinstance(annotation, str):
+            return eval(annotation, fn.__globals__)
+        return annotation
+
+    sig = inspect.signature(fn)
+    return sig.replace(
+        parameters=[p.replace(annotation=evaluate(p.annotation)) for p in sig.parameters.values()],
+        return_annotation=evaluate(sig.return_annotation))
+
+
+def _port_dtype(annotation, where):
+    """Turn the annotation of one port into a numpy dtype."""
+    hint = ''
+    if annotation is inspect.Signature.empty:
+        raise TypeError("gr.ports: {} needs an annotation giving the item type of the port, "
+                        "such as numpy.float32 or (numpy.complex64, 1024)".format(where))
+    if annotation is None:
+        raise TypeError("gr.ports: {} is annotated None, which is not an item type".format(where))
+    if isinstance(annotation, tuple):
+        # numpy reads (A, B) with two types as "A viewed as B"; only the
+        # vector form (type, length) is a port.
+        shape = annotation[1] if len(annotation) == 2 else None
+        if not (type(shape) is int or (
+                isinstance(shape, tuple) and shape and all(type(n) is int for n in shape))):
+            raise TypeError("gr.ports: {} is annotated {!r}; a tuple is a vector port (type, length). "
+                            "For several output ports write -> tuple[A, B]".format(where, annotation))
+        annotation = tuple(annotation)
+    elif getattr(annotation, '__origin__', None) is tuple or annotation is tuple:
+        hint = " (tuple[A, B] is only understood as the whole return annotation)"
+    try:
+        dtype = numpy.dtype(annotation)
+    except Exception as e:
+        raise TypeError("gr.ports: {} is annotated {!r}, which numpy cannot use as an item type: {}".format(
+            where, annotation, e)) from None
+    if dtype.itemsize == 0 or dtype.hasobject:
+        raise TypeError("gr.ports: {} is annotated {!r}, which is not an item type of fixed size{}".format(
+            where, annotation, hint))
+    return dtype
+
+
+def _port_parameters(fn, sig):
+    """Check the parameter list of fn; return the parameters after self."""
+    name = fn.__qualname__
+    if fn.__name__ == 'general_work':
+        raise TypeError("gr.ports: {}(): general_work is not supported yet, only work() of a "
+                        "sync_block, decim_block or interp_block".format(name))
+    params = list(sig.parameters.values())
+    if not params or params[0].kind not in (inspect.Parameter.POSITIONAL_ONLY,
+                                            inspect.Parameter.POSITIONAL_OR_KEYWORD):
+        raise TypeError("gr.ports: {}() must be a method: its first parameter must be self".format(name))
+    params = params[1:]
+    for p in params:
+        if p.kind is inspect.Parameter.KEYWORD_ONLY:
+            raise TypeError("gr.ports: {}(): keyword-only parameter '{}' is not supported yet "
+                            "(reserved for output buffers that are filled in place)".format(name, p.name))
+        if p.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
+            raise TypeError("gr.ports: {}(): '{}{}' is not supported, every input port needs a "
+                            "parameter of its own".format(
+                                name, '*' if p.kind is inspect.Parameter.VAR_POSITIONAL else '**', p.name))
+        if p.default is not inspect.Parameter.empty:
+            raise TypeError("gr.ports: {}(): parameter '{}' must not have a default value".format(name, p.name))
+    return params
+
+
+def _parse_ports(fn):
+    """
+    Read the ports of a block from the signature of its work function.
+    Raises TypeError for what is not understood, and NameError if an
+    annotation is a string naming something that is not defined (yet).
+    """
+    name = fn.__qualname__
+    try:
+        if sys.version_info >= (3, 10):
+            sig = inspect.signature(fn, eval_str=True)
+        else:
+            sig = _eval_str_signature(fn)
+    except NameError:
+        raise
+    except Exception as e:
+        raise TypeError("gr.ports: cannot evaluate the annotations of {}(): {}: {}".format(
+            name, type(e).__name__, e)) from None
+
+    in_names = []
+    in_types = []
+    size_param = None
+    for p in _port_parameters(fn, sig):
+        if p.annotation is int:
+            if size_param is not None:
+                raise TypeError("gr.ports: {}(): only one int parameter is allowed, got '{}' and '{}'".format(
+                    name, size_param, p.name))
+            size_param = p.name
+        else:
+            in_names.append(p.name)
+            in_types.append(_port_dtype(p.annotation, "{}(): parameter '{}'".format(name, p.name)))
+    if size_param is not None and in_names:
+        raise TypeError("gr.ports: {}(): int parameter '{}' is only allowed in a source, that is without "
+                        "input ports; int means 'the number of items wanted' here. For a port of "
+                        "integers use a numpy type such as numpy.int32".format(name, size_param))
+
+    ret = sig.return_annotation
+    out_tuple = False
+    if ret is inspect.Signature.empty or ret is None:
+        out_types = []
+    elif getattr(ret, '__origin__', None) is tuple and not isinstance(ret, tuple):
+        # tuple[A, B] or typing.Tuple[A, B]: one output port per entry
+        args = tuple(getattr(ret, '__args__', ()))
+        if not args or args == ((),) or Ellipsis in args:
+            raise TypeError("gr.ports: {}(): return annotation {!r} must list one item type per output "
+                            "port, as in tuple[A, B]; use -> None for a block without outputs".format(name, ret))
+        out_tuple = True
+        out_types = [_port_dtype(a, "{}(): entry {} of the return annotation".format(name, i))
+                     for i, a in enumerate(args)]
+    else:
+        out_types = [_port_dtype(ret, "{}(): the return annotation".format(name))]
+
+    if size_param is not None and not out_types:
+        raise TypeError("gr.ports: {}(): int parameter '{}' asks for the number of items wanted, but "
+                        "there is no output port; add a return annotation".format(name, size_param))
+    if not in_names and not out_types:
+        raise TypeError("gr.ports: {}() declares neither input nor output ports".format(name))
+    return _ports_spec(tuple(in_names), tuple(in_types), tuple(out_types), out_tuple, size_param)
+
+
+def _block_desc(blk):
+    try:
+        return "{} '{}'".format(type(blk).__name__, blk.name())
+    except Exception:
+        return type(blk).__name__
+
+
+def _is_work_done(result):
+    if type(result) is int:
+        return result == -1
+    return isinstance(result, gr.work_return_t) and result == gr.WORK_DONE
+
+
+def _store_outputs(blk, spec, input_items, output_items, result):
+    """Copy what a gr.ports work function returned into the output buffers."""
+    nout = len(spec.out_types)
+    if type(result) is not numpy.ndarray and _is_work_done(result):
+        return -1
+    if nout == 0:
+        if result is not None:
+            raise TypeError("{}: work() has no output ports, so it must return None (all input items "
+                            "are consumed) or gr.WORK_DONE, not {!r}".format(_block_desc(blk), result))
+        # What the gateway expects from a block that used all its input:
+        # the number of output items this call was made for.
+        return (len(input_items[0]) - (blk.history() - 1)) * blk._interp // blk._decim
+    if result is None:
+        raise TypeError("{}: work() returned None; it must return the items of its output port{} "
+                        "(or gr.WORK_DONE to finish)".format(_block_desc(blk), 's' if nout > 1 else ''))
+    if len(output_items) != nout:
+        raise ValueError("{}: work() got {} output buffers for its {} output ports".format(
+            _block_desc(blk), len(output_items), nout))
+    if spec.out_tuple:
+        if not isinstance(result, (tuple, list)) or len(result) != nout:
+            raise TypeError("{}: work() must return a tuple of {} arrays, one per output port, not {}".format(
+                _block_desc(blk), nout,
+                "{} of them".format(len(result)) if isinstance(result, (tuple, list))
+                else type(result).__name__))
+    else:
+        result = (result,)
+
+    produced = None
+    for port in range(nout):
+        out = output_items[port]
+        res = numpy.asarray(result[port])
+        if res.ndim == 0:
+            raise TypeError("{}: output port {}: work() returned a single value ({!r}); it must return "
+                            "an array with one entry per item".format(_block_desc(blk), port, result[port]))
+        k = res.shape[0]
+        if produced is None:
+            produced = k
+        elif k != produced:
+            raise ValueError("{}: output port {}: work() returned {} items, but {} items for output "
+                             "port 0; all output ports must get the same number of items".format(
+                                 _block_desc(blk), port, k, produced))
+        if k == 0:
+            continue
+        if k > out.shape[0]:
+            interp, decim = blk._interp, blk._decim
+            if decim != 1:
+                why = " ({} input items offered, decimation {})".format(out.shape[0] * decim, decim)
+            elif interp != 1:
+                why = " ({} input items to use, interpolation {})".format(out.shape[0] // interp, interp)
+            else:
+                why = ""
+            raise ValueError("{}: output port {}: work() returned {} items, but the output buffer "
+                             "takes at most {}{}".format(_block_desc(blk), port, k, out.shape[0], why))
+        if res.shape[1:] != out.shape[1:]:
+            raise ValueError("{}: output port {}: work() returned items of shape {}, but the port's "
+                             "items have shape {} ({})".format(
+                                 _block_desc(blk), port, res.shape[1:], out.shape[1:], spec.out_types[port]))
+        if res.dtype != out.dtype and not numpy.can_cast(res.dtype, out.dtype, 'same_kind'):
+            raise TypeError("{}: output port {}: work() returned {} items, which cannot be stored in "
+                            "a {} port without losing information; convert explicitly".format(
+                                _block_desc(blk), port, res.dtype, out.dtype))
+        numpy.copyto(out[:k], res, casting='same_kind')
+
+    if blk._interp != 1 and produced % blk._interp:
+        raise ValueError("{}: work() returned {} items; an interp_block must return a multiple of its "
+                         "interpolation {} ({} items for each input item used)".format(
+                             _block_desc(blk), produced, blk._interp, blk._interp))
+    return produced
+
+
+def _ports_work(fn):
+    if not inspect.isfunction(fn):
+        raise TypeError("gr.ports must decorate the work method of a block, not {!r}".format(fn))
+    spec = None
+    try:
+        _port_parameters(fn, inspect.signature(fn))
+        spec = _parse_ports(fn)
+    except NameError:
+        # A string annotation names something that is not defined yet:
+        # try again when the first block is made.
+        pass
+    info = _ports_info(fn, spec)
+
+    @functools.wraps(fn)
+    def work(self, input_items, output_items):
+        spec = info._spec or info._resolve()
+        if spec.size_param is not None:
+            result = fn(self, len(output_items[0]))
+        else:
+            if len(input_items) != len(spec.in_names):
+                raise ValueError("{}: work() got {} input buffers for its {} input ports".format(
+                    _block_desc(self), len(input_items), len(spec.in_names)))
+            result = fn(self, *input_items)
+        return _store_outputs(self, spec, input_items, output_items, result)
+
+    work.__gr_ports__ = info
+    return work
+
+
+def ports(*args, **kwargs):
+    """
+    Declare the ports of a Python block on its work method.
+
+    Without the decorator a block states its ports twice: as in_sig and
+    out_sig in __init__, and again in work, which indexes input_items
+    and output_items. With it, work is a function of its input ports
+    that returns its output, and the block's signature is read from the
+    annotations::
+
+        class scaled_power(gr.sync_block):
+            def __init__(self, gain=1.0):
+                gr.sync_block.__init__(self, "scaled_power")
+                self.gain = gain
+
+            @gr.ports
+            def work(self, iq: np.complex64, ref: np.float32) -> np.float32:
+                return self.gain * np.abs(iq) ** 2 * ref
+
+    Inputs: every parameter after self is one input port, in order. Its
+    annotation is the item type: anything numpy.dtype() accepts in an
+    io signature, including (np.complex64, 1024) for a port of vectors.
+    The parameter receives the numpy view of the input buffer that the
+    classic work finds in input_items[i], of shape (n,) or (n, 1024).
+    The parameter name is recorded as the name of the port. In a string
+    annotation (from __future__ import annotations) write an expression
+    such as "np.float32", not a numpy type name such as "float32".
+
+    Outputs: the return annotation. One type is one output port, and
+    work returns one array (or anything numpy.asarray() accepts) with
+    one entry per item. ``-> tuple[A, B]`` (or typing.Tuple[A, B]) is
+    one output port per entry, and work returns a tuple of that many
+    arrays, all of the same length. A plain tuple ``-> (np.float32,
+    1024)`` is one port of vectors, as in out_sig; among several
+    outputs it needs the builtin form, ``-> tuple[(np.float32, 1024),
+    np.float32]`` (Python 3.9), since typing.Tuple refuses it.
+
+    Sinks: without return annotation, or with ``-> None``, the block has
+    no outputs. work returns None, and all the input items it was given
+    count as consumed.
+
+    Sources: a block without input ports may take one parameter
+    annotated int, as in ``def work(self, n: int) -> np.float32``. It
+    receives the number of items the output buffer can take; int is
+    only understood this way in a source. Returning fewer than n items
+    is fine. A source returning no items is called again after a pause
+    (the block's blkd_input_timer_value(), 250 ms unless changed).
+
+    Finishing: work returns gr.WORK_DONE (or -1) instead of data, which
+    means the same as in the classic form: the block is done and
+    produces nothing in this call. This holds for every kind of block.
+
+    The result: the number of items returned is the number of items
+    produced; it may be less than the output buffer takes, but not
+    more, and the item shape must be the port's. The data is copied
+    into the output buffer with numpy's 'same_kind' casting: float64
+    results are stored in a float32 port, since numpy arithmetic often
+    promotes, but complex results in a float port, or float results in
+    an integer port, raise TypeError. A single value (scalar) is an
+    error. An empty result produces nothing. Returning (a view of) an
+    input array is fine.
+
+    Kinds of blocks: in a gr.sync_block the items returned are also the
+    input items consumed. In a gr.decim_block, work is given
+    k * decim input items and returns at most k items; each item
+    returned consumes decim input items. In a gr.interp_block, work is
+    given k input items and returns at most k * interp items, a
+    multiple of interp; every interp items returned consume one input
+    item. A block with history gets history() - 1 more input items than
+    that, as in the classic form.
+
+    Not supported yet: general_work and gr.basic_block; keyword-only
+    parameters (reserved for output buffers filled in place); arguments
+    to the decorator (reserved). Message ports are declared as before.
+
+    Cost: one copy per output port and call. The classic form
+    work(self, input_items, output_items) remains for hot paths, and
+    the decorated work can still be called that way.
+
+    in_sig and out_sig may then be left out of __init__; if given, they
+    must agree with the annotations. What was found is available as
+    ``type(blk).work.__gr_ports__`` (provisional).
+    """
+    if kwargs:
+        raise TypeError("gr.ports: arguments ({}) are not supported yet; use a bare @gr.ports".format(
+            ', '.join(sorted(kwargs))))
+    if not args:
+        return _ports_work
+    if len(args) != 1:
+        raise TypeError("gr.ports: arguments are not supported yet; use a bare @gr.ports")
+    return _ports_work(args[0])
+
+
+def _same_signature(sig, types):
+    if type(sig) is py_io_signature:
+        gr_sig = sig.gr_io_signature()
+        return (gr_sig.min_streams() == gr_sig.max_streams() == len(types) and
+                tuple(sig.port_types(len(types))) == types)
+    return tuple(numpy.dtype(t) for t in (sig or ())) == types
+
+
+def _block_signatures(blk, name, in_sig, out_sig):
+    """
+    Give the io signatures to make blk with: those passed to __init__,
+    or those of a work method decorated with gr.ports. A signature that
+    is left out of a block with a classic work means "no ports", as None
+    does.
+    """
+    info = getattr(type(blk).work, '__gr_ports__', None)
+    if info is None:
+        return (None if in_sig is _UNSET else in_sig,
+                None if out_sig is _UNSET else out_sig)
+
+    spec = info._spec or info._resolve()
+    for which, given, types in (('in_sig', in_sig, spec.in_types), ('out_sig', out_sig, spec.out_types)):
+        if given is not _UNSET and not _same_signature(given, types):
+            raise ValueError("{} '{}': {}={!r} differs from the ports that gr.ports found on {}(): [{}]. "
+                             "Leave {} out, or make them agree".format(
+                                 type(blk).__name__, name, which, given, info._fn.__qualname__,
+                                 ', '.join(str(t) for t in types), which))
+    return list(spec.in_types), list(spec.out_types)
+
+
+def _reject_ports(work, what):
+    if getattr(work, '__gr_ports__', None) is not None:
+        raise TypeError("{}: gr.ports is not supported on a gr.basic_block yet (general_work must report "
+                        "what it consumed on each input); use gr.sync_block, gr.decim_block or "
+                        "gr.interp_block, or the classic general_work".format(what))
+
+
+########################################################################
 # The guts that make this into a gr block
 ########################################################################
 
@@ -955,15 +1392,26 @@ class basic_block(gateway_block):
     called by GNU Radio, and a block created without general_work are
     reported as a gr.BlockDefinitionWarning; to silence that, use
     warnings.filterwarnings("ignore", category=gr.BlockDefinitionWarning)
+
+    gr.ports is not supported on a basic_block yet.
     """
 
     def __init__(self, name=None, in_sig=None, out_sig=None):
+        name = _block_name(self, name)
+        _reject_ports(type(self).work, "{} '{}'".format(type(self).__name__, name))
         gateway_block.__init__(self,
                                name=name,
                                in_sig=in_sig,
                                out_sig=out_sig,
                                block_type=gr.GW_BLOCK_GENERAL
                                )
+
+    def __init_subclass__(cls, **kwargs):
+        # First what is an error, then the warnings of gateway_block: a
+        # decorated work would also be reported as "defines work() but
+        # no general_work()".
+        _reject_ports(cls.work, cls.__qualname__)
+        super().__init_subclass__(**kwargs)
 
     def consume_items(self, nitems):
         pass
@@ -978,14 +1426,18 @@ class sync_block(gateway_block):
     __qualname__: a nested class does not get a dotted name. A name that
     is passed, including the empty string, is used as it is.
 
-    in_sig (gr.py_io_signature): input port signature; None (the
-    default) for no input ports
+    in_sig (gr.py_io_signature): input port signature; None, or
+    left out, for no input ports
 
-    out_sig (gr.py_io_signature): output port signature; None (the
-    default) for no output ports
+    out_sig (gr.py_io_signature): output port signature; None, or
+    left out, for no output ports
 
     For backward compatibility, a sequence of numpy type names is also
     accepted as an io signature. Use gr.vector for a vector port.
+
+    in_sig and out_sig may also be left out if work is decorated with
+    gr.ports, which takes the ports from the signature of work; if they
+    are given then, they must agree with it.
 
     Example:
         class my_scaler(gr.sync_block):
@@ -994,6 +1446,15 @@ class sync_block(gateway_block):
 
         my_scaler().name()  # 'my_scaler'
 
+    or, with gr.ports:
+        class my_scaler(gr.sync_block):
+            def __init__(self):
+                super().__init__()
+
+            @gr.ports
+            def work(self, x: numpy.float32) -> numpy.float32:
+                return 2 * x
+
     Define work(self, input_items, output_items). A class that defines
     general_work instead, a work that cannot be called by GNU Radio,
     and a block created without work are reported as a
@@ -1001,7 +1462,10 @@ class sync_block(gateway_block):
     warnings.filterwarnings("ignore", category=gr.BlockDefinitionWarning)
     """
 
-    def __init__(self, name=None, in_sig=None, out_sig=None):
+    def __init__(self, name=None, in_sig=_UNSET, out_sig=_UNSET):
+        # Check the name first: a misplaced signature is the likelier mistake
+        name = _block_name(self, name)
+        in_sig, out_sig = _block_signatures(self, name, in_sig, out_sig)
         gateway_block.__init__(self,
                                name=name,
                                in_sig=in_sig,
@@ -1025,24 +1489,30 @@ class decim_block(gateway_block):
     __qualname__: a nested class does not get a dotted name. A name that
     is passed, including the empty string, is used as it is.
 
-    in_sig (gr.py_io_signature): input port signature; None (the
-    default) for no input ports
+    in_sig (gr.py_io_signature): input port signature; None, or
+    left out, for no input ports
 
-    out_sig (gr.py_io_signature): output port signature; None (the
-    default) for no output ports
+    out_sig (gr.py_io_signature): output port signature; None, or
+    left out, for no output ports
 
     decim (int): decimation factor (required; it only has a default
     value because it follows the optional arguments)
 
     For backward compatibility, a sequence of numpy type names is also
     accepted as an io signature. Use gr.vector for a vector port.
+
+    in_sig and out_sig may also be left out if work is decorated with
+    gr.ports, which takes the ports from the signature of work; if they
+    are given then, they must agree with it. decim is then passed by
+    keyword: super().__init__(decim=4).
     """
 
-    def __init__(self, name=None, in_sig=None, out_sig=None, decim=None):
+    def __init__(self, name=None, in_sig=_UNSET, out_sig=_UNSET, decim=None):
         # Check the name first: a misplaced signature is the likelier mistake
         name = _block_name(self, name)
         if decim is None:
             raise TypeError(_missing_argument(decim_block, 'decim'))
+        in_sig, out_sig = _block_signatures(self, name, in_sig, out_sig)
         gateway_block.__init__(self,
                                name=name,
                                in_sig=in_sig,
@@ -1071,24 +1541,30 @@ class interp_block(gateway_block):
     __qualname__: a nested class does not get a dotted name. A name that
     is passed, including the empty string, is used as it is.
 
-    in_sig (gr.py_io_signature): input port signature; None (the
-    default) for no input ports
+    in_sig (gr.py_io_signature): input port signature; None, or
+    left out, for no input ports
 
-    out_sig (gr.py_io_signature): output port signature; None (the
-    default) for no output ports
+    out_sig (gr.py_io_signature): output port signature; None, or
+    left out, for no output ports
 
     interp (int): interpolation factor (required; it only has a default
     value because it follows the optional arguments)
 
     For backward compatibility, a sequence of numpy type names is also
     accepted as an io signature. Use gr.vector for a vector port.
+
+    in_sig and out_sig may also be left out if work is decorated with
+    gr.ports, which takes the ports from the signature of work; if they
+    are given then, they must agree with it. interp is then passed by
+    keyword: super().__init__(interp=4).
     """
 
-    def __init__(self, name=None, in_sig=None, out_sig=None, interp=None):
+    def __init__(self, name=None, in_sig=_UNSET, out_sig=_UNSET, interp=None):
         # Check the name first: a misplaced signature is the likelier mistake
         name = _block_name(self, name)
         if interp is None:
             raise TypeError(_missing_argument(interp_block, 'interp'))
+        in_sig, out_sig = _block_signatures(self, name, in_sig, out_sig)
         gateway_block.__init__(self,
                                name=name,
                                in_sig=in_sig,
