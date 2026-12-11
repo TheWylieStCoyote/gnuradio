@@ -1579,6 +1579,8 @@ class gateway_block(object):
                 self.consume_items(r)
             else:
                 r = self.general_work(ii, oo)
+                if type(r) is not int:
+                    _check_work_result(self, "general_work", r)
         except Exception as exc:
             if not self._hand_over_block_error(exc, "work"):
                 raise

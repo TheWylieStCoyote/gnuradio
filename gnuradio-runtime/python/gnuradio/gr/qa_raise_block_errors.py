@@ -662,6 +662,24 @@ class test_raise_block_errors(gr_unittest.TestCase):
         self.assertEqual(self.blk.work_calls, 0)
         self.assertNotGuarded(self.src, self.blk, self.snk)
 
+    def test_046_work_result_is_explained(self):
+        class no_count(passthrough):
+            def work(self, input_items, output_items):
+                output_items[0][:] = input_items[0]
+
+        class general_no_count(callbacks):
+            def general_work(self, input_items, output_items):
+                self.consume_each(len(input_items[0]))
+
+        for blk, method in ((no_count(), "work"), (general_no_count(), "general_work")):
+            tb = self.make(blk)
+            with self.assertRaises(TypeError) as caught:
+                tb.run()
+            self.assertIn("{}() returned None".format(method), str(caught.exception))
+            self.assertIn(type(blk).__name__, str(caught.exception))
+            self.assertNote(caught.exception, "work", blk)
+            self.assertNotGuarded(self.src, self.blk, self.snk)
+
     def test_041_handler_of_msg_block(self):
         class control(gr.msg_block):
             def __init__(self):
