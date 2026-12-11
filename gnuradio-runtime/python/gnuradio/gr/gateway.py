@@ -11,6 +11,7 @@
 import numpy
 import ctypes
 import operator
+import traceback
 
 from . import gr_python as gr
 from .gr_python import io_signature  # , io_signaturev
@@ -290,6 +291,10 @@ class gateway_block(object):
     block_type: one of the gr.GW_BLOCK_* values (required)
     """
 
+    # Weak reference to a top block that asked for the exceptions of work()
+    # (gr.top_block(raise_block_errors=True)); None in all other cases.
+    _block_error_sink = None
+
     def __init__(self, name=None, in_sig=None, out_sig=None, block_type=None):
         if block_type is None:
             raise TypeError(_missing_argument(gateway_block, 'block_type'))
@@ -414,6 +419,9 @@ class gateway_block(object):
             noutput_items
         ) for i in range(noutputs)]
 
+        if self._block_error_sink is not None:
+            return self._guarded_work(ii, oo)
+
         if self._block_type != gr.GW_BLOCK_GENERAL:
             r = self.work(ii, oo)
             if type(r) is not int:
@@ -425,6 +433,60 @@ class gateway_block(object):
                 _check_work_result(self, "general_work", r)
 
         return r
+
+    def _guarded_work(self, ii, oo):
+        """
+        Do what handle_general_work does with work(), for a block whose
+        top block was made with raise_block_errors=True: an exception
+        goes to that top block instead of into the scheduler thread.
+        """
+        try:
+            if self._block_type != gr.GW_BLOCK_GENERAL:
+                r = self.work(ii, oo)
+                if type(r) is not int:
+                    _check_work_result(self, "work", r)
+                self.consume_items(r)
+            else:
+                r = self.general_work(ii, oo)
+        except Exception as exc:
+            if not self._hand_over_work_error(exc):
+                raise
+            # WORK_DONE: this block's thread ends without the exception
+            # crossing into C++; the top block stops the other blocks.
+            return -1
+
+        return r
+
+    def _hand_over_work_error(self, exc):
+        """
+        Give an exception raised in work() to the top block that asked
+        for it with raise_block_errors=True. Return False if there is no
+        such top block: the exception then propagates into the scheduler
+        thread, as it always did.
+
+        Only Exception gets here. KeyboardInterrupt, SystemExit and other
+        BaseExceptions are never handed over.
+        """
+        sink = self._block_error_sink
+        top = sink() if sink is not None else None
+        if top is None:
+            return False
+        name = self.name()
+        where = "raised in work() of block '{}' (id {})".format(
+            name, self.unique_id())
+        try:
+            if hasattr(exc, "add_note"):  # Python >= 3.11
+                exc.add_note(where)
+            exc.block = self
+        except Exception:
+            pass  # an exception type that takes no attributes
+        try:
+            gr.logger(name).error("exception {}:\n{}".format(where, "".join(
+                traceback.format_exception(type(exc), exc, exc.__traceback__)).rstrip()))
+        except Exception:
+            pass
+        top._block_failed(self, exc)
+        return True
 
     def general_work(self, *args, **kwargs):
         """general work to be overloaded in a derived class"""

@@ -45,6 +45,7 @@ if(ENABLE_TESTING)
                             qa_perf_counters.py
                             qa_prefs.py
                             qa_python_logging.py
+                            qa_raise_block_errors.py
                             qa_random.py
                             qa_realtime.py
                             qa_repr.py
