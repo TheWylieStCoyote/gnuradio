@@ -615,7 +615,7 @@ class _unset_type(object):
 _UNSET = _unset_type()
 
 _ports_spec = collections.namedtuple(
-    '_ports_spec', 'in_names in_types out_types out_tuple size_param')
+    '_ports_spec', 'in_names in_types out_types out_tuple size_param out_names in_place general')
 
 
 class _ports_info(object):
@@ -632,6 +632,13 @@ class _ports_info(object):
 
     size_param (str or None): the name of the ``int`` parameter of a
     source, which receives the number of items wanted.
+
+    out_names (tuple[str]): the names of the output ports, if they are
+    keyword-only parameters; empty if the function returns its items.
+
+    in_place (bool): True if the function fills its output buffers
+    (keyword-only parameters, or general_work), False if it returns
+    its items.
     """
     __slots__ = ('_fn', '_spec')
 
@@ -654,14 +661,20 @@ class _ports_info(object):
     in_types = property(lambda self: self._resolve().in_types)
     out_types = property(lambda self: self._resolve().out_types)
     size_param = property(lambda self: self._resolve().size_param)
+    out_names = property(lambda self: self._resolve().out_names)
+    in_place = property(lambda self: self._resolve().in_place)
 
     def __repr__(self):
         if self._spec is None:
             return '<gr.ports of {}: annotations not evaluated yet>'.format(self._fn.__qualname__)
-        return '<gr.ports of {}: in ({}) out ({})>'.format(
+        if self.out_names:
+            outputs = ', '.join('{}: {}'.format(n, t) for n, t in zip(self.out_names, self.out_types))
+        else:
+            outputs = ', '.join(str(t) for t in self.out_types)
+        return '<gr.ports of {}: in ({}) out ({}){}>'.format(
             self._fn.__qualname__,
             ', '.join('{}: {}'.format(n, t) for n, t in zip(self.in_names, self.in_types)),
-            ', '.join(str(t) for t in self.out_types))
+            outputs, ' in place' if self.in_place else '')
 
 
 def _eval_str_signature(fn):
@@ -708,27 +721,26 @@ def _port_dtype(annotation, where):
 
 
 def _port_parameters(fn, sig):
-    """Check the parameter list of fn; return the parameters after self."""
+    """
+    Check the parameter list of fn; return the parameters after self as
+    two lists: the positional ones (inputs) and the keyword-only ones
+    (outputs that are filled in place).
+    """
     name = fn.__qualname__
-    if fn.__name__ == 'general_work':
-        raise TypeError("gr.ports: {}(): general_work is not supported yet, only work() of a "
-                        "sync_block, decim_block or interp_block".format(name))
     params = list(sig.parameters.values())
     if not params or params[0].kind not in (inspect.Parameter.POSITIONAL_ONLY,
                                             inspect.Parameter.POSITIONAL_OR_KEYWORD):
         raise TypeError("gr.ports: {}() must be a method: its first parameter must be self".format(name))
     params = params[1:]
     for p in params:
-        if p.kind is inspect.Parameter.KEYWORD_ONLY:
-            raise TypeError("gr.ports: {}(): keyword-only parameter '{}' is not supported yet "
-                            "(reserved for output buffers that are filled in place)".format(name, p.name))
         if p.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
             raise TypeError("gr.ports: {}(): '{}{}' is not supported, every input port needs a "
                             "parameter of its own".format(
                                 name, '*' if p.kind is inspect.Parameter.VAR_POSITIONAL else '**', p.name))
         if p.default is not inspect.Parameter.empty:
             raise TypeError("gr.ports: {}(): parameter '{}' must not have a default value".format(name, p.name))
-    return params
+    return ([p for p in params if p.kind is not inspect.Parameter.KEYWORD_ONLY],
+            [p for p in params if p.kind is inspect.Parameter.KEYWORD_ONLY])
 
 
 def _parse_ports(fn):
@@ -749,10 +761,15 @@ def _parse_ports(fn):
         raise TypeError("gr.ports: cannot evaluate the annotations of {}(): {}: {}".format(
             name, type(e).__name__, e)) from None
 
+    general = fn.__name__ == 'general_work'
+    positional, keyword_only = _port_parameters(fn, sig)
+    if keyword_only or general:
+        return _parse_in_place_ports(fn, sig, positional, keyword_only, general)
+
     in_names = []
     in_types = []
     size_param = None
-    for p in _port_parameters(fn, sig):
+    for p in positional:
         if p.annotation is int:
             if size_param is not None:
                 raise TypeError("gr.ports: {}(): only one int parameter is allowed, got '{}' and '{}'".format(
@@ -787,7 +804,44 @@ def _parse_ports(fn):
                         "there is no output port; add a return annotation".format(name, size_param))
     if not in_names and not out_types:
         raise TypeError("gr.ports: {}() declares neither input nor output ports".format(name))
-    return _ports_spec(tuple(in_names), tuple(in_types), tuple(out_types), out_tuple, size_param)
+    return _ports_spec(tuple(in_names), tuple(in_types), tuple(out_types), out_tuple, size_param,
+                       (), False, False)
+
+
+def _parse_in_place_ports(fn, sig, positional, keyword_only, general):
+    """
+    The ports of a function that fills its output buffers: positional
+    parameters are the inputs, keyword-only parameters the outputs.
+    """
+    name = fn.__qualname__
+    for p in positional:
+        if p.annotation is int:
+            if general:
+                why = "general_work finds the number of items wanted as the length of its output buffers"
+            else:
+                why = ("the keyword-only parameters are the output buffers, and their length is the "
+                       "number of items wanted")
+            raise TypeError("gr.ports: {}(): int parameter '{}' is not needed here: {}. For a port of "
+                            "integers use a numpy type such as numpy.int32".format(name, p.name, why))
+    ret = sig.return_annotation
+    if not (ret is inspect.Signature.empty or ret is None or ret is int):
+        if general and not keyword_only:
+            raise TypeError("gr.ports: {}(): general_work cannot return its items (return annotation {!r}), "
+                            "since it must also say what it consumed. Make every output port a "
+                            "keyword-only parameter, fill it, call self.consume() or "
+                            "self.consume_each(), and return the number of items produced".format(name, ret))
+        raise TypeError("gr.ports: {}() mixes the two forms: it has keyword-only parameters ({}), which "
+                        "are output buffers to fill, and the return annotation {!r}. Either return the "
+                        "items (-> item type, no keyword-only parameters), or fill the buffers and "
+                        "return the number of items (no return annotation, -> None or -> int)".format(
+                            name, ', '.join("'{}'".format(p.name) for p in keyword_only), ret))
+    in_types = [_port_dtype(p.annotation, "{}(): parameter '{}'".format(name, p.name)) for p in positional]
+    out_types = [_port_dtype(p.annotation, "{}(): keyword-only parameter '{}'".format(name, p.name))
+                 for p in keyword_only]
+    if not positional and not keyword_only:
+        raise TypeError("gr.ports: {}() declares neither input nor output ports".format(name))
+    return _ports_spec(tuple(p.name for p in positional), tuple(in_types), tuple(out_types), False, None,
+                       tuple(p.name for p in keyword_only), True, general)
 
 
 def _block_desc(blk):
@@ -873,18 +927,113 @@ def _store_outputs(blk, spec, input_items, output_items, result):
     return produced
 
 
+_TWO_FORMS = ("either fill the output buffers (keyword-only parameters) and return the number of items, "
+              "or return the items (declare the outputs as the return annotation instead, without "
+              "keyword-only parameters)")
+
+
+def _in_place_result(blk, method, general, output_items, result):
+    """The number of items produced, from what an in-place gr.ports function returned."""
+    space = len(output_items[0]) if output_items else 0
+    if result is None:
+        return space
+    if type(result) is not int:
+        if isinstance(result, gr.work_return_t) or isinstance(result, numpy.integer):
+            result = int(result)
+        elif isinstance(result, (numpy.ndarray, tuple, list)):
+            raise TypeError("{}: {}() fills its output buffers in place, so it must return the number of "
+                            "items produced (or None for all of them, or gr.WORK_DONE), not {}. A block "
+                            "does one or the other: {}".format(
+                                _block_desc(blk), method,
+                                'an array' if isinstance(result, numpy.ndarray) else 'a ' + type(result).__name__,
+                                _TWO_FORMS))
+        else:
+            raise TypeError("{}: {}() must return the number of items produced as an int (or None for all "
+                            "{} of them, or gr.WORK_DONE to finish), not {!r} ({})".format(
+                                _block_desc(blk), method, space, result, type(result).__name__))
+    if 0 <= result <= space:
+        if blk._interp != 1 and result % blk._interp:
+            raise ValueError("{}: {}() returned {}; an interp_block must produce a multiple of its "
+                             "interpolation {} ({} items for each input item used)".format(
+                                 _block_desc(blk), method, result, blk._interp, blk._interp))
+        return result
+    if result == -1 or (result == -2 and general):
+        return result
+    if result == -2:
+        raise ValueError("{}: {}() returned gr.WORK_CALLED_PRODUCE (-2), which is only understood from "
+                         "general_work of a gr.basic_block".format(_block_desc(blk), method))
+    if result < 0:
+        raise ValueError("{}: {}() returned {}; the number of items produced cannot be negative (to "
+                         "finish return gr.WORK_DONE, which is -1)".format(_block_desc(blk), method, result))
+    if not output_items:
+        raise ValueError("{}: {}() returned {}, but the block has no output ports: return None or 0".format(
+            _block_desc(blk), method, result))
+    interp, decim = blk._interp, blk._decim
+    if decim != 1:
+        why = " ({} input items offered, decimation {})".format(space * decim, decim)
+    elif interp != 1:
+        why = " ({} input items to use, interpolation {})".format(space // interp, interp)
+    else:
+        why = ""
+    raise ValueError("{}: {}() returned {}, but the output buffer{} only {} items{}".format(
+        _block_desc(blk), method, result, 's take' if len(output_items) > 1 else ' takes', space, why))
+
+
+def _in_place_work(fn, info, nin, out_names):
+    """The classic (input_items, output_items) method around an in-place gr.ports function."""
+    nout = len(out_names)
+    method = fn.__name__
+    general = method == 'general_work'
+
+    def count_error(self, input_items, output_items):
+        return ValueError("{}: {}() got {} input and {} output buffers for its {} input and {} output "
+                          "ports".format(_block_desc(self), method, len(input_items), len(output_items),
+                                         nin, nout))
+
+    # Each of the common shapes gets a body without loops: this runs
+    # once per call of work.
+    if nout == 1:
+        out_name, = out_names
+
+        @functools.wraps(fn)
+        def work(self, input_items, output_items):
+            if len(input_items) != nin or len(output_items) != 1:
+                raise count_error(self, input_items, output_items)
+            out = output_items[0]
+            result = fn(self, *input_items, **{out_name: out})
+            if result is None:
+                return len(out)
+            if type(result) is int and 0 <= result <= len(out) and self._interp == 1:
+                return result
+            return _in_place_result(self, method, general, output_items, result)
+    else:
+        @functools.wraps(fn)
+        def work(self, input_items, output_items):
+            if len(input_items) != nin or len(output_items) != nout:
+                raise count_error(self, input_items, output_items)
+            result = fn(self, *input_items, **dict(zip(out_names, output_items)))
+            if result is None:
+                return len(output_items[0]) if nout else 0
+            return _in_place_result(self, method, general, output_items, result)
+
+    work.__gr_ports__ = info
+    return work
+
+
 def _ports_work(fn):
     if not inspect.isfunction(fn):
         raise TypeError("gr.ports must decorate the work method of a block, not {!r}".format(fn))
     spec = None
+    positional, keyword_only = _port_parameters(fn, inspect.signature(fn))
     try:
-        _port_parameters(fn, inspect.signature(fn))
         spec = _parse_ports(fn)
     except NameError:
         # A string annotation names something that is not defined yet:
         # try again when the first block is made.
         pass
     info = _ports_info(fn, spec)
+    if keyword_only or fn.__name__ == 'general_work':
+        return _in_place_work(fn, info, len(positional), tuple(p.name for p in keyword_only))
 
     @functools.wraps(fn)
     def work(self, input_items, output_items):
@@ -973,17 +1122,68 @@ def ports(*args, **kwargs):
     item. A block with history gets history() - 1 more input items than
     that, as in the classic form.
 
-    Not supported yet: general_work and gr.basic_block; keyword-only
-    parameters (reserved for output buffers filled in place); arguments
-    to the decorator (reserved). Message ports are declared as before.
+    Filling the outputs in place: instead of returning its items, work
+    may take its output buffers as keyword-only parameters and write
+    into them, which saves the copy::
 
-    Cost: one copy per output port and call. The classic form
-    work(self, input_items, output_items) remains for hot paths, and
-    the decorated work can still be called that way.
+        @gr.ports
+        def work(self, x: np.complex64, *, out: np.complex64):
+            np.multiply(x, 2, out=out)
+
+    Every keyword-only parameter is one output port, in order; the
+    annotation is the item type and the name is recorded as the name of
+    the port. The parameter receives the numpy view of the output
+    buffer that the classic work finds in output_items[i]; assign to
+    its items (``out[:] = ...``, ``out[:n] = ...``, ``out=out``), since
+    ``out = ...`` only rebinds the name. work then returns the number
+    of items produced, as the classic work does: None (or no return
+    statement) means all of len(out); an int n means the first n items
+    of every output, 0 <= n <= len(out), and a multiple of interp in an
+    interp_block; gr.WORK_DONE (or -1) finishes. Anything else is an
+    error: a bool, a float, a negative number, more than len(out), and
+    an array (TypeError: the items are either returned or filled in).
+    Such a work has no return annotation, or ``-> None`` or ``-> int``;
+    keyword-only parameters together with an item type as return
+    annotation are refused when the class is made. A source is
+    ``def work(self, *, out: np.float32)``: len(out) is the number of
+    items wanted, so there is no int parameter. A block without output
+    ports has nothing to fill and is written in the returning form.
+    The lengths are those of the classic work: len(x) == len(out) in a
+    sync_block, len(out) * decim in a decim_block, len(out) // interp
+    in an interp_block, plus history() - 1.
+
+    general_work of a gr.basic_block only has the in-place form, since
+    it must also say what it consumed::
+
+        @gr.ports
+        def general_work(self, a: np.float32, b: np.float32, *, out: np.float32):
+            n = min(len(a), len(b), len(out))
+            out[:n] = a[:n] + b[:n]
+            self.consume_each(n)
+            return n
+
+    It is the classic general_work with its arguments spread out: the
+    positional parameters are the input buffers, each with its own
+    length; the keyword-only parameters are the output buffers;
+    self.consume(i, n) or self.consume_each(n) report what was used;
+    the return value is the number of items produced, with the rules
+    above (None: all of len(out), or nothing in a block without
+    outputs), and gr.WORK_CALLED_PRODUCE after self.produce(). forecast
+    stays the block's own method. A general_work without keyword-only
+    parameters is a block without output ports.
+
+    Not supported yet: arguments to the decorator (reserved). Message
+    ports are declared as before.
+
+    Cost: the returning form makes one copy per output port and call;
+    the in-place form makes none and costs about as much as the
+    classic work(self, input_items, output_items), which remains, and
+    every decorated work can still be called that way.
 
     in_sig and out_sig may then be left out of __init__; if given, they
     must agree with the annotations. What was found is available as
     ``type(blk).work.__gr_ports__`` (provisional).
+    gr.basic_block takes its signatures from general_work in the same way.
     """
     if kwargs:
         raise TypeError("gr.ports: arguments ({}) are not supported yet; use a bare @gr.ports".format(
@@ -1003,14 +1203,21 @@ def _same_signature(sig, types):
     return tuple(numpy.dtype(t) for t in (sig or ())) == types
 
 
-def _block_signatures(blk, name, in_sig, out_sig):
+def _block_signatures(blk, name, in_sig, out_sig, method='work'):
     """
     Give the io signatures to make blk with: those passed to __init__,
-    or those of a work method decorated with gr.ports. A signature that
-    is left out of a block with a classic work means "no ports", as None
-    does.
+    or those of a work method (general_work in a basic_block) decorated
+    with gr.ports. A signature that is left out of a block with a
+    classic work means "no ports", as None does.
     """
-    info = getattr(type(blk).work, '__gr_ports__', None)
+    info = getattr(getattr(type(blk), method), '__gr_ports__', None)
+    if method == 'work':
+        if getattr(type(blk).general_work, '__gr_ports__', None) is not None:
+            raise TypeError("{} '{}': gr.ports is on general_work, which only a gr.basic_block calls; a "
+                            "gr.{} calls work".format(type(blk).__name__, name, _block_kind(blk)))
+    elif info is not None and not info._fn.__name__ == 'general_work':
+        raise TypeError("{} '{}': the general_work decorated with gr.ports must be a function named "
+                        "general_work, not {}()".format(type(blk).__name__, name, info._fn.__qualname__))
     if info is None:
         return (None if in_sig is _UNSET else in_sig,
                 None if out_sig is _UNSET else out_sig)
@@ -1027,9 +1234,10 @@ def _block_signatures(blk, name, in_sig, out_sig):
 
 def _reject_ports(work, what):
     if getattr(work, '__gr_ports__', None) is not None:
-        raise TypeError("{}: gr.ports is not supported on a gr.basic_block yet (general_work must report "
-                        "what it consumed on each input); use gr.sync_block, gr.decim_block or "
-                        "gr.interp_block, or the classic general_work".format(what))
+        raise TypeError("{}: gr.ports is on work, but a gr.basic_block calls general_work. Decorate "
+                        "general_work (outputs as keyword-only parameters; it must report what it "
+                        "consumed on each input), or use gr.sync_block, gr.decim_block or "
+                        "gr.interp_block".format(what))
 
 
 ########################################################################
@@ -1393,12 +1601,16 @@ class basic_block(gateway_block):
     reported as a gr.BlockDefinitionWarning; to silence that, use
     warnings.filterwarnings("ignore", category=gr.BlockDefinitionWarning)
 
-    gr.ports is not supported on a basic_block yet.
+    in_sig and out_sig may be left out if general_work is decorated with
+    gr.ports, which takes the ports from the signature of general_work:
+    positional parameters are the inputs, keyword-only parameters the
+    output buffers to fill. gr.ports on work is an error here.
     """
 
-    def __init__(self, name=None, in_sig=None, out_sig=None):
+    def __init__(self, name=None, in_sig=_UNSET, out_sig=_UNSET):
         name = _block_name(self, name)
         _reject_ports(type(self).work, "{} '{}'".format(type(self).__name__, name))
+        in_sig, out_sig = _block_signatures(self, name, in_sig, out_sig, method='general_work')
         gateway_block.__init__(self,
                                name=name,
                                in_sig=in_sig,
