@@ -353,11 +353,63 @@ def _converting_handler(block, port, name, mode):
 
 
 ########################################################################
+# Message ports declared on the class of a block
+########################################################################
+
+
+def _msg_port_name(port):
+    """ The name of a message port given as a str or as a symbol PMT, or None """
+    if isinstance(port, str):
+        return port
+    if isinstance(port, pmt.pmt_base) and pmt.is_symbol(port):
+        return pmt.symbol_to_string(port)
+    return None
+
+
+def _declared_msg_outputs(cls):
+    """
+    The names in msg_outputs of cls and of its base classes, those of the base
+    classes first, each once.
+    """
+    names = []
+    for klass in reversed(cls.__mro__):
+        declared = klass.__dict__.get('msg_outputs')
+        if declared is None:
+            continue
+        if isinstance(declared, (str, bytes, pmt.pmt_base)):
+            raise TypeError("%s.msg_outputs must be a list of names of message ports, not %s: "
+                            "write msg_outputs = [%r]" % (klass.__name__, type(declared).__name__, declared))
+        try:
+            declared = list(declared)
+        except TypeError:
+            raise TypeError("%s.msg_outputs must be a list of names of message ports, not %s" % (
+                klass.__name__, type(declared).__name__)) from None
+        for port in declared:
+            name = _msg_port_name(port)
+            if name is None:
+                raise TypeError("%s.msg_outputs: the name of a message port must be a str, not %s: %r" % (
+                    klass.__name__, type(port).__name__, port))
+            if name not in names:
+                names.append(name)
+    return names
+
+
+########################################################################
 # The guts that make this into a gr block
 ########################################################################
 
 
 class gateway_block(object):
+
+    #: Names of the output message ports of the block, declared on the class:
+    #:
+    #:     class beacon(gr.sync_block):
+    #:         msg_outputs = ["out"]
+    #:
+    #: They are registered when the block is constructed, in place of a call
+    #: of message_port_register_out() for each in __init__(). A class has the
+    #: ports of its base classes and its own. See publish().
+    msg_outputs = ()
 
     def __init__(self, name, in_sig, out_sig, block_type):
         self._decim = 1
@@ -400,6 +452,14 @@ class gateway_block(object):
                 setattr(self, handler.__name__, handler)
                 self.gateway.set_msg_handler_pybind(port_id, handler.__name__)
                 self.msg_handlers[port_id] = handler
+
+        # The output message ports declared on the class with msg_outputs
+        declared = _declared_msg_outputs(type(self))
+        if declared:
+            for port in declared:
+                self.gateway.message_port_register_out(port)
+            # those that __init__() of a derived class may register once more
+            self._msg_outputs_declared = set(declared)
 
     def __getattr__(self, name):
         """
@@ -513,6 +573,76 @@ class gateway_block(object):
             which_port, handler_function.__name__)
         # Save handler object in class so it's not garbage collected
         self.msg_handlers[which_port] = handler_function
+
+    def message_port_register_out(self, *args, **kwargs):
+        """
+        Register an output message port: a symbol PMT, or its name as a str.
+
+        A port that the class declares in msg_outputs is registered already.
+        Registering it here as well, as blocks did before they declared their
+        ports, is accepted once and does nothing; any other call is that of
+        the C++ block.
+        """
+        declared = self.__dict__.get('_msg_outputs_declared')
+        if declared and len(args) + len(kwargs) == 1:
+            port = args[0] if args else kwargs.get('port_id')
+            name = _msg_port_name(port)
+            if name in declared:
+                declared.discard(name)
+                return None
+        return self.gateway.message_port_register_out(*args, **kwargs)
+
+    def publish(self, port, value):
+        """
+        Send a message from an output message port of this block.
+
+            class beacon(gr.sync_block):
+                msg_outputs = ["out"]
+
+                def work(self, input_items, output_items):
+                    self.publish("out", {"count": 3})
+
+        Args:
+
+        port (str): name of the output message port; a symbol PMT is accepted
+        as well. The port has to be registered: declared in msg_outputs of
+        the class, or registered with message_port_register_out().
+
+        value: the message. A PMT is sent as it is; any other value is
+        converted with pmt.to_pmt(). None is not converted: write
+        pmt.PMT_NIL for the null PMT.
+
+        This is message_port_pub() with errors that say more: a TypeError for
+        a port that is no name and for a value that can't be converted, and a
+        RuntimeError that names the port and lists the registered ones for a
+        port that is not registered.
+
+        It is not related to gr.pubsub, which has a publish() of its own.
+        """
+        name = _msg_port_name(port)
+        if name is None:
+            raise TypeError("publish(): the port must be a str or a symbol PMT, not %s: %r" % (
+                type(port).__name__, port))
+        if not isinstance(value, pmt.pmt_base):
+            if value is None:
+                raise TypeError("publish(): None is not a message; use pmt.PMT_NIL for the null PMT")
+            try:
+                value = pmt.to_pmt(value)
+            except (ValueError, TypeError, OverflowError) as e:
+                raise TypeError("publish(): can't convert the %s for port '%s' to a PMT: %s" % (
+                    type(value).__name__, name, e)) from None
+        try:
+            self.gateway.message_port_pub(port, value)
+        except RuntimeError:
+            ports = self.gateway.message_ports_out()
+            registered = sorted(pmt.symbol_to_string(pmt.vector_ref(ports, i)) for i in range(pmt.length(ports)))
+            if name in registered:
+                raise
+            raise RuntimeError(
+                "publish(): %s has no output message port '%s'; registered output message ports: %s. "
+                "Declare it in msg_outputs of the class or call message_port_register_out()" % (
+                    self.gateway.name(), name,
+                    ', '.join("'%s'" % p for p in registered) or 'none')) from None
 
     # TODO: Make gateway_block have an is-a instead of has-a relationship
     #  That way we don't have to wrap all these functions
