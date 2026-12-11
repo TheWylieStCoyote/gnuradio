@@ -132,6 +132,21 @@ class gateway_block(object):
                 "a derived class?".format(self.__class__.__name__))
         return getattr(self.gateway, name)
 
+    def __repr__(self):
+        """
+        Return a representation of the block useful for debugging
+        """
+        try:
+            # Not self.gateway: before __init__ has run, that ends in __getattr__
+            gateway = self.__dict__["gateway"]
+            details = "{!r} (id {}".format(gateway.name(), gateway.unique_id())
+            if gateway.alias_set():
+                details += ", alias {!r}".format(gateway.alias())
+            cls = type(self)
+            return "<{}.{} {})>".format(cls.__module__, cls.__qualname__, details)
+        except Exception:
+            return object.__repr__(self)
+
     def to_basic_block(self):
         """
         Makes this block connectable by hier/top block python

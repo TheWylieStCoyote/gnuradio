@@ -27,6 +27,51 @@ namespace py = pybind11;
 // pydoc.h is automatically generated in the build directory
 #include <flowgraph_pydoc.h>
 
+#include "repr_helpers.h"
+
+namespace {
+
+using gr::python::guarded_repr;
+using gr::python::repr_text;
+
+// A default-constructed endpoint has no block; identifier() must not be used on it
+py::str block_details(const gr::basic_block_sptr& blk)
+{
+    if (!blk) {
+        return py::str("(no block)");
+    }
+    return py::str("{!r} (id {})").format(repr_text(blk->name()), blk->unique_id());
+}
+
+py::str endpoint_details(const gr::endpoint& ep)
+{
+    return py::str("{} port {}").format(block_details(ep.block()), ep.port());
+}
+
+py::str msg_endpoint_details(const gr::msg_endpoint& ep)
+{
+    const pmt::pmt_t port = ep.port();
+    if (!port) {
+        return py::str("{} port None").format(block_details(ep.block()));
+    }
+    return py::str("{} port {!r}")
+        .format(block_details(ep.block()), repr_text(pmt::write_string(port)));
+}
+
+py::str edge_details(const gr::edge& e)
+{
+    return py::str("{} -> {}")
+        .format(endpoint_details(e.src()), endpoint_details(e.dst()));
+}
+
+py::str msg_edge_details(const gr::msg_edge& e)
+{
+    return py::str("{} -> {}")
+        .format(msg_endpoint_details(e.src()), msg_endpoint_details(e.dst()));
+}
+
+} // namespace
+
 void bind_flowgraph(py::module& m)
 {
 
@@ -143,6 +188,12 @@ void bind_flowgraph(py::module& m)
 
         .def("identifier", &endpoint::identifier, D(endpoint, identifier))
 
+
+        .def("__repr__",
+             [](py::handle self) {
+                 return guarded_repr<endpoint>(self, endpoint_details);
+             })
+
         ;
 
 
@@ -174,6 +225,12 @@ void bind_flowgraph(py::module& m)
 
         .def("identifier", &msg_endpoint::identifier, D(msg_endpoint, identifier))
 
+
+        .def("__repr__",
+             [](py::handle self) {
+                 return guarded_repr<msg_endpoint>(self, msg_endpoint_details);
+             })
+
         ;
 
 
@@ -195,6 +252,10 @@ void bind_flowgraph(py::module& m)
 
         .def("identifier", &edge::identifier, D(edge, identifier))
 
+
+        .def("__repr__",
+             [](py::handle self) { return guarded_repr<edge>(self, edge_details); })
+
         ;
 
 
@@ -215,6 +276,12 @@ void bind_flowgraph(py::module& m)
 
 
         .def("identifier", &msg_edge::identifier, D(msg_edge, identifier))
+
+
+        .def("__repr__",
+             [](py::handle self) {
+                 return guarded_repr<msg_edge>(self, msg_edge_details);
+             })
 
         ;
 
