@@ -11,6 +11,7 @@
 import contextlib as _contextlib
 import functools
 from collections import namedtuple as _namedtuple
+import operator as _operator
 
 from .gr_python import hier_block2_pb
 from .gr_python import logger
@@ -48,6 +49,47 @@ def _same_msg_port(port_a, port_b):
     return pmt.equal(port_a, port_b)
 
 
+def _is_fan(point):
+    """
+    Tell whether an argument of connect() is a fan, i.e. a list of endpoints.
+
+    Only a list can be a fan. A list that starts with a block and an integer
+    is the endpoint [block, port], which was accepted before lists got a
+    meaning of their own, and stays an endpoint.
+    """
+    if not isinstance(point, list):
+        return False
+    if len(point) >= 2 and hasattr(point[0], "to_basic_block"):
+        try:
+            _operator.index(point[1])
+        except TypeError:
+            return True
+        return False
+    return True
+
+
+def _coerce_endpoint(point):
+    if hasattr(point, "to_basic_block"):
+        return (point.to_basic_block(), 0)
+    return (point[0].to_basic_block(), point[1])
+
+
+def _coerce_fan(fan, name):
+    if not fan:
+        raise ValueError("An empty list of endpoints (fan) can not be used in " + name)
+    endpoints = []
+    for element in fan:
+        try:
+            if _is_fan(element):
+                raise TypeError("a list of endpoints can not contain another one")
+            endpoints.append(_coerce_endpoint(element))
+        except (ValueError, TypeError, AttributeError, LookupError) as err:
+            raise ValueError(
+                "Unable to coerce {!r} in a list of endpoints (fan) for {}: every element has to be "
+                "a block or a (block, port) tuple: {}".format(element, name, err))
+    return endpoints
+
+
 def _multiple_endpoints(func):
     @functools.wraps(func)
     def wrapped(self, *points):
@@ -60,16 +102,36 @@ def _multiple_endpoints(func):
                 raise ValueError("At least two endpoints required for " + func.__name__)
             func(self, block)
         else:
-            try:
-                endp = [
-                    (p.to_basic_block(), 0) if hasattr(p, "to_basic_block") else (p[0].to_basic_block(), p[1])
-                    for p in points
-                ]
-            except (ValueError, TypeError, AttributeError) as err:
-                raise ValueError("Unable to coerce endpoints: " + str(err))
+            # All arguments are checked and coerced before func is called for the first time
+            fans = [_is_fan(p) for p in points]
+            if any(fan and next_fan for fan, next_fan in zip(fans, fans[1:])):
+                raise ValueError(
+                    "Two lists of endpoints (fans) next to each other are ambiguous in " + func.__name__ +
+                    ": use separate calls to say which endpoints are to be joined")
+            endp = []
+            for p, fan in zip(points, fans):
+                if fan:
+                    endp.append(_coerce_fan(p, func.__name__))
+                else:
+                    try:
+                        endp.append(_coerce_endpoint(p))
+                    except (ValueError, TypeError, AttributeError) as err:
+                        raise ValueError("Unable to coerce endpoints: " + str(err))
 
-            for (src, src_port), (dst, dst_port) in zip(endp, endp[1:]):
-                func(self, src, src_port, dst, dst_port)
+            for src, src_is_fan, dst, dst_is_fan in zip(endp, fans, endp[1:], fans[1:]):
+                if src_is_fan:
+                    # fan-in: element i goes to input (given port + i) of dst
+                    dst, dst_port = dst
+                    for i, (src, src_port) in enumerate(src):
+                        func(self, src, src_port, dst, (dst_port + i) if i else dst_port)
+                elif dst_is_fan:
+                    # fan-out: the one output of src goes to every element
+                    src, src_port = src
+                    for dst, dst_port in dst:
+                        func(self, src, src_port, dst, dst_port)
+                else:
+                    (src, src_port), (dst, dst_port) = src, dst
+                    func(self, src, src_port, dst, dst_port)
 
     return wrapped
 
@@ -160,6 +222,39 @@ class hier_block2(object):
 
         If multiple arguments are provided, connect will attempt to wire them in series,
         interpreting the endpoints as inputs or outputs as appropriate.
+
+        A list of endpoints in place of an endpoint is a fan, and wires its elements
+        in parallel:
+
+            tb.connect(src, [sink_a, sink_b])       # fan-out
+            tb.connect([a, b], adder)               # fan-in
+            tb.connect(src, [f1, f2], adder, sink)  # both, in a chain
+
+        Fan-out: the one output of the endpoint in front of the list (output 0 of a
+        block, output p of (block, p)) is connected to every element of the list.
+
+        Fan-in: element i of the list is connected to input q + i of the endpoint
+        after the list, where q is the port of that endpoint: a and b above go to the
+        inputs 0 and 1 of adder, and with (adder, 2) they would go to inputs 2 and 3.
+
+        In a chain every pair of neighbours is wired by these rules, so the last
+        example connects src to f1 and to f2, f1 to input 0 and f2 to input 1 of adder,
+        and adder to sink.
+
+        Only a list is a fan; a tuple is always an endpoint. Each element of a fan is
+        an endpoint itself: a block or a (block, port) tuple. A list of a block
+        followed by an integer, [block, port], has always been accepted as the endpoint
+        (block, port) and still is one, not a fan; use (block, port) in new code.
+
+        A ValueError is raised, and nothing is connected, if a fan is empty, if one of
+        its elements is not an endpoint, if two fans are next to each other (it is
+        ambiguous which elements belong together: use separate calls), or if a fan is
+        the only argument. All arguments are checked before the first connection is
+        made.
+
+        If the flowgraph refuses one of the connections, its exception is passed on
+        unchanged; the connections made before it, of a chain or of a fan, stay in
+        place.
         """
         self._call_with_passed_blocks(self._connect_and_log, points, points)
 
@@ -171,6 +266,9 @@ class hier_block2(object):
         inputs or outputs, use 'self' in the connect call.
 
         If more than two arguments are provided, they are disconnected successively.
+
+        A list of endpoints is a fan, with the same rules as in connect: the arguments
+        that were given to connect, given to disconnect, undo what that call connected.
         """
         self._call_with_passed_blocks(self._disconnect_and_log, points, points)
 
@@ -274,12 +372,14 @@ class hier_block2(object):
         """
         passed = {}
         for point in points:
-            try:
-                block = point if hasattr(point, "to_basic_block") else point[0]
-                passed.setdefault(_block_key(block.to_basic_block()), block)
-            except Exception:
-                # Not usable as an endpoint. The decorator of func raises the error for that.
-                pass
+            # The elements of a fan (a list of endpoints) are endpoints themselves
+            for endpoint in (point if _is_fan(point) else (point,)):
+                try:
+                    block = endpoint if hasattr(endpoint, "to_basic_block") else endpoint[0]
+                    passed.setdefault(_block_key(block.to_basic_block()), block)
+                except Exception:
+                    # Not usable as an endpoint. The decorator of func raises the error for that.
+                    pass
         self._passed_blocks = passed
         try:
             func(*args)
