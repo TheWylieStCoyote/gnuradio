@@ -33,6 +33,7 @@ if(ENABLE_TESTING)
     include(GrTest)
     file(GLOB py_qa_test_files "qa_*.py")
     set(py_qa_test_files    qa_block_name.py
+                            qa_chain.py
                             qa_connect_fan.py
                             qa_connections.py
                             qa_flowgraph.py
