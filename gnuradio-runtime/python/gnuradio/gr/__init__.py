@@ -35,6 +35,7 @@ from .hier_block2 import *
 from .tag_utils import *
 from . import block_methods
 from .gateway import basic_block, sync_block, decim_block, interp_block, msg_block, py_io_signature, BlockDefinitionWarning, vector, ports
+from .gateway import msg_handler
 from ._version import *
 from ._timer import *
 from ._logging_handler import *

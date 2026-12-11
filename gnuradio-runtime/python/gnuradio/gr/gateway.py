@@ -1311,6 +1311,107 @@ class _guarded_callback(object):
 
 
 ########################################################################
+# Message handlers declared with a decorator
+########################################################################
+
+
+def msg_handler(port):
+    """
+    Make a method of a Python block the handler of an input message port.
+
+        class my_block(gr.sync_block):
+            def __init__(self):
+                gr.sync_block.__init__(self, "my_block", None, None)
+
+            @gr.msg_handler("in")
+            def handle(self, msg):
+                ...
+
+    When the block is constructed, its base class registers the input message
+    port and sets the method as its handler, as these two lines in __init__
+    did:
+
+        self.message_port_register_in(pmt.intern("in"))
+        self.set_msg_handler(pmt.intern("in"), self.handle)
+
+    This works in every kind of Python block (gr.basic_block, gr.sync_block,
+    gr.decim_block, gr.interp_block). The port exists once the __init__ of
+    that base class has returned. The method is left as it is and can still
+    be called directly.
+
+    Args:
+    port (str): name of the input message port. It is the only positional
+    argument; options that may be added later are keyword-only.
+
+    - Stack the decorator to have one method handle several ports.
+    - Handlers are inherited. A subclass that overrides a handler without
+      decorating it keeps the ports, and its method is the one called. If it
+      decorates the override, the ports named there replace the inherited ones
+      of that method. Setting the name to None in the subclass removes the
+      handler and its ports.
+    - A port can have one handler only: two methods of a class naming the same
+      port raise a ValueError when the block is constructed. Between a class
+      and its base, the class wins.
+    - Registering the port or setting another handler for it by hand in
+      __init__ still works; whatever is set last is used.
+
+    Raises TypeError if port is not a str (as when the parentheses are left
+    out: write @gr.msg_handler("in")) or if what is decorated is no function,
+    and ValueError if the name is empty.
+    """
+    if not isinstance(port, str):
+        if callable(port):
+            raise TypeError(
+                "msg_handler needs the name of the port: write @gr.msg_handler(\"in\"), "
+                "not @gr.msg_handler")
+        raise TypeError("msg_handler: the name of the port must be a str, not %s" %
+                        type(port).__name__)
+    if not port:
+        raise ValueError("msg_handler: the name of the port is empty")
+
+    def decorator(function):
+        if not callable(function):
+            raise TypeError("msg_handler(%r) must decorate a method, not %s" %
+                            (port, type(function).__name__))
+        # in the order they are written, for stacked decorators
+        ports = (port,) + tuple(p for p in getattr(function, '__gr_msg_ports__', ()) if p != port)
+        function.__gr_msg_ports__ = ports
+        return function
+
+    return decorator
+
+
+def _declared_msg_handlers(cls):
+    """
+    The handlers that the methods of cls and of its bases declare with
+    msg_handler: a list of (name of the port, name of the method).
+    """
+    handlers = {}   # port -> (method, class that declares it)
+    decided = set()  # methods of which a more derived class has declared the ports
+    for klass in cls.__mro__:
+        for name, attr in tuple(vars(klass).items()):
+            if name in decided:
+                continue
+            if attr is None:
+                # removed by this class
+                decided.add(name)
+                continue
+            ports = getattr(attr, '__dict__', {}).get('__gr_msg_ports__')
+            if ports is None:
+                continue
+            decided.add(name)
+            for port in ports:
+                other = handlers.get(port)
+                if other is None:
+                    handlers[port] = (name, klass)
+                elif other[1] is klass and other[0] != name:
+                    raise ValueError(
+                        "%s: the message port %r has two handlers, %s and %s" %
+                        (klass.__name__, port, other[0], name))
+    return [(port, name) for port, (name, _) in handlers.items()]
+
+
+########################################################################
 # The guts that make this into a gr block
 ########################################################################
 
@@ -1426,6 +1527,17 @@ class gateway_block(object):
             self, name, self.__in_sig.gr_io_signature(), self.__out_sig.gr_io_signature())
 
         self.msg_handlers = {}
+
+        # The handlers declared with @msg_handler. C++ looks the handler up
+        # by name on this object, as for set_msg_handler().
+        for port, name in _declared_msg_handlers(type(self)):
+            port_id = pmt.intern(port)
+            self.gateway.message_port_register_in(port_id)
+            self.gateway.set_msg_handler_pybind(port_id, name)
+            self.msg_handlers[port_id] = getattr(self, name)
+            # for raise_block_errors: the name C++ calls, which need not
+            # be the __name__ of the handler
+            self.__dict__.setdefault('_declared_handler_names', []).append(name)
 
     def __getattr__(self, name):
         """
@@ -1637,6 +1749,8 @@ class gateway_block(object):
         self._guard_callback("stop", "stop", False)
         for handler in list(self.msg_handlers.values()):
             self._guard_msg_handler(handler)
+        for name in self.__dict__.get('_declared_handler_names', ()):
+            self._guard_callback(name, "message handler " + name, None)
 
     def _disarm_block_errors(self, sink):
         """

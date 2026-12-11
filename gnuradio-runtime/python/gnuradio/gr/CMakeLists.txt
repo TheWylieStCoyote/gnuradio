@@ -49,6 +49,7 @@ if(ENABLE_TESTING)
                             qa_logger.py
                             qa_logging_handler.py
                             qa_msg_block.py
+                            qa_msg_handler.py
                             qa_packet_utils.py
                             qa_perf_counters.py
                             qa_ports.py
