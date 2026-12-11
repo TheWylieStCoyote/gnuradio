@@ -54,6 +54,7 @@ if(ENABLE_TESTING)
                             qa_perf_counters.py
                             qa_ports.py
                             qa_prefs.py
+                            qa_publish.py
                             qa_pubsub.py
                             qa_python_logging.py
                             qa_raise_block_errors.py
