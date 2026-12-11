@@ -17,19 +17,22 @@ namespace pmt {
 
 static void write_list_tail(pmt_t obj, std::ostream& port)
 {
-    write(car(obj), port); // write the car
-    obj = cdr(obj);        // step to cdr
+    // A loop, not a recursion per element: lists can be long
+    while (true) {
+        write(car(obj), port); // write the car
+        obj = cdr(obj);        // step to cdr
 
-    if (is_null(obj)) // ()
-        port << ")";
-
-    else if (is_pair(obj)) { // normal list
-        port << " ";
-        write_list_tail(obj, port);
-    } else { // dotted pair
-        port << " . ";
-        write(obj, port);
-        port << ")";
+        if (is_null(obj)) { // ()
+            port << ")";
+            return;
+        }
+        if (!is_pair(obj)) { // dotted pair
+            port << " . ";
+            write(obj, port);
+            port << ")";
+            return;
+        }
+        port << " "; // normal list
     }
 }
 

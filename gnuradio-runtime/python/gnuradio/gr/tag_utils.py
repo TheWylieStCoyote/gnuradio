@@ -103,3 +103,111 @@ def python_to_tag(tag_struct):
         return tag
     else:
         return None
+
+
+# ---------------------------------------------------------------------------
+# Python values in tags
+#
+# The key, value and srcid of a gr.tag_t are PMTs, and reading them gives
+# PMTs. They may be given as Python values, though, which are converted as
+# pmt.to_pmt() does:
+#
+#     tag = gr.tag_t(offset=10, key='rx_freq', value=915e6)
+#     tag.value = {'freq': 915e6, 'gain': 10}
+#
+# What is added here is only tried where the tag_t of the C++ library
+# rejects what it is given with a TypeError: tag_t(), tag_t(other_tag) and
+# assigning a PMT, or None, do what they always did.
+# ---------------------------------------------------------------------------
+
+_TAG_FIELDS = ('offset', 'key', 'value', 'srcid')
+_tag_init = gr.tag_t.__init__
+_tag_set = {name: getattr(gr.tag_t, name).fset for name in _TAG_FIELDS}
+
+
+def _tag_field_setter(name):
+    native = _tag_set[name]
+
+    def setter(self, value):
+        # a PMT, and None, are what was always taken
+        if not (isinstance(value, pmt.pmt_base) or value is None):
+            try:
+                value = pmt.to_pmt(value)
+            except (ValueError, TypeError, OverflowError):
+                # no PMT for it: the TypeError for the value as given
+                pass
+        return native(self, value)
+    return setter
+
+
+def _tag_fields(args, kwargs):
+    """
+    The fields of a tag given as arguments of gr.tag_t(), by name; None if
+    the arguments are not (offset, key, value, srcid), all of them optional.
+    """
+    if len(args) > len(_TAG_FIELDS) or not set(kwargs) <= set(_TAG_FIELDS[len(args):]):
+        return None
+    fields = dict(zip(_TAG_FIELDS, args))
+    fields.update(kwargs)
+    for name, value in fields.items():
+        if name == 'offset':
+            continue
+        if value is None:
+            raise TypeError("tag_t(): the %s of a tag can't be None; use pmt.PMT_NIL "
+                            "for the null PMT" % name)
+        elif not isinstance(value, pmt.pmt_base):
+            try:
+                fields[name] = pmt.to_pmt(value)
+            except (ValueError, TypeError, OverflowError):
+                raise TypeError("tag_t(): the %s of a tag is a PMT or a Python value that "
+                                "pmt.to_pmt() converts, not %r" % (name, value)) from None
+    return fields
+
+
+def _tag_t_init(self, *args, **kwargs):
+    """
+    gr.tag_t() makes a tag with offset 0, the null PMT as its key and its
+    value and pmt.PMT_F as its srcid; gr.tag_t(other_tag) makes a copy of
+    another tag.
+
+    gr.tag_t(offset, key, value, srcid) sets these, where each is optional
+    and may be given by name. Key, value and srcid are PMTs or Python values,
+    which are converted as pmt.to_pmt() does:
+
+        tag = gr.tag_t(offset=10, key='rx_freq', value=915e6)
+    """
+    # no arguments, or a tag to copy, are what was always taken
+    if not (args or kwargs) or 'rhs' in kwargs or (
+            len(args) == 1 and isinstance(args[0], gr.tag_t)):
+        return _tag_init(self, *args, **kwargs)
+    fields = _tag_fields(args, kwargs)
+    if fields is None:
+        # not what a tag is made of: the TypeError for the arguments as given
+        return _tag_init(self, *args, **kwargs)
+    _tag_init(self)
+    for name, value in fields.items():
+        try:
+            _tag_set[name](self, value)
+        except TypeError:
+            raise TypeError("tag_t(): the offset of a tag is an integer from 0 to "
+                            "2**64 - 1, not %r" % (value,)) from None
+
+
+def _tag_t_repr(self):
+    return "<gr.tag_t offset=%d key=%s value=%s srcid=%s>" % (
+        self.offset, self.key, self.value, self.srcid)
+
+
+def _extend_tag_t(tag_t):
+    for name in ('key', 'value', 'srcid'):
+        setattr(tag_t, name, property(
+            getattr(tag_t, name).fget, _tag_field_setter(name),
+            doc="The %s of the tag: a PMT. It may be assigned a Python value, which is "
+                "converted as pmt.to_pmt() does." % name))
+    _tag_t_init.__name__ = '__init__'
+    _tag_t_repr.__name__ = '__repr__'
+    tag_t.__init__ = _tag_t_init
+    tag_t.__repr__ = _tag_t_repr
+
+
+_extend_tag_t(gr.tag_t)

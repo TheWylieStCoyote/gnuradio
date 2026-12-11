@@ -302,6 +302,24 @@ std::complex<double> to_complex(pmt_t x)
 
 pmt_pair::pmt_pair(const pmt_t& car, const pmt_t& cdr) : d_car(car), d_cdr(cdr) {}
 
+pmt_pair::~pmt_pair()
+{
+    // A list is a chain of pairs, each holding the only reference to the
+    // next one. Left to the destructors of the members, releasing the first
+    // pair of a list releases the second from within, and so on: one level
+    // of recursion per element, which overflows the stack for a long list.
+    // So release the pairs that only this chain refers to one after the
+    // other instead.
+    pmt_t next = std::move(d_cdr);
+    while (next && next.use_count() == 1 && next->is_pair()) {
+        // Nobody else can get at a pair that we hold the only reference to.
+        // Taking its cdr leaves it with nothing to release recursively when
+        // the assignment drops it.
+        pmt_t rest = std::move(static_cast<pmt_pair*>(next.get())->d_cdr);
+        next = std::move(rest);
+    }
+}
+
 bool is_null(const pmt_t& x) { return x == PMT_NIL; }
 
 bool is_pair(const pmt_t& obj) { return obj->is_pair(); }
@@ -844,8 +862,22 @@ bool equal(const pmt_t& x, const pmt_t& y)
     if (eqv(x, y))
         return true;
 
-    if (x->is_pair() && y->is_pair())
-        return equal(car(x), car(y)) && equal(cdr(x), cdr(y));
+    if (x->is_pair() && y->is_pair()) {
+        // Walk down the cdrs in a loop, not with a recursion per element:
+        // lists can be long
+        pmt_t a = x;
+        pmt_t b = y;
+        while (true) {
+            if (!equal(car(a), car(b)))
+                return false;
+            a = cdr(a);
+            b = cdr(b);
+            if (eqv(a, b))
+                return true;
+            if (!(a->is_pair() && b->is_pair()))
+                return equal(a, b);
+        }
+    }
 
     if (x->is_vector() && y->is_vector()) {
         pmt_vector* xv = _vector(x);

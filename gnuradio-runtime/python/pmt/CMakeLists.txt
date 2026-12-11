@@ -10,7 +10,12 @@ include(GrPython)
 ########################################################################
 # Install python files
 ########################################################################
-gr_python_install(FILES __init__.py pmt_to_python.py DESTINATION ${GR_PYTHON_DIR}/pmt)
+gr_python_install(FILES __init__.py pmt_dataclass.py pmt_extensions.py pmt_functions.py pmt_json.py pmt_pdu.py
+                        pmt_to_python.py
+                  DESTINATION ${GR_PYTHON_DIR}/pmt)
+
+# Type stubs (PEP 561), for editors and type checkers
+install(FILES __init__.pyi py.typed DESTINATION ${GR_PYTHON_DIR}/pmt)
 
 ########################################################################
 # Setup unit tests

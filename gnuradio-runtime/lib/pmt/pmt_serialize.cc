@@ -104,7 +104,7 @@ serialize_untagged_u16_array(const uint16_t* data, size_t length, std::streambuf
     for (size_t i = 0; i < length; i++) {
         native_to_big_u16(data[i], &bedata[sizeof(uint16_t) * i]);
     }
-    return sb.sputn((const char*)&bedata[0], length * sizeof(uint16_t)) !=
+    return sb.sputn((const char*)bedata.data(), length * sizeof(uint16_t)) !=
            std::streambuf::traits_type::eof();
 }
 
@@ -115,7 +115,7 @@ serialize_untagged_u32_array(const uint32_t* data, size_t length, std::streambuf
     for (size_t i = 0; i < length; i++) {
         native_to_big_u32(data[i], &bedata[sizeof(uint32_t) * i]);
     }
-    return sb.sputn((const char*)&bedata[0], length * sizeof(uint32_t)) !=
+    return sb.sputn((const char*)bedata.data(), length * sizeof(uint32_t)) !=
            std::streambuf::traits_type::eof();
 }
 
@@ -126,7 +126,7 @@ serialize_untagged_u64_array(const uint64_t* data, size_t length, std::streambuf
     for (size_t i = 0; i < length; i++) {
         native_to_big_u64(data[i], &bedata[sizeof(uint64_t) * i]);
     }
-    return sb.sputn((const char*)&bedata[0], length * sizeof(uint64_t)) !=
+    return sb.sputn((const char*)bedata.data(), length * sizeof(uint64_t)) !=
            std::streambuf::traits_type::eof();
 }
 
@@ -237,7 +237,7 @@ static bool deserialize_untagged_u8_vector(std::vector<uint8_t>& data,
 {
     std::streambuf::traits_type::int_type t;
     data.resize(nitems);
-    t = sb.sgetn((char*)&data[0], nitems);
+    t = sb.sgetn((char*)data.data(), nitems);
 
     return t != std::streambuf::traits_type::eof();
 }
@@ -249,7 +249,7 @@ static bool deserialize_untagged_u16_vector(std::vector<uint16_t>& data,
     std::streambuf::traits_type::int_type t;
     data.resize(nitems);
     std::vector<uint8_t> buf(nitems * sizeof(uint16_t));
-    t = sb.sgetn((char*)&buf[0], nitems * sizeof(uint16_t));
+    t = sb.sgetn((char*)buf.data(), nitems * sizeof(uint16_t));
     for (size_t i = 0; i < nitems; i++) {
         data[i] = big_to_native_u16(&buf[sizeof(uint16_t) * i]);
     }
@@ -264,7 +264,7 @@ static bool deserialize_untagged_u32_vector(std::vector<uint32_t>& data,
     std::streambuf::traits_type::int_type t;
     data.resize(nitems);
     std::vector<uint8_t> buf(nitems * sizeof(uint32_t));
-    t = sb.sgetn((char*)&buf[0], nitems * sizeof(uint32_t));
+    t = sb.sgetn((char*)buf.data(), nitems * sizeof(uint32_t));
     for (size_t i = 0; i < nitems; i++) {
         data[i] = big_to_native_u32(&buf[sizeof(uint32_t) * i]);
     }
@@ -279,7 +279,7 @@ static bool deserialize_untagged_u64_vector(std::vector<uint64_t>& data,
     std::streambuf::traits_type::int_type t;
     data.resize(nitems);
     std::vector<uint8_t> buf(nitems * sizeof(uint64_t));
-    t = sb.sgetn((char*)&buf[0], nitems * sizeof(uint64_t));
+    t = sb.sgetn((char*)buf.data(), nitems * sizeof(uint64_t));
     for (size_t i = 0; i < nitems; i++) {
         data[i] = big_to_native_u64(&buf[sizeof(uint64_t) * i]);
     }
@@ -389,7 +389,7 @@ tail_recursion:
             for (size_t i = 0; i < npad; i++) {
                 ok &= serialize_untagged_u8(0, sb);
             }
-            ok &= serialize_untagged_u8_array(&u8vector_elements(obj)[0], vec_len, sb);
+            ok &= serialize_untagged_u8_array(u8vector_elements(obj).data(), vec_len, sb);
             return ok;
         }
 
@@ -402,7 +402,7 @@ tail_recursion:
                 ok &= serialize_untagged_u8(0, sb);
             }
             ok &= serialize_untagged_u8_array(
-                (const uint8_t*)&s8vector_elements(obj)[0], vec_len, sb);
+                (const uint8_t*)s8vector_elements(obj).data(), vec_len, sb);
 
             return ok;
         }
@@ -415,7 +415,8 @@ tail_recursion:
             for (size_t i = 0; i < npad; i++) {
                 ok &= serialize_untagged_u8(0, sb);
             }
-            ok &= serialize_untagged_u16_array(&u16vector_elements(obj)[0], vec_len, sb);
+            ok &=
+                serialize_untagged_u16_array(u16vector_elements(obj).data(), vec_len, sb);
             return ok;
         }
 
@@ -428,7 +429,7 @@ tail_recursion:
                 ok &= serialize_untagged_u8(0, sb);
             }
             ok &= serialize_untagged_u16_array(
-                (const uint16_t*)&s16vector_elements(obj)[0], vec_len, sb);
+                (const uint16_t*)s16vector_elements(obj).data(), vec_len, sb);
             return ok;
         }
 
@@ -440,7 +441,8 @@ tail_recursion:
             for (size_t i = 0; i < npad; i++) {
                 ok &= serialize_untagged_u8(0, sb);
             }
-            ok &= serialize_untagged_u32_array(&u32vector_elements(obj)[0], vec_len, sb);
+            ok &=
+                serialize_untagged_u32_array(u32vector_elements(obj).data(), vec_len, sb);
             return ok;
         }
 
@@ -453,7 +455,7 @@ tail_recursion:
                 ok &= serialize_untagged_u8(0, sb);
             }
             ok &= serialize_untagged_u32_array(
-                (const uint32_t*)&s32vector_elements(obj)[0], vec_len, sb);
+                (const uint32_t*)s32vector_elements(obj).data(), vec_len, sb);
             return ok;
         }
 
@@ -465,7 +467,8 @@ tail_recursion:
             for (size_t i = 0; i < npad; i++) {
                 ok &= serialize_untagged_u8(0, sb);
             }
-            ok &= serialize_untagged_u64_array(&u64vector_elements(obj)[0], vec_len, sb);
+            ok &=
+                serialize_untagged_u64_array(u64vector_elements(obj).data(), vec_len, sb);
             return ok;
         }
 
@@ -478,7 +481,7 @@ tail_recursion:
                 ok &= serialize_untagged_u8(0, sb);
             }
             ok &= serialize_untagged_u64_array(
-                (const uint64_t*)&s64vector_elements(obj)[0], vec_len, sb);
+                (const uint64_t*)s64vector_elements(obj).data(), vec_len, sb);
             return ok;
         }
 
@@ -491,7 +494,7 @@ tail_recursion:
                 ok &= serialize_untagged_u8(0, sb);
             }
             ok &= serialize_untagged_u32_array(
-                (const uint32_t*)&f32vector_elements(obj)[0], vec_len, sb);
+                (const uint32_t*)f32vector_elements(obj).data(), vec_len, sb);
             return ok;
         }
 
@@ -504,7 +507,7 @@ tail_recursion:
                 ok &= serialize_untagged_u8(0, sb);
             }
             ok &= serialize_untagged_u64_array(
-                (const uint64_t*)&f64vector_elements(obj)[0], vec_len, sb);
+                (const uint64_t*)f64vector_elements(obj).data(), vec_len, sb);
             return ok;
         }
 
@@ -517,7 +520,7 @@ tail_recursion:
                 ok &= serialize_untagged_u8(0, sb);
             }
             ok &= serialize_untagged_u32_array(
-                (const uint32_t*)&c32vector_elements(obj)[0], vec_len * 2, sb);
+                (const uint32_t*)c32vector_elements(obj).data(), vec_len * 2, sb);
             return ok;
         }
 
@@ -531,7 +534,7 @@ tail_recursion:
             }
             // No known portable 128 bit swap function, so double the length
             ok &= serialize_untagged_u64_array(
-                (const uint64_t*)&c64vector_elements(obj)[0], vec_len * 2, sb);
+                (const uint64_t*)c64vector_elements(obj).data(), vec_len * 2, sb);
             return ok;
         }
     }
@@ -666,64 +669,64 @@ pmt_t deserialize(std::streambuf& sb)
         switch (utag) {
         case (UVI_U8): {
             deserialize_untagged_u8_vector(u8v, nitems, sb);
-            pmt_t vec = init_u8vector(nitems, &u8v[0]);
+            pmt_t vec = init_u8vector(nitems, u8v.data());
             return vec;
         }
         case (UVI_S8): {
             deserialize_untagged_u8_vector(u8v, nitems, sb);
-            pmt_t vec = init_s8vector(nitems, (int8_t*)&u8v[0]);
+            pmt_t vec = init_s8vector(nitems, (int8_t*)u8v.data());
             return vec;
         }
         case (UVI_U16): {
             deserialize_untagged_u16_vector(u16v, nitems, sb);
-            pmt_t vec = init_u16vector(nitems, &u16v[0]);
+            pmt_t vec = init_u16vector(nitems, u16v.data());
             return vec;
         }
         case (UVI_S16): {
             deserialize_untagged_u16_vector(u16v, nitems, sb);
-            pmt_t vec = init_s16vector(nitems, (int16_t*)&u16v[0]);
+            pmt_t vec = init_s16vector(nitems, (int16_t*)u16v.data());
             return vec;
         }
         case (UVI_U32): {
             deserialize_untagged_u32_vector(u32v, nitems, sb);
-            pmt_t vec = init_u32vector(nitems, &u32v[0]);
+            pmt_t vec = init_u32vector(nitems, u32v.data());
             return vec;
         }
         case (UVI_S32): {
             deserialize_untagged_u32_vector(u32v, nitems, sb);
-            pmt_t vec = init_s32vector(nitems, (int32_t*)&u32v[0]);
+            pmt_t vec = init_s32vector(nitems, (int32_t*)u32v.data());
             return vec;
         }
         case (UVI_U64): {
             deserialize_untagged_u64_vector(u64v, nitems, sb);
-            pmt_t vec = init_u64vector(nitems, &u64v[0]);
+            pmt_t vec = init_u64vector(nitems, u64v.data());
             return vec;
         }
         case (UVI_S64): {
             deserialize_untagged_u64_vector(u64v, nitems, sb);
-            pmt_t vec = init_s64vector(nitems, (int64_t*)&u64v[0]);
+            pmt_t vec = init_s64vector(nitems, (int64_t*)u64v.data());
             return vec;
         }
         case (UVI_F32): {
             deserialize_untagged_u32_vector(u32v, nitems, sb);
-            pmt_t vec = init_f32vector(nitems, (float*)&u32v[0]);
+            pmt_t vec = init_f32vector(nitems, (float*)u32v.data());
             return vec;
         }
         case (UVI_F64): {
             deserialize_untagged_u64_vector(u64v, nitems, sb);
-            pmt_t vec = init_f64vector(nitems, (double*)&u64v[0]);
+            pmt_t vec = init_f64vector(nitems, (double*)u64v.data());
             return vec;
         }
         case (UVI_C32): {
             deserialize_untagged_u32_vector(u32v, 2 * nitems, sb);
-            pmt_t vec = init_c32vector(nitems, (std::complex<float>*)&u32v[0]);
+            pmt_t vec = init_c32vector(nitems, (std::complex<float>*)u32v.data());
             return vec;
         }
 
         case (UVI_C64): {
             // Do 64 bits at a time, so we need to double length
             deserialize_untagged_u64_vector(u64v, 2 * nitems, sb);
-            pmt_t vec = init_c64vector(nitems, (std::complex<double>*)&u64v[0]);
+            pmt_t vec = init_c64vector(nitems, (std::complex<double>*)u64v.data());
             return vec;
         }
 
@@ -798,6 +801,12 @@ pmt_t parse_pair(std::streambuf& sb, uint8_t type)
 
         if (tag == PST_PAIR)
             continue; // keep on looping...
+
+        // The cells of a dict are all tagged PST_DICT. Keep on looping for
+        // those, too: parsing the rest of the dict through deserialize()
+        // would recurse once per item and overflow the stack on large dicts.
+        if (tag == PST_DICT && type == PST_DICT)
+            continue;
 
         if (tag == PST_NULL) {
             expr = PMT_NIL;

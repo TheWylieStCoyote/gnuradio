@@ -14,6 +14,7 @@ gr_python_install(
           _version.py
           _timer.py
           _logging_handler.py
+          block_methods.py
           exceptions.py
           tag_utils.py
           packet_utils.py
@@ -35,6 +36,7 @@ if(ENABLE_TESTING)
     include(GrTest)
     file(GLOB py_qa_test_files "qa_*.py")
     set(py_qa_test_files    qa_block_definition_checks.py
+                            qa_block_methods.py
                             qa_block_name.py
                             qa_chain.py
                             qa_connect_fan.py

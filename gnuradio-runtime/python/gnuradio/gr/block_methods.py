@@ -1,0 +1,155 @@
+#
+# Copyright 2026 Free Software Foundation, Inc.
+#
+# This file is part of GNU Radio
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+#
+
+"""
+Python values as arguments of the methods of blocks.
+
+The methods of blocks that deal with messages and stream tags take PMTs: the
+name of a message port is a symbol, and a message, the key and the value of
+a tag are PMTs of any kind.
+
+    self.message_port_register_out(pmt.intern('out'))
+    self.message_port_pub(pmt.intern('out'), pmt.to_pmt({'freq': 915e6}))
+    self.add_item_tag(0, offset, pmt.intern('rx_freq'), pmt.from_double(915e6))
+
+The methods listed in ``ACCEPTING_PYTHON`` are wrapped here, for the blocks
+written in Python as for those of the C++ library. They also take a str for
+the name of a message port or the key of a tag, and any Python value that
+``pmt.to_pmt()`` converts for a message and for the value and the srcid of a
+tag:
+
+    self.message_port_register_out('out')
+    self.message_port_pub('out', {'freq': 915e6})
+    self.add_item_tag(0, offset, 'rx_freq', 915e6)
+
+PMTs are passed on as they are, so that calls with PMTs do what they always
+did. Arguments that are no PMTs were rejected with a TypeError; those that
+can't be converted still are.
+
+None is not converted: write ``pmt.PMT_NIL`` for the null PMT.
+"""
+
+import pmt
+
+from . import gr_python
+
+_NAME = 'name'      # a str is made a symbol: names of message ports, keys of tags
+_VALUE = 'value'    # any Python value is converted: messages, values of tags
+
+# class -> method -> (its parameters, those that may be given as Python values)
+#
+# The parameters are those of the overload that takes the most; where a method
+# has no names for them, they are given in brackets.
+ACCEPTING_PYTHON = {
+    'msg_accepter': {
+        'post': (('which_port', 'msg'), {'which_port': _NAME, 'msg': _VALUE}),
+    },
+    'basic_block': {
+        'message_port_register_in': (('port_id',), {'port_id': _NAME}),
+        'message_port_register_out': (('port_id',), {'port_id': _NAME}),
+        'message_port_pub': (('port_id', 'msg'), {'port_id': _NAME, 'msg': _VALUE}),
+        'message_port_sub': (('port_id', 'target'), {'port_id': _NAME}),
+        'message_port_unsub': (('port_id', 'target'), {'port_id': _NAME}),
+        'message_port_is_hier': (('port_id',), {'port_id': _NAME}),
+        'message_port_is_hier_in': (('port_id',), {'port_id': _NAME}),
+        'message_port_is_hier_out': (('port_id',), {'port_id': _NAME}),
+        '_post': (('which_port', 'msg'), {'which_port': _NAME, 'msg': _VALUE}),
+        'empty_p': (('which_port',), {'which_port': _NAME}),
+        'empty_handled_p': (('which_port',), {'which_port': _NAME}),
+        'nmsgs': (('which_port',), {'which_port': _NAME}),
+        'insert_tail': (('which_port', 'msg'), {'which_port': _NAME, 'msg': _VALUE}),
+        'delete_head_nowait': (('which_port',), {'which_port': _NAME}),
+        'has_msg_port': (('which_port',), {'which_port': _NAME}),
+    },
+    'block_gateway': {
+        'add_item_tag': (('which_output', 'abs_offset', 'key', 'value', 'srcid'),
+                         {'key': _NAME, 'value': _VALUE, 'srcid': _VALUE}),
+        'get_tags_in_range': (('which_input', 'abs_start', 'abs_end', 'key'), {'key': _NAME}),
+        'get_tags_in_window': (('which_input', 'rel_start', 'rel_end', 'key'), {'key': _NAME}),
+        'get_first_tag_in_range': (('[which_input]', '[start]', '[end]', '[key]'),
+                                   {'[key]': _NAME}),
+        'set_msg_handler_pybind': (('which_port', 'handler_name'), {'which_port': _NAME}),
+    },
+}
+
+_NOTE = """
+
+Arguments that are PMTs may also be Python values: a str for the name of a
+message port or the key of a tag (%s), and any value other than None that
+pmt.to_pmt() converts for a message, the value or the srcid of a tag (%s).
+"""
+
+
+def _to_pmt(kind, value):
+    """ The PMT for an argument; the argument itself if there is none """
+    if kind is _NAME:
+        return pmt.intern(value) if isinstance(value, str) else value
+    try:
+        return pmt.to_pmt(value)
+    except (ValueError, TypeError, OverflowError):
+        return value
+
+
+def _accept_python(method, name, params, kinds):
+    by_position = tuple((i, kinds[p]) for i, p in enumerate(params) if p in kinds)
+    by_name = {p: kind for p, kind in kinds.items() if not p.startswith('[')}
+    pmt_base = pmt.pmt_base
+
+    def wrapper(self, *args, **kwargs):
+        converted = False
+        none = False
+        for i, kind in by_position:
+            if i >= len(args):
+                break
+            value = args[i]
+            if value is None:
+                none = True
+            elif not isinstance(value, pmt_base):
+                value = _to_pmt(kind, value)
+                if value is not args[i]:
+                    if not converted:
+                        args = list(args)
+                        converted = True
+                    args[i] = value
+        if kwargs:
+            for key, value in kwargs.items():
+                kind = by_name.get(key)
+                if kind is None:
+                    continue
+                if value is None:
+                    none = True
+                elif not isinstance(value, pmt_base):
+                    value = _to_pmt(kind, value)
+                    if value is not kwargs[key]:
+                        if not converted:
+                            kwargs = dict(kwargs)
+                        converted = True
+                        kwargs[key] = value
+        if converted and none:
+            # this was a TypeError, and does not become a call without a PMT
+            raise TypeError("%s(): None is not a PMT; use pmt.PMT_NIL for the null PMT" % name)
+        return method(self, *args, **kwargs)
+
+    wrapper.__name__ = name
+    wrapper.__qualname__ = name
+    wrapper.__doc__ = (method.__doc__ or '').rstrip() + _NOTE % (
+        ', '.join(p.strip('[]') for p in params if kinds.get(p) is _NAME) or 'none here',
+        ', '.join(p.strip('[]') for p in params if kinds.get(p) is _VALUE) or 'none here')
+    return wrapper
+
+
+def _extend(module):
+    for class_name, methods in ACCEPTING_PYTHON.items():
+        cls = getattr(module, class_name)
+        for name, (params, kinds) in methods.items():
+            # the method of this class, not one it inherits
+            setattr(cls, name, _accept_python(cls.__dict__[name], name, params, kinds))
+
+
+_extend(gr_python)

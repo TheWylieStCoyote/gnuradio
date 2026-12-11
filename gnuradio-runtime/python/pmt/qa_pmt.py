@@ -920,6 +920,16 @@ class test_pmt(unittest.TestCase):
         with self.assertRaises(TypeError):
             pmt.serialize_str(None)
 
+    def test_empty_uniform_vector_serdes(self):
+        # an empty uniform vector has no first element to take the address of
+        for tag in ('u8', 's8', 'u16', 's16', 'u32', 's32', 'u64', 's64',
+                    'f32', 'f64', 'c32', 'c64'):
+            in_pmt = getattr(pmt, 'init_%svector' % tag)(0, [])
+            out_pmt = pmt.deserialize_str(pmt.serialize_str(in_pmt))
+            self.assertTrue(getattr(pmt, 'is_%svector' % tag)(out_pmt), tag)
+            self.assertEqual(pmt.length(out_pmt), 0, tag)
+            self.assertTrue(pmt.equal(in_pmt, out_pmt), tag)
+
 
 if __name__ == '__main__':
     unittest.main()
