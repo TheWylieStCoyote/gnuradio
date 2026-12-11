@@ -57,6 +57,57 @@ def tag_to_python(tag):
     return newtag
 
 
+class WorkTag(object):
+    """
+    A stream tag as work() of a block written in Python sees it: what
+    self.tags() of the block gives. It can be read, not changed.
+
+      index   --> where the tagged item is in the array of input items
+      offset  --> the absolute offset of the tagged item in the stream
+      key     --> the key as a Python value: a str
+      value   --> the value as a Python value, as pmt.to_python() gives it
+      srcid   --> the srcid as a Python value; False if the tag has none
+
+    Key, value and srcid are converted when they are read. The PMTs they
+    are made from are pmt_key, pmt_value and pmt_srcid: for a value that has
+    no Python counterpart, which raises a ValueError when read, and to save
+    the conversion. The gr.tag_t itself is tag.
+    """
+
+    __slots__ = ('_index', '_tag')
+
+    def __init__(self, index, tag):
+        self._index = index
+        self._tag = tag
+
+    index = property(lambda self: self._index,
+                     doc="Where the tagged item is in the array of input items.")
+    tag = property(lambda self: self._tag, doc="The gr.tag_t this was made from.")
+    offset = property(lambda self: self._tag.offset,
+                      doc="The absolute offset of the tagged item in the stream.")
+    key = property(lambda self: pmt.to_python(self._tag.key),
+                   doc="The key of the tag as a Python value: a str.")
+    value = property(lambda self: pmt.to_python(self._tag.value),
+                     doc="The value of the tag as a Python value.")
+    srcid = property(lambda self: pmt.to_python(self._tag.srcid),
+                     doc="The srcid of the tag as a Python value; False if it has none.")
+    pmt_key = property(lambda self: self._tag.key, doc="The key of the tag: a PMT.")
+    pmt_value = property(lambda self: self._tag.value, doc="The value of the tag: a PMT.")
+    pmt_srcid = property(lambda self: self._tag.srcid, doc="The srcid of the tag: a PMT.")
+
+    def __repr__(self):
+        fields = []
+        for name in ('key', 'value', 'srcid'):
+            p = getattr(self._tag, name)
+            try:
+                fields.append("%s=%r" % (name, pmt.to_python(p)))
+            except ValueError:
+                # no Python counterpart: as the PMT writes itself
+                fields.append("%s=%s" % (name, p))
+        return "<gr.WorkTag index=%d offset=%d %s>" % (
+            self._index, self._tag.offset, ' '.join(fields))
+
+
 def python_to_tag(tag_struct):
     """
     Convert a Python list/tuple/dictionary to a stream tag.

@@ -61,6 +61,7 @@ if(ENABLE_TESTING)
                             qa_realtime.py
                             qa_repr.py
                             qa_sys_paths.py
+                            qa_tag_helpers.py
                             qa_tag_utils.py
                             qa_timer.py
                             qa_top_block_context.py

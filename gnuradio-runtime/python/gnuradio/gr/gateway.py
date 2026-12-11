@@ -13,6 +13,7 @@ import ctypes
 import functools
 import inspect
 import operator
+from operator import index as _index
 import sys
 import traceback
 import warnings
@@ -23,6 +24,7 @@ import numpy
 import pmt
 
 from . import gr_python as gr
+from . import tag_utils as _tag_utils
 from .gr_python import io_signature  # , io_signaturev
 from .gr_python import block_gateway
 
@@ -400,6 +402,11 @@ class py_io_signature(object):
 
     def __hash__(self):
         return hash((self.__min_ports, self.__max_ports, self.__types))
+
+
+def _tag_offset(tag):
+    return tag.offset
+
 
 ########################################################################
 # Checks of user block classes
@@ -1489,6 +1496,10 @@ class gateway_block(object):
     # True once this block has handed an exception to that top block.
     _block_error_failed = False
 
+    # The arrays of input and of output items that work() is running on, for
+    # tags() and add_tag(); None when work() is not running.
+    _work_items = None
+
     def __init__(self, name=None, in_sig=None, out_sig=None, block_type=None):
         if block_type is None:
             raise TypeError(_missing_argument(gateway_block, 'block_type'))
@@ -1661,18 +1672,23 @@ class gateway_block(object):
             noutput_items
         ) for i in range(noutputs)]
 
-        if self._block_error_sink is not None:
-            return self._guarded_work(ii, oo)
+        # tags() and add_tag() count from the first item of these arrays
+        self._work_items = (ii, oo)
+        try:
+            if self._block_error_sink is not None:
+                return self._guarded_work(ii, oo)
 
-        if self._block_type != gr.GW_BLOCK_GENERAL:
-            r = self.work(ii, oo)
-            if type(r) is not int:
-                _check_work_result(self, "work", r)
-            self.consume_items(r)
-        else:
-            r = self.general_work(ii, oo)
-            if type(r) is not int:
-                _check_work_result(self, "general_work", r)
+            if self._block_type != gr.GW_BLOCK_GENERAL:
+                r = self.work(ii, oo)
+                if type(r) is not int:
+                    _check_work_result(self, "work", r)
+                self.consume_items(r)
+            else:
+                r = self.general_work(ii, oo)
+                if type(r) is not int:
+                    _check_work_result(self, "general_work", r)
+        finally:
+            self._work_items = None
 
         return r
 
@@ -1789,6 +1805,115 @@ class gateway_block(object):
         else:
             return
         own[name] = _guarded_callback(self, name, what, failed, saved)
+
+    def tags(self, port=0, key=None):
+        """
+        The stream tags on the items that work() or general_work() was
+        called with on input port: a list of gr.WorkTag, sorted by offset.
+
+            def work(self, input_items, output_items):
+                for tag in self.tags(0):
+                    tag.index                       # into input_items[0]
+                    tag.offset, tag.key, tag.value  # absolute; Python values
+                for tag in self.tags(0, key='rx_time'):
+                    ...
+
+        index is where the tagged item is in input_items[port], whatever
+        the rate of the block: input_items[port][tag.index] is the item at
+        the absolute offset tag.offset. key and value are Python values, as
+        pmt.to_python() gives them; tag.pmt_key and tag.pmt_value are the
+        PMTs. See gr.WorkTag.
+
+        Args:
+            port: the number of the input
+            key: only the tags with this key, a str or a symbol PMT;
+                all of them if None
+
+        These are the tags on the items that were not there in an earlier
+        call. A block with a history of more than one item is also given
+        the last history() - 1 items of before, and no tags for those. A tag
+        is given again in the next call if its item is not consumed: if a
+        sync block returns less than it was asked for, or general_work()
+        consumes less than it got.
+
+        Nothing changes about the tags that go downstream: with the default
+        tag propagation policy, TPP_ALL_TO_ALL, all of these are still
+        copied to every output by the scheduler.
+
+        Raises a RuntimeError if called when work() is not running, as there
+        are no input items then.
+        """
+        items = self._work_items
+        if items is None:
+            raise RuntimeError("tags(): there are input items only while work() or "
+                               "general_work() runs; use get_tags_in_range() elsewhere")
+        ninputs = len(items[0])
+        port = _index(port)
+        if not 0 <= port < ninputs:
+            raise IndexError("tags(): no input %d: work() was given %d input%s" % (
+                port, ninputs, '' if ninputs == 1 else 's'))
+        gateway = self.gateway
+        # the first history() - 1 items are those before nitems_read()
+        nhistory = gateway.history() - 1
+        start = gateway.nitems_read(port)
+        end = start + max(len(items[0][port]) - nhistory, 0)
+        if key is None:
+            found = gateway.get_tags_in_range(port, start, end)
+        else:
+            found = gateway.get_tags_in_range(port, start, end, key)
+        found.sort(key=_tag_offset)
+        first = start - nhistory
+        return [_tag_utils.WorkTag(tag.offset - first, tag) for tag in found]
+
+    def add_tag(self, port, index, key, value, srcid=None):
+        """
+        Add a stream tag to the item that work() or general_work() writes to
+        output_items[port][index].
+
+            def work(self, input_items, output_items):
+                ...
+                self.add_tag(0, index, 'peak', 3.2)
+
+        The absolute offset of the tag is nitems_written(port) + index. An
+        index at or beyond the number of items that work() then returns, or
+        general_work() produces, is not an error: the tag is on an item of a
+        later call.
+
+        Args:
+            port: the number of the output
+            index: where the item is in output_items[port]; not negative
+            key: the key of the tag, a str or a symbol PMT
+            value: the value of the tag, a PMT or any Python value other than
+                None that pmt.to_pmt() converts
+            srcid: what the tag is from, as value; none if None
+
+        This is add_item_tag() with an index in place of the offset, and
+        adds to the tags that the tag propagation policy of the block has
+        the scheduler copy from the inputs.
+
+        Raises a RuntimeError if called when work() is not running, an
+        IndexError if there is no such output, a ValueError if index is
+        negative and a TypeError for what is no key, value or srcid.
+        """
+        items = self._work_items
+        if items is None:
+            raise RuntimeError("add_tag(): there are output items only while work() or "
+                               "general_work() runs; use add_item_tag() elsewhere")
+        noutputs = len(items[1])
+        port = _index(port)
+        if not 0 <= port < noutputs:
+            raise IndexError("add_tag(): no output %d: work() was given %d output%s" % (
+                port, noutputs, '' if noutputs == 1 else 's'))
+        index = _index(index)
+        if index < 0:
+            raise ValueError("add_tag(): index is %d: it counts from the first item of "
+                             "output_items[%d], and can't be negative" % (index, port))
+        gateway = self.gateway
+        offset = gateway.nitems_written(port) + index
+        if srcid is None:
+            gateway.add_item_tag(port, offset, key, value)
+        else:
+            gateway.add_item_tag(port, offset, key, value, srcid)
 
     def general_work(self, *args, **kwargs):
         """general work to be overloaded in a derived class"""
