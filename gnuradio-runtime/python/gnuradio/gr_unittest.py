@@ -178,8 +178,10 @@ def run(PUT, filename=None, verbosity=1):
     filename: This argument is here for historical reasons.
     '''
     if filename:
-        print("DEPRECATED: Using filename with gr_unittest does no longer "
-              "have any effect.")
+        # Imported here: gr_unittest does not otherwise need gnuradio.gr
+        from gnuradio.gr._deprecation import warn_deprecated
+        warn_deprecated("Using filename with gr_unittest does no longer "
+                        "have any effect.")
     main(verbosity=verbosity)
 
 
