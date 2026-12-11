@@ -18,6 +18,7 @@
 /***********************************************************************************/
 
 #include <pybind11/complex.h>
+#include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
@@ -26,6 +27,100 @@ namespace py = pybind11;
 #include <gnuradio/random.h>
 // pydoc.h is automatically generated in the build directory
 #include <random_pydoc.h>
+
+#include <limits>
+#include <string>
+#include <vector>
+
+namespace {
+
+// One dimension of a "size" argument: a non-negative integer. As in
+// numpy.random, bool and float are rejected even if integer-valued.
+py::ssize_t size_to_dim(py::handle item)
+{
+    if (PyBool_Check(item.ptr()) || !PyIndex_Check(item.ptr())) {
+        throw py::type_error(
+            std::string("size must be an integer or a sequence of integers, got ") +
+            Py_TYPE(item.ptr())->tp_name);
+    }
+    const py::ssize_t dim = PyNumber_AsSsize_t(item.ptr(), PyExc_OverflowError);
+    if (dim == -1 && PyErr_Occurred()) {
+        PyErr_Clear();
+        throw py::value_error("size is out of range");
+    }
+    if (dim < 0) {
+        throw py::value_error("negative dimensions are not allowed");
+    }
+    return dim;
+}
+
+// Convert a "size" argument (an integer or a sequence of integers) to a shape.
+std::vector<py::ssize_t> size_to_shape(const py::object& size)
+{
+    std::vector<py::ssize_t> shape;
+    if (py::isinstance<py::sequence>(size) && !py::isinstance<py::str>(size) &&
+        !py::isinstance<py::bytes>(size)) {
+        for (py::handle item : size) {
+            shape.push_back(size_to_dim(item));
+        }
+    } else {
+        shape.push_back(size_to_dim(size));
+    }
+    py::ssize_t total = 1;
+    for (const py::ssize_t dim : shape) {
+        if (dim != 0 && total > std::numeric_limits<py::ssize_t>::max() / dim) {
+            throw py::value_error("size is too large");
+        }
+        total *= dim;
+    }
+    return shape;
+}
+
+// Return draw() itself if size is None, else a numpy array of the given size
+// filled, in C order, with the values of successive calls to draw(). These are
+// the values the same number of single calls would have returned.
+//
+// The GIL is held while filling: gr::random is not thread safe, and releasing
+// the GIL would let another Python thread use the same generator concurrently.
+template <typename F>
+py::object draw_sized(const py::object& size, F draw)
+{
+    if (size.is_none()) {
+        return py::cast(draw());
+    }
+    py::array_t<decltype(draw())> values(size_to_shape(size));
+    auto* out = values.mutable_data();
+    const py::ssize_t n = values.size();
+    for (py::ssize_t i = 0; i < n; i++) {
+        out[i] = draw();
+    }
+    return std::move(values);
+}
+
+// Add the overload with the keyword-only argument "size" to the method "name".
+// The overload without "size" has to be bound first, so that calls without
+// "size" keep using it.
+template <typename Class, typename R>
+void def_sized(Class& cls, const char* name, R (gr::random::*method)(), const char* doc)
+{
+    cls.def(
+        name,
+        [method](gr::random& self, const py::object& size) {
+            return draw_sized(size, [&self, method]() { return (self.*method)(); });
+        },
+        py::kw_only(),
+        py::arg("size"),
+        doc);
+}
+
+#define SIZE_DOC(dtype)                                                                \
+    "With size, return a numpy array of dtype " dtype " instead of one number.\n\n"    \
+    "size is the shape of the array, as in numpy.random: a non-negative integer or a " \
+    "sequence of non-negative integers. size=() gives a 0-d array. The array is "      \
+    "filled in C order with the values that repeated calls without size would have "   \
+    "returned. size=None is the same as a call without size."
+
+} // namespace
 
 void bind_random(py::module& m)
 {
@@ -58,7 +153,8 @@ void bind_random(py::module& m)
         .def("__call__", &xoroshiro128p_prng::operator());
 
 
-    py::class_<random, std::shared_ptr<random>>(m, "random", D(random))
+    py::class_<random, std::shared_ptr<random>> random_class(m, "random", D(random));
+    random_class
 
         .def(py::init<uint64_t, int64_t, int64_t>(),
              py::arg("seed") = 0,
@@ -98,5 +194,26 @@ void bind_random(py::module& m)
 
         .def("rayleigh_complex", &random::rayleigh_complex, D(random, rayleigh_complex))
 
+        .def(
+            "impulse",
+            [](random& self, float factor, const py::object& size) {
+                return draw_sized(size,
+                                  [&self, factor]() { return self.impulse(factor); });
+            },
+            py::arg("factor"),
+            py::kw_only(),
+            py::arg("size"),
+            SIZE_DOC("float32"))
+
         ;
+
+    def_sized(random_class, "ran_int", &random::ran_int, SIZE_DOC("int64"));
+    def_sized(random_class, "ran1", &random::ran1, SIZE_DOC("float32"));
+    def_sized(random_class, "gasdev", &random::gasdev, SIZE_DOC("float32"));
+    def_sized(random_class, "laplacian", &random::laplacian, SIZE_DOC("float32"));
+    def_sized(random_class, "rayleigh", &random::rayleigh, SIZE_DOC("float32"));
+    def_sized(random_class,
+              "rayleigh_complex",
+              &random::rayleigh_complex,
+              SIZE_DOC("complex64"));
 }
