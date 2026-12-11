@@ -9,11 +9,42 @@
 #
 
 import functools
+import weakref as _weakref
 
 from .gr_python import hier_block2_pb
 from .gr_python import logger
+from .gateway import gateway_block as _gateway_block
 
 import pmt
+
+
+def _remember_python_blocks(parent, candidates):
+    """
+    Note which endpoints of a connection are blocks written in Python.
+
+    Python blocks (gr.sync_block and friends) and Python hierarchical blocks are remembered by weak reference in
+    `parent._python_blocks`, so that a top block can find the Python blocks of its flowgraph later on (see
+    `top_block`'s `raise_block_errors`). Nothing is kept alive by this, and nothing else is done with the blocks.
+    """
+    try:
+        known = parent._python_blocks
+    except AttributeError:
+        return
+    for candidate in candidates:
+        if candidate is parent or not isinstance(candidate, (_gateway_block, hier_block2)):
+            continue
+        key = id(candidate)
+        if key in known:
+            continue
+
+        def forget(ref, known=known, key=key):
+            if known.get(key) is ref:
+                del known[key]
+
+        try:
+            known[key] = _weakref.ref(candidate, forget)
+        except TypeError:
+            pass
 
 
 def _multiple_endpoints(func):
@@ -27,6 +58,7 @@ def _multiple_endpoints(func):
             except AttributeError:
                 raise ValueError("At least two endpoints required for " + func.__name__)
             func(self, block)
+            _remember_python_blocks(self, points)
         else:
             try:
                 endp = [
@@ -38,6 +70,7 @@ def _multiple_endpoints(func):
 
             for (src, src_port), (dst, dst_port) in zip(endp, endp[1:]):
                 func(self, src, src_port, dst, dst_port)
+            _remember_python_blocks(self, [p if hasattr(p, "to_basic_block") else p[0] for p in points])
 
     return wrapped
 
@@ -51,6 +84,7 @@ def _optional_endpoints(func):
             except (ValueError, TypeError) as err:
                 raise ValueError("Unable to coerce endpoints: " + str(err))
         func(self, src.to_basic_block(), srcport, dst.to_basic_block(), dstport)
+        _remember_python_blocks(self, (src, dst))
 
     return wrapped
 
@@ -81,6 +115,8 @@ class hier_block2(object):
         """
         self._impl = underlying_impl or hier_block2_pb(name, input_signature, output_signature)
         self.logger = logger(f"Py Hier Blk {name}")
+        # id -> weak reference of the Python blocks and Python hier blocks that were connected in here
+        self._python_blocks = {}
         self._forward_impl_members()
 
     def _forward_impl_members(self):
@@ -94,6 +130,25 @@ class hier_block2(object):
             if member.startswith("_") or member in dir(self):
                 continue
             setattr(self, member, getattr(self._impl, member))
+
+    def _python_gateway_blocks(self):
+        """
+        Return the Python blocks (not hier blocks) connected in this block and in its nested Python hier blocks.
+        """
+        found = []
+        seen = {id(self)}
+        todo = [self]
+        while todo:
+            for ref in list(getattr(todo.pop(), "_python_blocks", {}).values()):
+                block = ref()
+                if block is None or id(block) in seen:
+                    continue
+                seen.add(id(block))
+                if isinstance(block, hier_block2):
+                    todo.append(block)
+                else:
+                    found.append(block)
+        return found
 
     def __repr__(self):
         """

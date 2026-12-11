@@ -10,6 +10,9 @@
 
 import numpy
 import ctypes
+import sys
+import traceback
+import weakref
 
 from . import gr_python as gr
 from .gr_python import io_signature  # , io_signaturev
@@ -91,11 +94,85 @@ class py_io_signature(object):
         return hash((self.__min_ports, self.__max_ports, self.__types))
 
 ########################################################################
+# Guard for the methods that the scheduler calls by name
+########################################################################
+
+
+def _class_attribute(block, name):
+    """
+    Look `name` up as `getattr(block, name)` does, but skip the block's
+    own attributes: the method the class defines, bound to the block.
+    """
+    cls = type(block)
+    for klass in cls.__mro__:
+        if name in vars(klass):
+            attr = vars(klass)[name]
+            get = getattr(type(attr), "__get__", None)
+            return attr if get is None else get(attr, block, cls)
+    raise AttributeError(name)
+
+
+class _guarded_callback(object):
+    """
+    Stands in for start(), stop() or a message handler of a Python block
+    while the block belongs to a gr.top_block(raise_block_errors=True).
+
+    block_gateway (C++) calls these three by name, straight from the
+    block's scheduler thread: there is no Python function in between
+    that could catch what they raise. So the top block puts one of these
+    objects into the block's own attributes, under the method's name,
+    and takes it out again afterwards.
+
+    Only the call made by the scheduler is guarded. That call is the
+    outermost Python frame of its thread. A call made from Python code,
+    such as self.stop() in work(), has a caller frame, and goes straight
+    through: the exception belongs to that caller.
+
+    The block is held by weak reference, so that the block and this
+    object do not form a reference cycle.
+    """
+
+    def __init__(self, block, name, what, failed, saved):
+        self._block = weakref.ref(block)
+        self.__name__ = name
+        self._what = what
+        self._failed = failed
+        self._saved = saved
+
+    def __call__(self, *args):
+        block = self._block()
+        if block is None:
+            raise ReferenceError("the block of this method is gone")
+        if self._saved:
+            target = self._saved[0]
+        else:
+            target = _class_attribute(block, self.__name__)
+        if block._block_error_sink is None or sys._getframe().f_back is not None:
+            return target(*args)
+        if block._block_error_failed and self._what.startswith("message handler"):
+            # a block that failed takes no more messages
+            return None
+        try:
+            return target(*args)
+        except Exception as exc:
+            if not block._hand_over_block_error(exc, self._what):
+                raise
+            return self._failed
+
+
+########################################################################
 # The guts that make this into a gr block
 ########################################################################
 
 
 class gateway_block(object):
+
+    # Weak reference to a top block that asked for the exceptions of this
+    # block (gr.top_block(raise_block_errors=True)); None in all other cases.
+    _block_error_sink = None
+
+    # True once this block has handed an exception to that top block.
+    _block_error_failed = False
 
     def __init__(self, name, in_sig, out_sig, block_type):
         self._decim = 1
@@ -146,9 +223,27 @@ class gateway_block(object):
         This is the handler function for forecast calls from
         block_gateway in c++ across pybind11 wrappers
         """
+        if self._block_error_sink is not None:
+            return self._guarded_forecast(noutput_items, ninputs)
+
         return self.forecast(noutput_items, ninputs)
 
         # return ninput_items_required
+
+    def _guarded_forecast(self, noutput_items, ninputs):
+        """
+        Do what handle_forecast does, for a block whose top block was
+        made with raise_block_errors=True.
+        """
+        if not self._block_error_failed:
+            try:
+                return self.forecast(noutput_items, ninputs)
+            except Exception as exc:
+                if not self._hand_over_block_error(exc, "forecast"):
+                    raise
+        # Ask for nothing: the scheduler then calls general_work, which
+        # ends this block's thread (see _guarded_work).
+        return [0] * ninputs
 
     def forecast(self, noutput_items, ninputs):
         """
@@ -195,6 +290,9 @@ class gateway_block(object):
             noutput_items
         ) for i in range(noutputs)]
 
+        if self._block_error_sink is not None:
+            return self._guarded_work(ii, oo)
+
         if self._block_type != gr.GW_BLOCK_GENERAL:
             r = self.work(ii, oo)
             self.consume_items(r)
@@ -202,6 +300,114 @@ class gateway_block(object):
             r = self.general_work(ii, oo)
 
         return r
+
+    def _guarded_work(self, ii, oo):
+        """
+        Do what handle_general_work does with work(), for a block whose
+        top block was made with raise_block_errors=True: an exception
+        goes to that top block instead of into the scheduler thread.
+        """
+        if self._block_error_failed:
+            # forecast, start or a message handler failed before
+            return -1
+        try:
+            if self._block_type != gr.GW_BLOCK_GENERAL:
+                r = self.work(ii, oo)
+                self.consume_items(r)
+            else:
+                r = self.general_work(ii, oo)
+        except Exception as exc:
+            if not self._hand_over_block_error(exc, "work"):
+                raise
+            # WORK_DONE: this block's thread ends without the exception
+            # crossing into C++; the top block stops the other blocks.
+            return -1
+
+        return r
+
+    def _hand_over_block_error(self, exc, what):
+        """
+        Give an exception raised in `what` ("work", "forecast", "start",
+        "stop" or "message handler <name>") to the top block that asked
+        for it with raise_block_errors=True. Return False if there is no
+        such top block: the exception then propagates into the scheduler
+        thread, as it always did.
+
+        Only Exception gets here. KeyboardInterrupt, SystemExit and other
+        BaseExceptions are never handed over.
+        """
+        sink = self._block_error_sink
+        top = sink() if sink is not None else None
+        if top is None:
+            return False
+        name = self.name()
+        where = "raised in {}() of block '{}' (id {})".format(
+            what, name, self.unique_id())
+        try:
+            if hasattr(exc, "add_note"):  # Python >= 3.11
+                exc.add_note(where)
+            exc.block = self
+        except Exception:
+            pass  # an exception type that takes no attributes
+        try:
+            gr.logger(name).error("exception {}:\n{}".format(where, "".join(
+                traceback.format_exception(type(exc), exc, exc.__traceback__)).rstrip()))
+        except Exception:
+            pass
+        self._block_error_failed = True
+        top._block_failed(self, exc, what == "start")
+        return True
+
+    def _arm_block_errors(self, sink, reset=False):
+        """
+        Tie this block to the top block that the weak reference `sink`
+        points to. `reset` forgets an earlier failure of this block.
+        """
+        if reset:
+            self.__dict__.pop("_block_error_failed", None)
+        self._block_error_sink = sink
+        self._guard_callback("start", "start", False)
+        self._guard_callback("stop", "stop", False)
+        for handler in list(self.msg_handlers.values()):
+            self._guard_msg_handler(handler)
+
+    def _disarm_block_errors(self, sink):
+        """
+        Undo _arm_block_errors, unless another top block has taken this
+        block over.
+        """
+        own = self.__dict__
+        if own.get("_block_error_sink") is not sink:
+            return
+        del own["_block_error_sink"]
+        own.pop("_block_error_failed", None)
+        for name, value in list(own.items()):
+            if isinstance(value, _guarded_callback):
+                if value._saved:
+                    own[name] = value._saved[0]
+                else:
+                    del own[name]
+
+    def _guard_msg_handler(self, handler):
+        name = handler.__name__
+        self._guard_callback(name, "message handler " + name, None)
+
+    def _guard_callback(self, name, what, failed):
+        """
+        Put a _guarded_callback in front of the method `name`; `failed`
+        is what it returns to C++ when the method raised.
+        """
+        own = self.__dict__
+        if name in own:
+            if isinstance(own[name], _guarded_callback):
+                return
+            # the block has its own attribute of that name: keep it
+            saved = (own[name],)
+        elif any(name in vars(klass) for klass in type(self).__mro__):
+            saved = ()
+        else:
+            return
+        own[name] = _guarded_callback(self, name, what, failed, saved)
 
     def general_work(self, *args, **kwargs):
         """general work to be overloaded in a derived class"""
@@ -228,6 +434,8 @@ class gateway_block(object):
             which_port, handler_function.__name__)
         # Save handler object in class so it's not garbage collected
         self.msg_handlers[which_port] = handler_function
+        if self._block_error_sink is not None:
+            self._guard_msg_handler(handler_function)
 
     # TODO: Make gateway_block have an is-a instead of has-a relationship
     #  That way we don't have to wrap all these functions
