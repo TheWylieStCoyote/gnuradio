@@ -8,6 +8,7 @@
  */
 
 #include "block_gateway.h"
+#include "enum_helpers.h"
 
 #include <pybind11/pybind11.h>
 
@@ -260,10 +261,26 @@ void bind_block_gateway(py::module& m)
 
 
     ;
-    py::enum_<gw_block_t>(m, "gw_block_t")
-        .value("GW_BLOCK_GENERAL", GW_BLOCK_GENERAL)
-        .value("GW_BLOCK_SYNC", GW_BLOCK_SYNC)
-        .value("GW_BLOCK_DECIM", GW_BLOCK_DECIM)
-        .value("GW_BLOCK_INTERP", GW_BLOCK_INTERP)
+    py::enum_<gw_block_t> gw_block(
+        m,
+        "gw_block_t",
+        "The kind of block a Python block is; gr.basic_block, gr.sync_block, "
+        "gr.decim_block and gr.interp_block pass it on to the gateway.\n\n"
+        "Spellings: gr.GW_BLOCK_SYNC, gr.gw_block_t.SYNC (or .GW_BLOCK_SYNC), and "
+        "gr.gw_block_t.from_name(\"sync\").");
+    gw_block
+        .value("GW_BLOCK_GENERAL",
+               GW_BLOCK_GENERAL,
+               "General block; no fixed relation between input and output rate.")
+        .value("GW_BLOCK_SYNC",
+               GW_BLOCK_SYNC,
+               "Synchronous block; one output item per input item.")
+        .value("GW_BLOCK_DECIM",
+               GW_BLOCK_DECIM,
+               "Decimator; one output item per fixed number of input items.")
+        .value("GW_BLOCK_INTERP",
+               GW_BLOCK_INTERP,
+               "Interpolator; a fixed number of output items per input item.")
         .export_values();
+    gr::python::enum_add_names(gw_block, "GW_BLOCK_");
 }
