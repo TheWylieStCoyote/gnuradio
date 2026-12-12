@@ -43,6 +43,7 @@ if(ENABLE_TESTING)
                             qa_block_methods.py
                             qa_block_name.py
                             qa_chain.py
+                            qa_combined_blocks.py
                             qa_combined_pmt.py
                             qa_connect_fan.py
                             qa_connections.py
