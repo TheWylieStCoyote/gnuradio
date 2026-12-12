@@ -8,6 +8,7 @@
 #
 #
 
+import collections.abc as _abc
 import contextlib as _contextlib
 import functools
 from collections import namedtuple as _namedtuple
@@ -20,8 +21,14 @@ from .gr_python import io_signature as _io_signature
 from .gr_python import logger
 from .gateway import gateway_block as _gateway_block
 from .gateway import _check_port_names
+from .gateway import _hier_port_types
 from .gateway import _make_stream_ports
 from .gateway import PortTypeWarning
+from .gateway import py_io_signature as _py_io_signature
+from .gateway import _missing_arguments
+from .gateway import _split_signature
+from .gateway import _to_py_io_signature
+from .gateway import _UNSET
 from .adapters import _adapter
 from .adapters import _index
 
@@ -202,6 +209,55 @@ def _hier_port_names(names, impl, name, which):
     return names
 
 
+def _hier_signature(sig, name, which):
+    """
+    Read the input or output signature given to a hier block. Returns
+    (signature, types, names): the object to make the C++ block with,
+    and, if sig gives numpy types, their gr.py_io_signature and the
+    names of a mapping. A gr.io_signature, and anything that is not one
+    of the forms with numpy types, is returned as it is, for the C++
+    constructor to take or to reject.
+    """
+    what = "hier_block2 '{}': {} signature".format(name, which)
+    if sig is None:
+        sig = ()
+    if isinstance(sig, _abc.Mapping):
+        for key in sig:
+            if not isinstance(key, str):
+                raise ValueError("{}: the keys of a mapping are the names of the ports, as in "
+                                 "{{'iq': numpy.complex64}}; {!r} is not a name".format(what, key))
+        plain, names = _split_signature(sig, what)
+    elif isinstance(sig, (list, tuple, _py_io_signature)):
+        plain, names = sig, None
+    else:
+        return sig, None, None
+
+    if type(plain) is not _py_io_signature:
+        if any(item is None for item in plain):
+            raise ValueError("{}: every port needs an item type, not None".format(what))
+    try:
+        types = _to_py_io_signature(plain)
+    except Exception as err:
+        raise type(err)("{}: {}".format(what, err)) from None
+    if type(plain) is not _py_io_signature:
+        for port, item in enumerate(types.port_types(len(plain))):
+            if item.itemsize == 0 or item.hasobject:
+                raise ValueError("{}: {!r}, given for port {}, is not an item type of fixed size".format(
+                    what, plain[port], port))
+    return types.gr_io_signature(), types, names
+
+
+def _merge_port_names(keyword_names, mapping_names, name, which):
+    """The names of one side of a hier block, from {which}_names and from a mapping signature."""
+    if mapping_names is None or keyword_names is None:
+        return mapping_names if keyword_names is None else keyword_names
+    if keyword_names != mapping_names:
+        raise ValueError("hier_block2 '{}': {}_names ({}) differs from the names in the mapping given as {} "
+                         "signature ({}); give the names once".format(
+                             name, which, ', '.join(keyword_names), which, ', '.join(mapping_names)))
+    return mapping_names
+
+
 def _mismatch_error(hier, err, src_point, src_port, dst_point, dst_port):
     """
     For the 'itemsize mismatch' error of the C++ connect: an exception of
@@ -344,16 +400,51 @@ def _resolve_adapters(hier, func_name, points):
     return points, pending
 
 
-def _same_size_warning(src_block, src_port, dst_block, dst_port):
+def _item_type(hier, block, port, as_source):
     """
-    The text of the gr.PortTypeWarning for a connection of two Python
-    blocks whose items have the same size but another type; None if the
-    types agree.
+    The numpy dtype of the items (with their shape) of a port of block
+    in a connection made in hier; None if only their size is known.
+    """
+    if isinstance(block, _gateway_block):
+        signature = block.out_sig() if as_source else block.in_sig()
+    else:
+        # Inside a hier block its own inputs are sources, its outputs destinations
+        signature = _hier_port_types(block, 'input' if as_source is (block is hier) else 'output')
+        if signature is None:
+            return None
+    return signature.port_types(port + 1)[port]
+
+
+def _connect_warning(hier, src_block, src_port, dst_block, dst_port):
+    """
+    The text of the gr.PortTypeWarning for a connection made in hier,
+    or None. There are two: items of the same size but another type on
+    two ports whose types are known (Python blocks and Python hier
+    blocks declared with numpy types); and a port of hier itself,
+    declared with a numpy type, connected inside to a port of any block
+    with items of another size, which the C++ connect does not check.
     """
     try:
-        src_type = src_block.out_sig().port_types(src_port + 1)[src_port]
-        dst_type = dst_block.in_sig().port_types(dst_port + 1)[dst_port]
-        if src_type == dst_type or src_type.itemsize != dst_type.itemsize:
+        src_type = _item_type(hier, src_block, src_port, True)
+        dst_type = _item_type(hier, dst_block, dst_port, False)
+        if src_type is None or dst_type is None:
+            if not (src_block is hier and src_type is not None or dst_block is hier and dst_type is not None):
+                return None
+        elif src_type == dst_type:
+            return None
+        src = _make_stream_ports(src_block, 'input' if src_block is hier else 'output', src_port)
+        dst = _make_stream_ports(dst_block, 'output' if dst_block is hier else 'input', dst_port)
+        if src.itemsize != dst.itemsize:
+            if src_block is not hier and dst_block is not hier:
+                return None
+            known = src.dtype is not None and dst.dtype is not None
+            return ("connect: inside {}, {} is {} and is connected to {}, which {} {}: the item sizes differ. "
+                    "This connection is accepted now, but the flowgraph will not start with it".format(
+                        _describe_block(hier), src._port_text(),
+                        src._type_text(known, not known and src.dtype is not None), dst._port_text(),
+                        'is' if dst_block is hier else 'expects',
+                        dst._type_text(known, not known and dst.dtype is not None)))
+        if src_type is None or dst_type is None:
             return None
         # The same samples in another arrangement, as (4, 8) and 32
         if src_type.base == dst_type.base:
@@ -362,11 +453,10 @@ def _same_size_warning(src_block, src_port, dst_block, dst_port):
         if src_type.base.kind in 'iu' and dst_type.base.kind in 'iu' and \
                 src_type.base.itemsize == dst_type.base.itemsize == 1:
             return None
-        src = _make_stream_ports(src_block, 'output', src_port)
-        dst = _make_stream_ports(dst_block, 'input', dst_port)
-        return ("connect: {} is {} and {} expects {}: both are {} bytes per item, so they are connected, but "
+        return ("connect: {} is {} and {} {} {}: both are {} bytes per item, so they are connected, but "
                 "the items will be read as the other type. If this is intended, ignore gr.PortTypeWarning "
                 "with warnings.filterwarnings".format(src._port_text(), src._type_text(True), dst._port_text(),
+                                                      'is' if dst_block is hier else 'expects',
                                                       dst._type_text(True), src.itemsize))
     except Exception:
         return None
@@ -477,9 +567,12 @@ def _multiple_endpoints(func):
                         # or this frame and the traceback keep each
                         # other, and with them the blocks, alive
                         del longer
-                # Both ends Python blocks: their item types are known.
-                if isinstance(src_block, _gateway_block) and isinstance(dst_block, _gateway_block):
-                    message = _same_size_warning(src_block, src_port, dst_block, dst_port)
+                # Both ends Python blocks or Python hier blocks, whose
+                # item types may be known, or one end this block itself.
+                # Written out to cost next to nothing for C++ blocks.
+                if dst_block is self or (isinstance(src_block, _typed_blocks) and
+                                         (src_block is self or isinstance(dst_block, _typed_blocks))):
+                    message = _connect_warning(self, src_block, src_port, dst_block, dst_port)
                     if message is not None:
                         _warnings.warn(message, PortTypeWarning, stacklevel=_WARN_STACKLEVEL)
             _remember_python_blocks(self, [
@@ -516,10 +609,32 @@ class hier_block2(object):
 
     This is a python wrapper around the C++ hierarchical block implementation.
     Provides convenience functions and allows proper Python subclassing.
+
+    The stream ports are declared as for a Python block, with numpy types, and a mapping also names them:
+
+        class channel(gr.hier_block2):
+            def __init__(self):
+                gr.hier_block2.__init__(self, "channel",
+                                        in_sig=[numpy.complex64],
+                                        out_sig={"power": numpy.float32, "spectrum": (numpy.float32, 1024)})
+                self.detector = detector()
+                self.connect(self, self.detector)
+                self.connect((self.detector, 0), (self, "power"))
+                self.connect((self.detector, 1), (self, "spectrum"))
+
+        blk = channel()
+        tb.connect(src, blk)
+        tb.connect((blk, "power"), snk)
+        gr.stream_ports(blk)[1][1].vlen     # 1024; and .dtype, .name, .itemsize
+
+    or with gr.io_signature objects, which give the size of the items in bytes only:
+
+        gr.hier_block2.__init__(self, "channel", gr.io_signature(1, 1, gr.sizeof_gr_complex),
+                                gr.io_signature.makev(2, 2, [gr.sizeof_float, 1024 * gr.sizeof_float]))
     """
 
-    def __init__(self, name: str, input_signature, output_signature, underlying_impl=None,
-                 *, input_names=None, output_names=None):
+    def __init__(self, name: str, input_signature=_UNSET, output_signature=_UNSET, underlying_impl=None,
+                 *, input_names=None, output_names=None, in_sig=_UNSET, out_sig=_UNSET):
         """
         Create a hierarchical block with a given name and I/O signatures.
 
@@ -528,14 +643,58 @@ class hier_block2(object):
 
         Add a python-side logger, to allow Python hierarchical blocks to do their own identifiable logging.
 
+        input_signature and output_signature are required. in_sig and out_sig (keyword only) are other
+        names for them, the names that Python blocks use: `gr.hier_block2("name", in_sig=..., out_sig=...)`.
+        Each of the two is, independently of the other, one of:
+
+        - a gr.io_signature: the number of ports and the size of their items in bytes. The type of the
+          items is not known.
+        - a list or tuple with one numpy type per port, as for a Python block: `[numpy.complex64]`,
+          `[numpy.float32, (numpy.float32, 1024)]` (the second port carries vectors of 1024), `[]` for no
+          ports.
+        - a mapping from port name to numpy type, which also names the ports:
+          `{"power": numpy.float32, "spectrum": (numpy.float32, 1024)}`.
+        - a gr.py_io_signature.
+        - None: no ports.
+
+        With numpy types the block knows what its ports carry: gr.stream_ports(block) gives the dtype,
+        shape and vlen of each port, and connect() uses them to explain an item size mismatch and for
+        gr.PortTypeWarning (see connect). A hier block has a fixed number of ports in every form.
+
         input_names and output_names (keyword only, optional) name the stream ports: a sequence with one
-        name per port of the signature, each a valid Python identifier. connect() and disconnect() then
-        accept the name in place of the port number, outside the block as in `tb.connect(src, (hier, "iq"))`
-        and inside it as in `self.connect((self, "iq"), blk)`.
+        name per port of the signature, each a valid Python identifier. A mapping does the same; names
+        given both ways must be the same. connect() and disconnect() then accept the name in place of
+        the port number, outside the block as in `tb.connect(src, (hier, "iq"))` and inside it as in
+        `self.connect((self, "iq"), blk)`.
+
+        underlying_impl is for gr.top_block: an existing C++ block to wrap. The two signatures are then
+        not used, whatever they are.
         """
+        if in_sig is not _UNSET:
+            if input_signature is not _UNSET:
+                raise TypeError("hier_block2.__init__() got both input_signature and in_sig, which are two "
+                                "names for the same argument")
+            input_signature = in_sig
+        if out_sig is not _UNSET:
+            if output_signature is not _UNSET:
+                raise TypeError("hier_block2.__init__() got both output_signature and out_sig, which are two "
+                                "names for the same argument")
+            output_signature = out_sig
+        missing = [which for which, given in (('input_signature', input_signature),
+                                              ('output_signature', output_signature)) if given is _UNSET]
+        if missing:
+            raise _missing_arguments('hier_block2', missing)
+
+        in_types = out_types = in_names = out_names = None
+        if not underlying_impl:
+            input_signature, in_types, in_names = _hier_signature(input_signature, name, 'input')
+            output_signature, out_types, out_names = _hier_signature(output_signature, name, 'output')
         self._impl = underlying_impl or hier_block2_pb(name, input_signature, output_signature)
-        self._gr_port_names = (_hier_port_names(input_names, self._impl, name, 'input'),
-                               _hier_port_names(output_names, self._impl, name, 'output'))
+        # The numpy types of the ports, as gr.py_io_signature, where they were given
+        self._gr_port_types = (in_types, out_types)
+        self._gr_port_names = (
+            _merge_port_names(_hier_port_names(input_names, self._impl, name, 'input'), in_names, name, 'input'),
+            _merge_port_names(_hier_port_names(output_names, self._impl, name, 'output'), out_names, name, 'output'))
         self.logger = logger(f"Py Hier Blk {name}")
         # What was connected through this Python object, in the order it was connected. Each entry is
         # (kind, record, key of src, key of dst); see connections(), msg_connections() and blocks().
@@ -594,8 +753,8 @@ class hier_block2(object):
     def input_names(self):
         """
         The names of the input stream ports: a tuple with one entry per port, in port order, which is the
-        name (str) or None for a port without name. The ports of a hier block have names if input_names was
-        given when it was made.
+        name (str) or None for a port without name. The ports of a hier block have names if the input
+        signature was given as a mapping or input_names was given when it was made.
         """
         names = self._gr_port_names[0]
         if names is None:
@@ -629,7 +788,8 @@ class hier_block2(object):
         The port of a (block, port) tuple may be the name of a stream port instead of its
         number, if the block has port names: a Python block whose signature is a mapping
         (in_sig={"iq": numpy.complex64}) or whose work is a gr.ports function, and a Python
-        hier block made with input_names / output_names:
+        hier block whose signature is a mapping or that was made with input_names /
+        output_names:
 
             tb.connect((src, 0), (blk, "iq"))
             tb.connect((blk, "power"), snk)
@@ -651,10 +811,18 @@ class hier_block2(object):
             is complex64 x 1024, input 0 of sink 'sink' expects complex64 (a stream).
             Insert a vector-to-stream conversion (blocks.vector_to_stream)
 
-        Python blocks know the type of their items; a C++ block or a hier block is
-        described by its item size (see gr.stream_ports). Between two Python blocks,
-        items of the same size but of another type (4 x complex64 into 8 x float32,
-        float32 into int32) are connected as before, with a gr.PortTypeWarning.
+        Python blocks know the type of their items, and so do Python hier blocks whose
+        ports were declared with numpy types; a C++ block, or a hier block made with a
+        gr.io_signature, is described by its item size (see gr.stream_ports). Between two
+        blocks that know their types, items of the same size but of another type
+        (4 x complex64 into 8 x float32, float32 into int32) are connected as before, with
+        a gr.PortTypeWarning.
+
+        Inside a hier block, the item size of its own ports is not compared with that of
+        the inner ports when they are connected, only when the flowgraph is started. If the
+        ports of the hier block were declared with numpy types, such a connection
+        (`self.connect(self, inner)` with other item sizes) gets a gr.PortTypeWarning that
+        says what both sides are.
 
         A conversion between a stream and vectors can be written in the chain as an
         adapter, gr.to_vector(n) or gr.to_stream(), which takes its item size from the
@@ -1043,3 +1211,7 @@ def chain(name, *blocks):
     for port in range(len(out_sizes)):
         hier.connect((last, port), (hier, port))
     return hier
+
+
+# What can know the type of its items: Python blocks and Python hier blocks
+_typed_blocks = (_gateway_block, hier_block2)
