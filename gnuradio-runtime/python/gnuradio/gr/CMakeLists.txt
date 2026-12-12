@@ -12,6 +12,7 @@ include(GrPython)
 gr_python_install(
     FILES __init__.py
           adapters.py
+          connect_syntax.py
           _version.py
           _timer.py
           _logging_handler.py
@@ -46,6 +47,7 @@ if(ENABLE_TESTING)
                             qa_combined_blocks.py
                             qa_combined_pmt.py
                             qa_connect_fan.py
+                            qa_connect_syntax.py
                             qa_connections.py
                             qa_deprecated.py
                             qa_edge_equality.py
