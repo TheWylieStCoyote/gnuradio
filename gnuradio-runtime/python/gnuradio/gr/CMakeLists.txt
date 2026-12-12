@@ -14,6 +14,7 @@ gr_python_install(
           exceptions.py
           tag_utils.py
           packet_utils.py
+          function_blocks.py
           gateway.py
           hier_block2.py
           top_block.py
@@ -31,6 +32,7 @@ if(ENABLE_TESTING)
     include(GrTest)
     file(GLOB py_qa_test_files "qa_*.py")
     set(py_qa_test_files    qa_flowgraph.py
+                            qa_function_blocks.py
                             qa_ports.py
                             qa_prefs.py
                             qa_python_logging.py
