@@ -197,7 +197,9 @@ class test_connect_fan_endpoints(gr_unittest.TestCase):
         # anything indexable but a list is an endpoint as it always was
         self.assertEqual([(a, 0, b, 7)], self.assert_same_as_before(a, (b, 7, "ignored")))
         self.assertEqual([(a, 0, b, 1)], self.assert_same_as_before(a, {0: b, 1: 1}))
-        self.assertEqual([(a, 0, b, "x")], self.assert_same_as_before(a, (b, "x")))
+        # a str port is the name of a stream port now (see qa_named_ports.py) and no longer handed on
+        # as it is; these blocks have no port names
+        self.assert_refused(a, (b, "x"), text="have no names")
         self.assertEqual([(a, 0, b, c)], self.assert_same_as_before(a, (b, c)))
 
     def test_014_existing_errors_unchanged(self):

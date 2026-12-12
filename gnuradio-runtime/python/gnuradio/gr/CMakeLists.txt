@@ -50,6 +50,7 @@ if(ENABLE_TESTING)
                             qa_logger.py
                             qa_logging_handler.py
                             qa_msg_block.py
+                            qa_named_ports.py
                             qa_packet_utils.py
                             qa_per_item.py
                             qa_perf_counters.py
