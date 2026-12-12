@@ -12,7 +12,8 @@
 The additions to blocks written in Python, used together: gr.msg_handler,
 gr.pdu_handler, msg_outputs and publish(), tags() and add_tag(), with gr.msg_block, gr.ports,
 default block names, gr.BlockDefinitionWarning, raise_block_errors, gr.chain
-and lists in connect().
+and lists in connect(); and with per_item, named ports, gr.message_function
+and gr_unittest.run_block.
 """
 
 import faulthandler
@@ -688,11 +689,171 @@ class test_combined_pmt(gr_unittest.TestCase):
                          sorted(2 * [(offset, offset, 2.0 * offset) for offset in OFFSETS]))
 
     # ------------------------------------------------------------------
+    # tags() and add_tag() with per_item and with named ports
+    # ------------------------------------------------------------------
+    def test_032_tags_in_per_item_work(self):
+        class per_item(gr.sync_block):
+            def __init__(self):
+                super().__init__()
+                self.set_tag_propagation_policy(gr.TPP_DONT)
+                self.seen = []
+
+            @gr.ports(per_item=True)
+            def work(self, x: F32) -> F32:
+                # Called for one item, but the tags are those of the whole call the scheduler made,
+                # and tag.index counts in that: every item is its own offset here, which finds it.
+                for tag in self.tags(0, key='mark'):
+                    if tag.offset == x:
+                        self.seen.append((tag.offset, tag.value))
+                        self.add_tag(0, tag.index, 'seen', tag.value)
+                return x
+
+        blk = per_item()
+        self.assertEqual(blk.input_names(), ("x",))
+        snk = self.run_tagged(blk, raise_block_errors=True)
+        self.assertEqual(blk.seen, [(offset, offset) for offset in OFFSETS])
+        self.assertEqual(snk.seen, {'seen': SEEN})
+        self.assertEqual(snk.nitems, NITEMS)
+
+    def test_033_tags_with_mapping_signature(self):
+        class named(gr.sync_block):
+            def __init__(self):
+                super().__init__(in_sig={"samples": F32}, out_sig={"same": F32})
+                self.set_tag_propagation_policy(gr.TPP_DONT)
+                self.seen = []
+
+            def work(self, inp, out):
+                out.same[:] = inp.samples
+                # tags() and add_tag() take the port number; the index is into the named buffer
+                self.seen += [(tag.offset, float(inp.samples[tag.index])) for tag in self.tags(0, key='mark')]
+                for tag in self.tags():
+                    self.add_tag(0, tag.index, 'seen', tag.value)
+                return len(out.same)
+
+        blk = named()
+        tb = gr.top_block()
+        src, snk = tag_source(OFFSETS), tag_sink()
+        tb.connect(src, (blk, "samples"))
+        tb.connect((blk, "same"), (snk, "x"))
+        tb.run()
+        self.assertEqual(blk.seen, EXPECTED)
+        self.assertEqual(snk.seen, {'seen': SEEN})
+        self.assertEqual(snk.nitems, NITEMS)
+        with self.assertRaisesRegex(RuntimeError, "only while work"):
+            blk.tags()
+
+    # ------------------------------------------------------------------
+    # gr_unittest.run_block
+    # ------------------------------------------------------------------
+    def test_050_run_block_msg_handler_and_publish(self):
+        class relay(gr.sync_block):
+            msg_outputs = ["out"]
+
+            def __init__(self):
+                super().__init__(in_sig=None, out_sig=None)
+
+            @gr.msg_handler("in")
+            def handle(self, msg):
+                self.publish("out", pmt.to_python(msg) + 1)
+
+            @gr.msg_handler("command", convert=True)
+            def command(self, value):
+                if value == "fail":
+                    raise ArithmeticError("command failed")
+                self.publish("out", {"command": value})
+
+        result = gr_unittest.run_block(relay(), messages={"in": [1, 41], "command": ["go"]}, timeout=TIMEOUT)
+        self.assertIsNone(result.data)
+        self.assertCountEqual([pmt.to_python(msg) for msg in result.messages["out"]],
+                              [2, 42, {"command": "go"}])
+        # what a handler raises is raised by run_block, be it called with the PMT or with a Python value
+        with self.assertRaisesRegex(ArithmeticError, "command failed"):
+            gr_unittest.run_block(relay(), messages={"command": ["fail"]}, timeout=TIMEOUT)
+        with self.assertRaises(TypeError):
+            gr_unittest.run_block(relay(), messages={"in": ["not a number"]}, timeout=TIMEOUT)
+        # and the block is as it was
+        blk = relay()
+        before = dict(vars(blk))
+        gr_unittest.run_block(blk, messages={"command": ["go"]}, timeout=TIMEOUT)
+        self.assertEqual(vars(blk), before)
+
+    def test_051_run_block_msg_block(self):
+        result = gr_unittest.run_block(adder(10), messages={"in": [1, 2, 3]}, timeout=TIMEOUT)
+        self.assertEqual([pmt.to_python(msg) for msg in result.messages["out"]], [11, 12, 13])
+        # a handler whose method is not named like its function
+        blk = refuser()
+        with self.assertRaisesRegex(KeyError, "no such command"):
+            gr_unittest.run_block(blk, messages={"in": [1]}, timeout=TIMEOUT)
+        self.assertEqual(blk.handled, 1)
+
+    def test_052_run_block_with_tags(self):
+        data = np.arange(100, dtype=F32)
+        for blk in (returning(), in_place()):
+            result = gr_unittest.run_block(blk, data, in_tags=[(3, 'mark', 3), (0, 97, 'mark', 97)], tags=True)
+            np.testing.assert_array_equal(result.data, data)
+            self.assertEqual(blk.seen, [(3, 3.0), (97, 97.0)])
+            # the blocks replace 'mark' by 'seen', made with add_tag()
+            self.assertEqual([(tag.offset, pmt.to_python(tag.key), pmt.to_python(tag.value)) for tag in result.tags],
+                             [(3, 'seen', 3), (97, 'seen', 97)])
+
+    def test_053_run_block_stream_and_messages(self):
+        # in_place publishes the offsets of the tags it sees on "marks"
+        result = gr_unittest.run_block(in_place(), np.arange(50, dtype=F32), in_tags=[(7, 'mark', 7)],
+                                       tags=True, messages=True)
+        self.assertEqual([pmt.to_python(msg) for msg in result.messages["marks"]], [7])
+        self.assertEqual([tag.offset for tag in result.tags], [7])
+
+    # ------------------------------------------------------------------
+    # gr.message_function next to gr.msg_handler
+    # ------------------------------------------------------------------
+    def test_060_message_function_between_msg_handler_blocks(self):
+        @gr.message_function("in", "out")
+        def double(msg, *, factor=2):
+            return pmt.to_pmt(pmt.to_python(msg) * factor)
+
+        first, func, last, kept = adder(1), double(factor=3), adder(100), keeper()
+        self.assertEqual((func.name(), ports_in(func)), ("double", ["in"]))
+        tb = gr.top_block(raise_block_errors=True)
+        tb.msg_connect(first, "out", func, "in")
+        tb.msg_connect(func, "out", last, "in")
+        tb.msg_connect(last, "out", kept, "in")
+        post(first, pmt.from_long(1))
+        post(first, pmt.from_long(2))
+        tb.start()
+        self.assertTrue(wait_until(lambda: len(kept.values) == 2))
+        tb.stop()
+        tb.wait()
+        self.assertEqual(kept.values, [106, 109])
+        self.assertEqual(len(tb.msg_connections()), 3)
+        self.assertEqual(tb.blocks(), [first, func, last, kept])
+
+    def test_061_error_in_message_function(self):
+        @gr.message_function("in", "out")
+        def picky(msg):
+            if pmt.to_python(msg) > 10:
+                raise OverflowError("too large")
+            return msg
+
+        first, func, kept = adder(1), picky(), keeper()
+        tb = gr.top_block(raise_block_errors=True)
+        tb.msg_connect(first, "out", func, "in")
+        tb.msg_connect(func, "out", kept, "in")
+        post(first, pmt.from_long(1))
+        post(first, pmt.from_long(20))
+        with self.assertRaisesRegex(OverflowError, "too large") as caught:
+            tb.start()
+            tb.wait(TIMEOUT)
+        self.assertIs(caught.exception.block, func)
+        tb.stop()
+        tb.wait()
+        self.assertEqual(kept.values, [2])
+
+    # ------------------------------------------------------------------
     # The namespace
     # ------------------------------------------------------------------
     def test_040_names(self):
         for name in ('msg_handler', 'pdu_handler', 'msg_block', 'ports', 'vector', 'chain', 'WorkTag',
-                     'BlockDefinitionWarning', 'block_methods'):
+                     'BlockDefinitionWarning', 'block_methods', 'message_function', 'stream_port'):
             self.assertTrue(hasattr(gr, name), name)
         for name in ('tags', 'add_tag', 'publish', 'msg_outputs'):
             self.assertTrue(hasattr(gr.msg_block, name), name)
