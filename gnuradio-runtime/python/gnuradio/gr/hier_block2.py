@@ -15,6 +15,8 @@ from .gr_python import logger
 
 import pmt
 
+from . import _msg_types
+
 
 def _multiple_endpoints(func):
     @functools.wraps(func)
@@ -42,7 +44,7 @@ def _multiple_endpoints(func):
     return wrapped
 
 
-def _optional_endpoints(func):
+def _optional_endpoints(func, check=None):
     @functools.wraps(func)
     def wrapped(self, src, srcport, dst=None, dstport=None):
         if dst is None and dstport is None:
@@ -50,9 +52,16 @@ def _optional_endpoints(func):
                 (src, srcport), (dst, dstport) = src, srcport
             except (ValueError, TypeError) as err:
                 raise ValueError("Unable to coerce endpoints: " + str(err))
+        if check is not None:
+            check(self, src, srcport, dst, dstport)
         func(self, src.to_basic_block(), srcport, dst.to_basic_block(), dstport)
 
     return wrapped
+
+
+def _typed_endpoints(func):
+    """ As _optional_endpoints, and the declared types of the two message ports are compared """
+    return _optional_endpoints(func, _msg_types.check_connection)
 
 
 # This makes a 'has-a' relationship to look like an 'is-a' one.
@@ -137,12 +146,23 @@ class hier_block2(object):
         """
         self.primitive_disconnect(*args)
 
-    @_optional_endpoints
+    @_typed_endpoints
     def msg_connect(self, *args):
         """
         Connect two message ports in the flowgraph.
 
         If only two arguments are provided, they must be endpoints (block, port)
+
+        If both ports have a declared type (see gr.message_ports()) and no
+        message that the source may send is one the destination accepts, a
+        gr.MessageTypeError, a TypeError, is raised and nothing is connected:
+
+            msg_connect: the message port 'status' of detector 'detector'
+            sends str, and the message port 'freq' of tuner 'tuner' takes
+            float
+
+        A port without declared type, as every port of a C++ block is,
+        connects to anything.
         """
         self.primitive_msg_connect(*args)
 
@@ -155,17 +175,30 @@ class hier_block2(object):
         """
         self.primitive_msg_disconnect(*args)
 
-    def message_port_register_hier_in(self, portname):
+    def message_port_register_hier_in(self, portname, type=_msg_types.typing.Any):
         """
         Register a message port for this hier block
-        """
-        self.primitive_message_port_register_hier_in(pmt.intern(portname))
 
-    def message_port_register_hier_out(self, portname):
+        type is the type of the messages the port takes, one of the types
+        of gr.msg_handler(): msg_connect() compares it with the types of
+        the ports it is connected to, outside and inside of the hier block,
+        and gr.message_ports() shows it. Nothing checks the messages that
+        pass. Without it the type is unknown.
+        """
+        _msg_types.port_spec(type)
+        self.primitive_message_port_register_hier_in(pmt.intern(portname))
+        _msg_types.add_hier_port(self, 'input', portname, type)
+
+    def message_port_register_hier_out(self, portname, type=_msg_types.typing.Any):
         """
         Register a message port for this hier block
+
+        type is the type of the messages the port sends; see
+        message_port_register_hier_in().
         """
+        _msg_types.port_spec(type)
         self.primitive_message_port_register_hier_out(pmt.intern(portname))
+        _msg_types.add_hier_port(self, 'output', portname, type)
 
     # def dot_graph(self):
     #     """
