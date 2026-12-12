@@ -41,6 +41,7 @@ if(ENABLE_TESTING)
                             qa_block_definition_checks.py
                             qa_block_name.py
                             qa_chain.py
+                            qa_combined_blocks.py
                             qa_connect_fan.py
                             qa_connections.py
                             qa_deprecated.py
