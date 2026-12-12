@@ -72,6 +72,7 @@ if(ENABLE_TESTING)
                             qa_random.py
                             qa_realtime.py
                             qa_repr.py
+                            qa_reshape_adapters.py
                             qa_run_block.py
                             qa_sys_paths.py
                             qa_tag_utils.py
