@@ -1046,7 +1046,8 @@ class _stream_port_tuple(tuple):
     The stream ports of one side of a block: a tuple of gr.stream_port
     with two more attributes, min_streams and max_streams, the least and
     the greatest number of ports that may be connected, as in the
-    io_signature of the block (max_streams is -1 for no limit).
+    io_signature of the block (max_streams is -1 for no limit). It also
+    finds a port by its name: ports['iq'].
     """
 
     def __new__(cls, ports, min_streams, max_streams):
@@ -1054,6 +1055,26 @@ class _stream_port_tuple(tuple):
         self.min_streams = min_streams
         self.max_streams = max_streams
         return self
+
+    def __getitem__(self, index):
+        # as the message ports of gr.message_ports(): also by name
+        if isinstance(index, str):
+            for port in self:
+                if port.name == index:
+                    return port
+            raise KeyError(index)
+        return tuple.__getitem__(self, index)
+
+    def names(self):
+        """ The names of the ports; None for a port without name """
+        return tuple(port.name for port in self)
+
+
+class _stream_ports(tuple):
+    """ What gr.stream_ports() returns: the pair (inputs, outputs) """
+    __slots__ = ()
+    inputs = property(lambda self: self[0], doc="The input stream ports: a tuple of gr.stream_port.")
+    outputs = property(lambda self: self[1], doc="The output stream ports: a tuple of gr.stream_port.")
 
 
 def _port_signature(block, direction):
@@ -1119,13 +1140,18 @@ def _make_stream_ports(block, direction, only=None):
 
 def stream_ports(block):
     """
-    The stream ports of any block as a pair (inputs, outputs). Each is a
-    tuple of gr.stream_port objects, one per declared port:
+    The stream ports of any block as a pair (inputs, outputs), which also
+    has them as attributes, as gr.message_ports() has the message ports.
+    Each is a tuple of gr.stream_port objects, one per declared port, and
+    gives a port by its name as well, if it has one:
 
         inputs, outputs = gr.stream_ports(blk)
         outputs[0].itemsize     # 8192
         outputs[0].dtype        # dtype('complex64'), or None
         outputs[0].vlen         # 1024, or None
+        ports = gr.stream_ports(blk)
+        ports.inputs["iq"].dtype
+        ports.outputs.names()   # ('power',); None for a port without name
 
     A Python block (gr.sync_block and the like) knows the numpy type of
     its items, so dtype, shape and vlen are set, and so does a Python
@@ -1144,9 +1170,9 @@ def stream_ports(block):
     connected, and at least one. gr.stream_port_of gives any single
     port, including those past the end of such a list.
 
-    Message ports are not included (see message_ports_in()).
+    Message ports are not included: see gr.message_ports().
     """
-    return _make_stream_ports(block, 'input'), _make_stream_ports(block, 'output')
+    return _stream_ports((_make_stream_ports(block, 'input'), _make_stream_ports(block, 'output')))
 
 
 def stream_port_of(endpoint, direction):

@@ -1462,7 +1462,8 @@ def message_ports(block):
     with message_port_register_hier_in/out(); a hier block of the C++
     library does not tell its message ports, and has none here.
 
-    Stream ports are not included. Raises TypeError for what is no block.
+    Stream ports are not included: see gr.stream_ports(). Raises TypeError
+    for what is no block.
     """
     return _message_ports((_make_message_ports(block, 'input'), _make_message_ports(block, 'output')))
 
