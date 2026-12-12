@@ -66,12 +66,15 @@ import warnings
 import weakref
 
 import numpy
+import typing as _typing
 
 import pmt
 
 from . import gr_python as gr
 from . import tag_utils as _tag_utils
 from . import _msg_types
+from . import _tag_types
+from .tag_keys import tag_key as _tag_key
 from .gr_python import io_signature  # , io_signaturev
 from .gr_python import block_gateway
 from . import connect_syntax as _connect_syntax
@@ -549,6 +552,9 @@ class py_io_signature(object):
 
     def __hash__(self):
         return hash((self.__min_ports, self.__max_ports, self.__types))
+
+
+_T = _typing.TypeVar('_T')
 
 
 def _tag_offset(tag):
@@ -3351,7 +3357,23 @@ class gateway_block(object):
             return
         own[name] = _guarded_callback(self, name, what, failed, saved)
 
-    def tags(self, port=0, key=None):
+    # For a type checker: the tags for a gr.tag_key[T] have a T as value
+    @_typing.overload
+    def tags(self, port: int = ..., *, key: '_tag_key[_T]',
+             mismatch: str = ...) -> '_typing.List[_tag_utils.TypedWorkTag[_T]]':
+        ...
+
+    @_typing.overload
+    def tags(self, port: int, key: '_tag_key[_T]',
+             mismatch: str = ...) -> '_typing.List[_tag_utils.TypedWorkTag[_T]]':
+        ...
+
+    @_typing.overload
+    def tags(self, port: int = ..., key: '_typing.Union[str, pmt.pmt_base, None]' = ...,
+             mismatch: str = ...) -> '_typing.List[_tag_utils.WorkTag]':
+        ...
+
+    def tags(self, port=0, key=None, mismatch='raise'):
         """
         The stream tags on the items that work() or general_work() was
         called with on input port: a list of gr.WorkTag, sorted by offset.
@@ -3362,6 +3384,8 @@ class gateway_block(object):
                     tag.offset, tag.key, tag.value  # absolute; Python values
                 for tag in self.tags(0, key='rx_time'):
                     ...
+                for tag in self.tags(0, key=gr.tag_keys.RX_TIME):
+                    tag.value.full_secs             # a gr.time_tag
 
         index is where the tagged item is in input_items[port], whatever
         the rate of the block: input_items[port][tag.index] is the item at
@@ -3371,8 +3395,20 @@ class gateway_block(object):
 
         Args:
             port: the number of the input
-            key: only the tags with this key, a str or a symbol PMT;
-                all of them if None
+            key: only the tags with this key, a str, a symbol PMT or a
+                gr.tag_key; all of them if None
+            mismatch: what to do, if key is a gr.tag_key, about a tag
+                whose value is not of the type of the key: 'raise' a
+                TypeError, or 'skip' the tag
+
+        With a gr.tag_key, such as gr.tag_key('packet_len', int), the tags
+        are gr.TypedWorkTag: their value is of the type of the key, and was
+        converted and checked in this call. A tag with this key that some
+        other block gave a value of another type is a TypeError that says
+        which block read it, on which input and at which offset, what the
+        value was to be and what it is. With mismatch='skip', these tags are
+        left out; with the name of the key, a str, they are read as they
+        are.
 
         These are the tags on the items that were not there in an earlier
         call. A block with a history of more than one item is also given
@@ -3432,11 +3468,47 @@ class gateway_block(object):
         end = start + max(len(items[0][port]) - nhistory, 0)
         if key is None:
             found = gateway.get_tags_in_range(port, start, end)
+        elif isinstance(key, _tag_key):
+            found = gateway.get_tags_in_range(port, start, end, key._symbol)
+            found.sort(key=_tag_offset)
+            return self._typed_tags(port, key, found, start - nhistory, mismatch)
         else:
             found = gateway.get_tags_in_range(port, start, end, key)
         found.sort(key=_tag_offset)
         first = start - nhistory
         return [_tag_utils.WorkTag(tag.offset - first, tag) for tag in found]
+
+    def _typed_tags(self, port, key, found, first, mismatch):
+        """ The tags found for a gr.tag_key, with their values checked """
+        if mismatch != 'raise' and mismatch != 'skip':
+            raise ValueError("tags(): mismatch is 'raise' or 'skip', not %r" % (mismatch,))
+        decode = key._codec.decode
+        make = _tag_utils.TypedWorkTag
+        tags = []
+        for tag in found:
+            try:
+                value = decode(tag.value)
+            except _tag_types.Mismatch:
+                if mismatch == 'skip':
+                    continue
+                raise TypeError(
+                    "tags(): block %r, input %d: %s, at offset %d; read it with key=%r, "
+                    "or leave such tags out with mismatch='skip'" % (
+                        self.gateway.name(), port, key._mismatch(tag.value), tag.offset,
+                        key._name)) from None
+            tags.append(make(tag.offset - first, tag, value))
+        return tags
+
+    # For a type checker: the value for a gr.tag_key[T] is a T
+    @_typing.overload
+    def add_tag(self, port: int, index: int, key: '_tag_key[_T]',
+                value: '_typing.Union[_T, pmt.pmt_base]', srcid: _typing.Any = ...) -> None:
+        ...
+
+    @_typing.overload
+    def add_tag(self, port: int, index: int, key: '_typing.Union[str, pmt.pmt_base]',
+                value: _typing.Any, srcid: _typing.Any = ...) -> None:
+        ...
 
     def add_tag(self, port, index, key, value, srcid=None):
         """
@@ -3455,10 +3527,16 @@ class gateway_block(object):
         Args:
             port: the number of the output
             index: where the item is in output_items[port]; not negative
-            key: the key of the tag, a str or a symbol PMT
+            key: the key of the tag, a str, a symbol PMT or a gr.tag_key
             value: the value of the tag, a PMT or any Python value other than
-                None that pmt.to_pmt() converts
+                None that pmt.to_pmt() converts; with a gr.tag_key, a value
+                of the type of the key
             srcid: what the tag is from, as value; none if None
+
+        With a gr.tag_key, the value is checked before it is converted:
+
+            PACKET_LEN = gr.tag_key('packet_len', int)
+            self.add_tag(0, index, PACKET_LEN, 64)      # a TypeError for '64'
 
         This is add_item_tag() with an index in place of the offset, and
         adds to the tags that the tag propagation policy of the block has
@@ -3485,6 +3563,16 @@ class gateway_block(object):
                              "output_items[%d], and can't be negative" % (index, port))
         gateway = self.gateway
         offset = gateway.nitems_written(port) + index
+        if isinstance(key, _tag_key):
+            try:
+                if isinstance(value, pmt.pmt_base):
+                    key._codec.decode(value)
+                else:
+                    value = key._codec.encode(value)
+            except _tag_types.Mismatch:
+                raise TypeError("add_tag(): block %r, output %d: %s" % (
+                    gateway.name(), port, key._mismatch(value))) from None
+            key = key._symbol
         if srcid is None:
             gateway.add_item_tag(port, offset, key, value)
         else:
@@ -4842,7 +4930,7 @@ class tagged_stream_block(gateway_block, metaclass=_tagged_stream_block_meta):
             tags = self.gateway.get_tags_in_window(which_input, rel_start, rel_end, key)
         return self._without_length_tags(tags)
 
-    def tags(self, port=0, key=None):
+    def tags(self, port=0, key=None, mismatch='raise'):
         """
         The stream tags on the packet that work() was called with on
         input port, without the length tags: a list of gr.WorkTag, sorted
@@ -4853,9 +4941,13 @@ class tagged_stream_block(gateway_block, metaclass=_tagged_stream_block_meta):
             def work(self, input_items, output_items):
                 for tag in self.tags(0):
                     tag.index, tag.key, tag.value
+
+        key may be a gr.tag_key and mismatch says what to do about a
+        value of another type, as in gateway_block.tags().
         """
         length_key = self._length_tag_key
-        return [tag for tag in gateway_block.tags(self, port, key) if not pmt.eq(tag.pmt_key, length_key)]
+        return [tag for tag in gateway_block.tags(self, port, key, mismatch)
+                if not pmt.eq(tag.pmt_key, length_key)]
 
     ####################################################################
     # Not to override

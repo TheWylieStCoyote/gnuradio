@@ -20,6 +20,8 @@ gr_python_install(
           block_methods.py
           _test_helpers.py
           exceptions.py
+          _tag_types.py
+          tag_keys.py
           tag_utils.py
           packet_utils.py
           function_blocks.py
@@ -85,6 +87,7 @@ if(ENABLE_TESTING)
                             qa_run_block.py
                             qa_sys_paths.py
                             qa_tag_helpers.py
+                            qa_tag_keys.py
                             qa_tag_utils.py
                             qa_tagged_stream_block.py
                             qa_timer.py
