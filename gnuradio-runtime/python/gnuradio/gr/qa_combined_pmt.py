@@ -846,7 +846,9 @@ class test_combined_pmt(gr_unittest.TestCase):
         self.assertIs(caught.exception.block, func)
         tb.stop()
         tb.wait()
-        self.assertEqual(kept.values, [2])
+        # The error stops the flowgraph, which may be before the block
+        # downstream has handled the message that got through.
+        self.assertIn(kept.values, ([], [2]))
 
     # ------------------------------------------------------------------
     # The namespace
