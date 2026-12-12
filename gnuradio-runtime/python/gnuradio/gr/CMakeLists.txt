@@ -11,6 +11,7 @@ include(GrPython)
 
 gr_python_install(
     FILES __init__.py
+          adapters.py
           _version.py
           _timer.py
           _logging_handler.py
@@ -37,7 +38,8 @@ if(ENABLE_TESTING)
                             ${PROJECT_BINARY_DIR}/gnuradio-runtime/python)
     include(GrTest)
     file(GLOB py_qa_test_files "qa_*.py")
-    set(py_qa_test_files    qa_block_definition_checks.py
+    set(py_qa_test_files    qa_adapters.py
+                            qa_block_definition_checks.py
                             qa_block_methods.py
                             qa_block_name.py
                             qa_chain.py
