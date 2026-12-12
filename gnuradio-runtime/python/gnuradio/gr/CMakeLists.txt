@@ -56,6 +56,7 @@ if(ENABLE_TESTING)
                             qa_hier_types.py
                             qa_logger.py
                             qa_logging_handler.py
+                            qa_matrix_types.py
                             qa_msg_block.py
                             qa_named_ports.py
                             qa_packet_utils.py

@@ -33,7 +33,8 @@ common base class, for what a block can override and call.
 
 Also here, and available in gr under the same names: ports, the decorator
 that takes the ports of a block from the signature of its work method;
-vector, a name for the item type of a vector port; py_io_signature;
+vector, matrix and tensor, names for the item type of a vector port;
+py_io_signature;
 stream_port, stream_ports and stream_port_of, which tell what the ports
 of a block carry; and the warning classes BlockDefinitionWarning and
 PortTypeWarning. Blocks made from a function are in function_blocks.
@@ -300,18 +301,19 @@ def _vector_element_type(dtype):
     return element
 
 
-def _vector_dimension(length):
+def _vector_dimension(length, what="gr.vector: the length"):
     """
-    Validate one dimension of a gr.vector and return it as an int.
+    Validate one dimension of a gr.vector and return it as an int. what
+    starts the error messages: the type and the argument that is checked.
     """
     if isinstance(length, (bool, numpy.bool_)):
-        raise TypeError("gr.vector: the length must be an integer, not {!r}".format(length))
+        raise TypeError("{} must be an integer, not {!r}".format(what, length))
     try:
         n = operator.index(length)
     except TypeError:
-        raise TypeError("gr.vector: the length must be an integer, not {!r}".format(length)) from None
+        raise TypeError("{} must be an integer, not {!r}".format(what, length)) from None
     if n < 1:
-        raise ValueError("gr.vector: the length must be at least 1, not {!r}".format(length))
+        raise ValueError("{} must be at least 1, not {!r}".format(what, length))
     return n
 
 
@@ -358,6 +360,24 @@ class vector(tuple):
     A length of 1 is the tuple (dtype, 1), which numpy has so far read
     as the plain scalar type, giving work arrays of shape (items,). Pass
     the shape (1,) to get (items, 1) for certain.
+
+    Items of more than one dimension: gr.matrix(dtype, rows, cols) and
+    gr.tensor(dtype, shape) are gr.vector with a shape under a name that
+    says what the item is; all three are equal for the same shape. The
+    elements of one item are in C order (row-major), as numpy has them
+    by default: the last axis varies fastest, so the item of shape
+    (rows, cols) is row 0, then row 1, and so on, and element [r, c] is
+    number r * cols + c of the item. That is the order in which the
+    samples of an item travel through the flowgraph, and so what a C++
+    block, a vector of rows * cols, or a file of the stream sees:
+
+        >>> item = numpy.arange(6).reshape(2, 3)    # one item of shape (2, 3)
+        >>> item.tolist(), item.ravel().tolist()
+        ([[0, 1, 2], [3, 4, 5]], [0, 1, 2, 3, 4, 5])
+
+    The shape is a declaration of the Python block: the stream carries
+    the bytes of the item only. connect() compares the shapes of two
+    Python blocks (see gr.PortTypeWarning).
 
     Attributes (read-only):
 
@@ -424,6 +444,169 @@ class vector(tuple):
     def itemsize(self):
         """The size of one item in bytes."""
         return self.dtype.itemsize * self.vlen
+
+
+class matrix(vector):
+    """
+    A matrix stream type: every item of the stream is a matrix of rows x
+    cols elements of dtype. A readable spelling of gr.vector(dtype,
+    (rows, cols)), for io signatures and annotations:
+
+        class beamform(gr.sync_block):
+            def __init__(self):
+                gr.sync_block.__init__(self, "beamform",
+                                       in_sig=[gr.matrix(numpy.complex64, 4, 1024)],
+                                       out_sig=[gr.vector(numpy.complex64, 1024)])
+
+            def work(self, input_items, output_items):
+                # input_items[0] has the shape (items, 4, 1024)
+                output_items[0][:] = input_items[0].sum(axis=1)
+                return len(output_items[0])
+
+    Args:
+
+    dtype: the numpy type of one element, as for gr.vector.
+
+    rows, cols (int): the shape of one item, each at least 1.
+
+    The work function gets an array of shape (items, rows, cols) for the
+    port, so input_items[0][i] is one matrix and input_items[0][i, r, c]
+    one element. The elements of an item are in C order (rows one after
+    the other, see gr.vector).
+
+        >>> m = gr.matrix(numpy.complex64, 4, 1024)
+        >>> m
+        gr.matrix(complex64, 4, 1024)
+        >>> m.rows, m.cols, m.shape, m.vlen, m.itemsize
+        (4, 1024, (4, 1024), 4096, 32768)
+        >>> m == gr.vector(numpy.complex64, (4, 1024)) == (numpy.complex64, (4, 1024))
+        True
+        >>> isinstance(m, gr.vector)
+        True
+
+    A gr.matrix is a gr.vector (a subclass), and with it the tuple
+    (scalar type, (rows, cols)): it compares and hashes equal to both,
+    and is accepted wherever they are. Only its repr and the attributes
+    rows and cols are its own. A matrix of one row or of one column is
+    not the vector of that length for connect(): (1, 8) and (8, 1) are
+    declared shapes of two dimensions.
+    """
+
+    __slots__ = ()
+
+    def __new__(cls, dtype, rows, cols):
+        """
+        The matrix type of rows x cols elements of dtype.
+
+            >>> gr.matrix(numpy.float32, 0, 4)
+            Traceback (most recent call last):
+                ...
+            ValueError: gr.matrix: rows must be at least 1, not 0
+        """
+        element = _vector_element_type(dtype)
+        shape = (_vector_dimension(rows, "gr.matrix: rows"), _vector_dimension(cols, "gr.matrix: cols"))
+        return tuple.__new__(cls, (element, shape))
+
+    def __getnewargs__(self):
+        """The arguments that make an equal gr.matrix, for pickle and copy."""
+        return (self[0],) + self[1]
+
+    def __repr__(self):
+        """
+        The call that makes this type.
+
+            >>> gr.matrix("float32", 3, 3)
+            gr.matrix(float32, 3, 3)
+        """
+        element = self[0]
+        return "gr.matrix({}, {}, {})".format(
+            element.__name__ if isinstance(element, type) else repr(element), *self[1])
+
+    @property
+    def rows(self):
+        """The number of rows of one item: shape[0]."""
+        return self[1][0]
+
+    @property
+    def cols(self):
+        """The number of columns of one item: shape[1]."""
+        return self[1][1]
+
+
+class tensor(vector):
+    """
+    A tensor stream type: every item of the stream is an array of the
+    given shape, of any number of dimensions. A readable spelling of
+    gr.vector(dtype, shape), for io signatures and annotations:
+
+        gr.sync_block.__init__(self, "classify",
+                               in_sig=[gr.tensor(numpy.float32, (3, 224, 224))],
+                               out_sig=[gr.vector(numpy.float32, 1000)])
+
+    Args:
+
+    dtype: the numpy type of one element, as for gr.vector.
+
+    shape: the shape of one item, a tuple or list of ints, each at
+    least 1, with at least one dimension.
+
+    The work function gets an array of shape (items,) + shape for the
+    port. The elements of an item are in C order (the last axis varies
+    fastest, see gr.vector).
+
+        >>> t = gr.tensor(numpy.float32, (3, 224, 224))
+        >>> t
+        gr.tensor(float32, (3, 224, 224))
+        >>> t.shape, t.ndim, t.vlen, t.itemsize
+        ((3, 224, 224), 3, 150528, 602112)
+        >>> t == gr.vector(numpy.float32, (3, 224, 224)) == (numpy.float32, (3, 224, 224))
+        True
+        >>> gr.tensor(numpy.float32, (4, 8)) == gr.matrix(numpy.float32, 4, 8)
+        True
+
+    A gr.tensor is a gr.vector (a subclass), and with it the tuple
+    (scalar type, shape): it compares and hashes equal to both, and is
+    accepted wherever they are. Only its repr and ndim are its own. The
+    shape is always a tuple, so a tensor of one dimension is
+    gr.vector(dtype, (n,)), which as a tuple differs from
+    gr.vector(dtype, n) although both declare the same port.
+    """
+
+    __slots__ = ()
+
+    def __new__(cls, dtype, shape):
+        """
+        The tensor type of the given shape with elements of dtype.
+
+            >>> gr.tensor(numpy.float32, 5)
+            Traceback (most recent call last):
+                ...
+            TypeError: gr.tensor: the shape must be a tuple of ints, as in (3, 224, 224), not 5
+        """
+        element = _vector_element_type(dtype)
+        if not isinstance(shape, (tuple, list)):
+            raise TypeError("gr.tensor: the shape must be a tuple of ints, as in (3, 224, 224), not {!r}".format(
+                shape))
+        if not shape:
+            raise ValueError("gr.tensor: the shape must have at least one dimension")
+        shape = tuple(_vector_dimension(n, "gr.tensor: every dimension of the shape") for n in shape)
+        return tuple.__new__(cls, (element, shape))
+
+    def __repr__(self):
+        """
+        The call that makes this type.
+
+            >>> gr.tensor("int16", [2, 3, 4])
+            gr.tensor(int16, (2, 3, 4))
+        """
+        element = self[0]
+        return "gr.tensor({}, {!r})".format(
+            element.__name__ if isinstance(element, type) else repr(element), self[1])
+
+    @property
+    def ndim(self):
+        """The number of dimensions of one item: len(shape)."""
+        return len(self[1])
 
 
 class py_io_signature(object):
@@ -864,9 +1047,17 @@ class PortTypeWarning(UserWarning):
     that is intended, silence it with
     ``warnings.filterwarnings('ignore', category=gr.PortTypeWarning)``.
 
-    No warning for the same element type in another arrangement (an item
-    of shape (4, 8) into a vector of 32) nor between int8 and uint8, the
-    two spellings of a byte. Connections that involve a C++ block, or a
+    Also issued when both ports have the same element type and both
+    declare a shape of more than one dimension, and the two shapes
+    differ: an item of shape (4, 8) into a port that expects (8, 4), or
+    (2, 16). The connection is made and the samples arrive in the same
+    order (C order, see gr.vector), under the other shape.
+
+    No warning for the same element type in another arrangement if one
+    of the two ports is a plain vector (an item of shape (4, 8) into a
+    vector of 32, or the other way round): a vector does not say how its
+    samples are arranged. No warning between int8 and uint8, the two
+    spellings of a byte. Connections that involve a C++ block, or a
     hier block whose signature is a gr.io_signature, are not checked:
     only the item size is known there. A Python hier block declared with
     numpy types counts as a Python block, seen from outside and, for its
