@@ -47,6 +47,7 @@ if(ENABLE_TESTING)
                             qa_connect_syntax.py
                             qa_connections.py
                             qa_deprecated.py
+                            qa_docstrings.py
                             qa_edge_equality.py
                             qa_enums.py
                             qa_exception_classes.py
