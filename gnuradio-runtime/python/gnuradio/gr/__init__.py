@@ -101,7 +101,7 @@ from ._version import *
 from ._timer import *
 from ._logging_handler import *
 from ._deprecation import *
-from ._msg_types import MessageTypeError, Array, PDU
+from ._msg_types import MessageTypeError, Array, PDU, message_port, message_ports
 
 log = gr.logger("log")
 log.set_level(prefs().get_string("LOG", "log_level", "notset"))

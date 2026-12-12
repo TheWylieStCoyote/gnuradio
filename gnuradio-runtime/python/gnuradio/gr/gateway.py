@@ -2514,9 +2514,11 @@ def _handler_types(function, mode, cls=None):
                     "or gr.Array[dtype])" if what == "data" else "a dict", spec.text))
         if (meta is None or meta.unknown) and (data is None or data.unknown):
             return None, _msg_types.compile_type(_msg_types.PDU)
-        spec = _msg_types.compile_type(_msg_types.PDU[
-            _msg_types.typing.Any if data is None or data.unknown else data.dtype,
-            _msg_types.typing.Any if meta is None else meta.declared])
+        dtype = _msg_types.typing.Any if data is None or data.unknown else data.dtype
+        if meta is None or meta.unknown:
+            spec = _msg_types.compile_type(_msg_types.PDU[dtype])
+        else:
+            spec = _msg_types.compile_type(_msg_types.PDU[dtype, meta.declared])
         return spec, spec
     spec, = _msg_types.handler_spec(function, cls)
     if spec is None:

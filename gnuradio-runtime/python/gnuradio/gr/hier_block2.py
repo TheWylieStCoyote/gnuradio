@@ -42,6 +42,8 @@ from . import connect_syntax as _connect_syntax
 
 import pmt
 
+from . import _msg_types
+
 #: A stream connection, as listed by hier_block2.connections()
 stream_connection = _namedtuple("stream_connection", ["src", "src_port", "dst", "dst_port"])
 
@@ -606,7 +608,7 @@ def _multiple_endpoints(func):
     return wrapped
 
 
-def _optional_endpoints(func):
+def _optional_endpoints(func, check=None):
     @functools.wraps(func)
     def wrapped(self, src, srcport, dst=None, dstport=None):
         if dst is None and dstport is None:
@@ -622,10 +624,17 @@ def _optional_endpoints(func):
                         reason = "cannot unpack non-iterable {} object".format(reason[1:].rsplit("'", 1)[0])
                         break
                 raise ValueError("Unable to coerce endpoints: " + reason)
+        if check is not None:
+            check(self, src, srcport, dst, dstport)
         func(self, src.to_basic_block(), srcport, dst.to_basic_block(), dstport)
         _remember_python_blocks(self, (src, dst))
 
     return wrapped
+
+
+def _typed_endpoints(func):
+    """ As _optional_endpoints, and the declared types of the two message ports are compared """
+    return _optional_endpoints(func, _msg_types.check_connection)
 
 
 # This makes a 'has-a' relationship to look like an 'is-a' one.
@@ -1140,6 +1149,17 @@ class hier_block2(object):
 
         If only two arguments are provided, they must be endpoints (block, port)
 
+        If both ports have a declared type (see gr.message_ports()) and no
+        message that the source may send is one the destination accepts, a
+        gr.MessageTypeError, a TypeError, is raised and nothing is connected:
+
+            msg_connect: the message port 'status' of detector 'detector'
+            sends str, and the message port 'freq' of tuner 'tuner' takes
+            float
+
+        A port without declared type, as every port of a C++ block is,
+        connects to anything.
+
         The call forms are msg_connect(src, srcport, dst, dstport) and
         msg_connect((src, srcport), (dst, dstport)), where src is the block
         with the message output port and dst the one with the message input
@@ -1352,7 +1372,7 @@ class hier_block2(object):
                     del log[pos]
                     break
 
-    @_optional_endpoints
+    @_typed_endpoints
     def _msg_connect_and_log(self, *args):
         src, src_port, dst, dst_port = args
         src_key, dst_key = _block_key(src), _block_key(dst)
@@ -1384,7 +1404,7 @@ class hier_block2(object):
                 del self._connection_log[pos]
                 break
 
-    def message_port_register_hier_in(self, portname):
+    def message_port_register_hier_in(self, portname, type=_msg_types.typing.Any):
         """
         Register a message port for this hier block
 
@@ -1429,10 +1449,18 @@ class hier_block2(object):
             Traceback (most recent call last):
                 ...
             ValueError: hier msg in port by this name already registered
-        """
-        self.primitive_message_port_register_hier_in(pmt.intern(portname))
 
-    def message_port_register_hier_out(self, portname):
+        type is the type of the messages the port takes, one of the types
+        of gr.msg_handler(): msg_connect() compares it with the types of
+        the ports it is connected to, outside and inside of the hier block,
+        and gr.message_ports() shows it. Nothing checks the messages that
+        pass. Without it the type is unknown.
+        """
+        _msg_types.port_spec(type)
+        self.primitive_message_port_register_hier_in(pmt.intern(portname))
+        _msg_types.add_hier_port(self, 'input', portname, type)
+
+    def message_port_register_hier_out(self, portname, type=_msg_types.typing.Any):
         """
         Register a message port for this hier block
 
@@ -1445,8 +1473,13 @@ class hier_block2(object):
             >>> blk.message_port_register_hier_out("out")
             >>> blk.message_port_is_hier_out(pmt.intern("out"))
             True
+
+        type is the type of the messages the port sends; see
+        message_port_register_hier_in().
         """
+        _msg_types.port_spec(type)
         self.primitive_message_port_register_hier_out(pmt.intern(portname))
+        _msg_types.add_hier_port(self, 'output', portname, type)
 
     @_contextlib.contextmanager
     def locked(self):

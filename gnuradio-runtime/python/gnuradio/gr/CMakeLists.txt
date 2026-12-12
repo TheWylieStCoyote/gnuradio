@@ -60,6 +60,7 @@ if(ENABLE_TESTING)
                             qa_hier_types.py
                             qa_logger.py
                             qa_logging_handler.py
+                            qa_message_ports.py
                             qa_msg_block.py
                             qa_msg_handler.py
                             qa_msg_handler_convert.py
