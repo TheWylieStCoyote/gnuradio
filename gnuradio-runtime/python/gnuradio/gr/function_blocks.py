@@ -59,6 +59,63 @@ of the function per sample. gr.sync_function, gr.decim_function,
 gr.interp_function and gr.sink_function take it; see gr.ports for what
 each call gets and returns.
 
+One item per call at the speed of a batch: without per_item the
+function already gets the whole batch, arrays of shape (items,) +
+item shape, so a function written for that is as fast as it gets, and
+nothing more is needed. ``batched=True`` is for a function that is
+written for one item, as with per_item=True, and that also works when
+its arguments have more leading axes, as numpy.linalg, ``@``,
+``numpy.einsum`` with ``...`` and anything using ``axis=-1`` do:
+
+    >>> @gr.sync_function(batched=True)
+    ... def solve(a: gr.vector(numpy.complex64, (4, 4)), b: gr.vector(numpy.complex64, 4)
+    ...           ) -> gr.vector(numpy.complex64, 4):
+    ...     return numpy.linalg.solve(a, b[..., None])[..., 0]      # one matrix, one vector
+    >>> a = numpy.array([2 * numpy.eye(4), 4 * numpy.eye(4), 8 * numpy.eye(4)], dtype=numpy.complex64)
+    >>> b = numpy.ones((3, 4), dtype=numpy.complex64)
+    >>> gr_unittest.run_block(solve(), [a, b]).real.tolist()
+    [[0.5, 0.5, 0.5, 0.5], [0.25, 0.25, 0.25, 0.25], [0.125, 0.125, 0.125, 0.125]]
+
+The block calls such a function once with all items, where
+per_item=True calls it once per item. Since a function may accept a
+batch and compute something else for it (``x / x.max()``, ``x[::-1]``,
+``numpy.sum(x)`` without an axis), the block does not take the
+promise on trust:
+
+- It starts with the loop of per_item=True, whose results are the
+  output, and calls the function a second time with all the items of
+  that call. If the function then raises, returns another shape than
+  (items,) + item shape, or other values (floating point values may
+  differ by rounding: a relative difference of sqrt(eps) of the output
+  type passes), the block stays with the loop for good and says so in
+  a RuntimeWarning. The output is that of per_item=True in every case.
+- Once a call with at least two items that are not all equal has
+  agreed, the block uses the single call from then on. Every 64th call
+  it also computes one item of the call alone and compares; a
+  difference ends in the loop and the warning as above, for this call
+  and all later ones, but the calls since the last check went out as
+  they were. A function whose result depends on the batch only for
+  some data can therefore produce wrong items for up to 63 calls:
+  batched=True remains a promise, the checks catch the usual mistakes.
+- The function is called twice for the items of the first calls, and
+  must not mind: no side effects.
+- ``python -W error::RuntimeWarning`` turns the warning into an
+  exception in work, for a test that must not fall back to the loop.
+
+What each call gets and returns is what per_item=True says, with the
+leading axis added: a gr.decim_function gets (calls, decim) + item
+shape and returns (calls,) + item shape, a gr.interp_function returns
+(calls, interp) + item shape, and with window= the function gets
+(frames, window) + item shape. gr.sync_function, gr.decim_function
+and gr.interp_function take batched; a block needs an output port for
+it. Measured per call of work against per_item=True: 13 times faster
+for a 4x4 solve and for a 4x4 matrix product with 512 items per call
+(1.5 ms and 0.58 ms down to 0.11 ms and 0.044 ms), 50 times for an
+einsum matrix-vector product, 10 times for an FFT of 64 with 512
+items, but only 1.7 times for an FFT of 1024 with 32 items, where
+numpy's own work dominates; each as fast as the default form. The
+first calls, which do both, cost 1.1 to 2.3 times a per_item call.
+
 Sliding windows: with ``window=64, hop=16`` the function gets frames
 of 64 input items, one every 16 items, and returns one item per frame;
 the block looks after the history, the rate and what is consumed::
@@ -171,6 +228,7 @@ block.
 
 import inspect as _inspect
 import sys as _sys
+import warnings as _warnings
 
 import numpy as _numpy
 import pmt as _pmt
@@ -416,7 +474,194 @@ def _ports_signature(decorator, fn, in_sig, out_sig, source, values=None):
             tuple(p.name for p in outputs), params)
 
 
-def _work_method(decorator, fn, in_sig, out_sig, source=False, per_item=False, window=None, values=None):
+# How often a block that calls its function with whole batches compares
+# one item of a call with what the function returns for that item alone
+_BATCHED_CHECK_EVERY = 64
+
+
+def _batched_matches(got, want):
+    """
+    True if the items a function returned for a whole batch are those
+    it returned item by item: equal, or for floating point types as
+    close as rounding in another order of operations leaves them.
+    """
+    if got.shape != want.shape:
+        return False
+    if _numpy.array_equal(got, want):
+        return True
+    if want.dtype.kind not in 'fc':
+        return False
+    with _numpy.errstate(all='ignore'):
+        same = (got == want) | (_numpy.isnan(got) & _numpy.isnan(want))
+        if same.all():
+            return True
+        finite = _numpy.isfinite(want) & _numpy.isfinite(got)
+        if not finite.any():
+            return False
+        tolerance = _numpy.sqrt(_numpy.finfo(want.dtype).eps)
+        scale = _numpy.abs(want[finite]).max()
+        close = finite & (_numpy.abs(got - want) <= tolerance * (_numpy.abs(want) + scale))
+        return bool((same | close).all())
+
+
+def _batched_arrays(spec, result, outs):
+    """
+    What a function returned for a whole batch as one array per output
+    port, of the type of the port; a str saying what is wrong with it
+    if it is not one array of the right shape per port.
+    """
+    if spec.out_tuple:
+        if not isinstance(result, (tuple, list)) or len(result) != len(outs):
+            return "returned {} where a tuple of {} arrays is expected, one per output port".format(
+                "a tuple of {}".format(len(result)) if isinstance(result, (tuple, list))
+                else type(result).__name__, len(outs))
+    else:
+        result = (result,)
+    arrays = []
+    for port, out in enumerate(outs):
+        try:
+            res = _numpy.asarray(result[port])
+        except Exception as error:
+            return "returned what numpy cannot read as an array for output port {} ({})".format(port, error)
+        if res.shape != out.shape:
+            return ("returned an array of shape {} for output port {}, where {} is expected: one entry of "
+                    "shape {} for each of the {} items".format(
+                        res.shape, port, out.shape, out.shape[1:], out.shape[0]))
+        if res.dtype != out.dtype:
+            if not _numpy.can_cast(res.dtype, out.dtype, 'same_kind'):
+                return "returned {} values for output port {}, which is {}".format(res.dtype, port, out.dtype)
+            res = res.astype(out.dtype)
+        arrays.append(res)
+    return arrays
+
+
+def _batched_work(loop):
+    """
+    The work method for batched=True, around the work method that
+    calls the function once per item (loop, made by gr.ports with
+    per_item=True). It calls the function once with all items, after it
+    has seen that this gives the items that the loop gives.
+
+    The state is the attribute _gr_batched of the block: None while
+    that has not been seen yet, True from then on, False once the
+    function has failed the comparison and the loop is used for good.
+    """
+    function = loop.__wrapped__
+    info = loop.__gr_ports__
+    windowed = info.window is not None
+
+    def rows(self, input_items, output_items):
+        # One row per call of the loop, as in gr.ports with per_item=True
+        interp, decim = self._interp, self._decim
+        if windowed:
+            ins = _gateway._window_frames(self, input_items)
+            if ins is None:
+                return None, None
+            calls = len(ins[0])
+        else:
+            calls = len(output_items[0]) // interp
+            if decim == 1:
+                ins = [x[:calls] for x in input_items]
+            else:
+                ins = [x[:calls * decim].reshape((calls, decim) + x.shape[1:]) for x in input_items]
+        if interp == 1:
+            outs = [out[:calls] for out in output_items]
+        else:
+            outs = [out[:calls * interp].reshape((calls, interp) + out.shape[1:]) for out in output_items]
+        return ins, outs
+
+    def give_up(self, reason):
+        self.__dict__['_gr_batched'] = False
+        _warnings.warn(
+            "{}: batched=True, but called with all items at once the function {}. The block calls it once "
+            "per item from now on, as with per_item=True, which is slower. For the speed of one call per "
+            "batch, write the function so that it also works with more leading axes (axis=-1, "
+            "x[..., 0], '...' in einsum, numpy.linalg, @)".format(_gateway._block_desc(self), reason),
+            RuntimeWarning, stacklevel=2)
+
+    def differs(arrays, outs):
+        for port, (res, out) in enumerate(zip(arrays, outs)):
+            if not _batched_matches(res, out):
+                return ("returned other values for output port {} than it returns for the items one by "
+                        "one".format(port))
+        return None
+
+    def check(self, input_items, output_items, produced):
+        # The loop has filled the output buffers: the function must
+        # return the same for the same items in one call.
+        spec = info._spec or info._resolve()
+        ins, outs = rows(self, input_items, output_items)
+        count = produced // self._interp
+        ins = [x[:count] for x in ins]
+        outs = [out[:count] for out in outs]
+        try:
+            arrays = _batched_arrays(spec, function(self, *ins), outs)
+        except Exception as error:
+            arrays = "raised {}: {}".format(type(error).__name__, error)
+        reason = arrays if isinstance(arrays, str) else differs(arrays, outs)
+        if reason is not None:
+            give_up(self, reason)
+        elif count >= 2 and any((x[1:] != x[:1]).any() for x in ins):
+            # Seen to agree on items that differ from each other: one
+            # item, or equal items, would not tell the axes apart.
+            self.__dict__['_gr_batched'] = True
+            self.__dict__['_gr_batched_calls'] = 0
+
+    def work(self, input_items, output_items):
+        attributes = self.__dict__
+        state = attributes.get('_gr_batched')
+        if state is not True or '_per_item_done' in attributes:
+            produced = loop(self, input_items, output_items)
+            if state is None and produced > 0 and '_per_item_done' not in attributes:
+                check(self, input_items, output_items, produced)
+            return produced
+
+        spec = info._spec or info._resolve()
+        ins, outs = rows(self, input_items, output_items)
+        if ins is None:
+            return 0
+        try:
+            result = function(self, *ins)
+        except Exception as error:
+            give_up(self, "raised {}: {}".format(type(error).__name__, error))
+            return loop(self, input_items, output_items)
+        if isinstance(result, _gateway.gr.work_return_t):
+            # gr.WORK_DONE: the loop finds the item that it is returned for
+            return loop(self, input_items, output_items)
+        arrays = _batched_arrays(spec, result, outs)
+        if isinstance(arrays, str):
+            give_up(self, arrays)
+            return loop(self, input_items, output_items)
+        for out, res in zip(outs, arrays):
+            out[...] = res
+
+        calls = attributes['_gr_batched_calls'] = attributes['_gr_batched_calls'] + 1
+        if calls % _BATCHED_CHECK_EVERY == 0:
+            # Now and then, one item on its own
+            index = (calls // _BATCHED_CHECK_EVERY) % len(outs[0])
+            try:
+                single = function(self, *[x[index] for x in ins])
+                reason = _batched_arrays(spec, single, [out[index] for out in outs])
+            except Exception as error:
+                reason = "raised {}: {}".format(type(error).__name__, error)
+            if not isinstance(reason, str):
+                reason = differs(reason, [out[index] for out in outs])
+            if reason is not None:
+                give_up(self, reason + " (found later, in a check of one item: output before this call "
+                                       "may be affected)")
+                return loop(self, input_items, output_items)
+        return len(outs[0]) * self._interp
+
+    work.__gr_ports__ = info
+    work.__wrapped__ = function
+    work.__name__ = 'work'
+    work.__doc__ = loop.__doc__
+    work.__module__ = loop.__module__
+    return work
+
+
+def _work_method(decorator, fn, in_sig, out_sig, source=False, per_item=False, window=None, values=None,
+                 batched=False):
     """
     The work method of the block class for fn: fn behind a method that
     drops self and adds the block parameters, decorated with gr.ports.
@@ -444,13 +689,25 @@ def _work_method(decorator, fn, in_sig, out_sig, source=False, per_item=False, w
     work.__qualname__ = fn.__qualname__
     work.__module__ = fn.__module__
     work.__doc__ = fn.__doc__
+    if type(batched) is not bool:
+        raise TypeError("{}: batched must be True or False, not {!r}".format(decorator, batched))
     try:
-        method = _gateway.ports(work, per_item=per_item, **(window or {}))
+        method = _gateway.ports(work, per_item=True if batched and per_item is False else per_item, **(window or {}))
     except (TypeError, ValueError) as e:
         message = str(e)
         if message.startswith('gr.ports: '):
             message = decorator + message[len('gr.ports'):]
+        if batched and per_item is False:
+            message = message.replace('per_item=True', 'batched=True').replace(
+                'leave per_item out', 'leave batched out')
         raise type(e)(message) from None
+    if batched:
+        if not method.__gr_ports__.out_types:
+            raise TypeError("{}: {}(): batched=True needs an output port: the block compares what the "
+                            "function returns for a batch with what it returns item by item, and a "
+                            "function without outputs returns nothing to compare. Leave batched out".format(
+                                decorator, fn.__qualname__))
+        method = _batched_work(method)
     work.__qualname__ = method.__qualname__ = fn.__qualname__ + '.work'
     return method, params
 
@@ -611,7 +868,7 @@ def _window_options(decorator, window, hop, skip_startup):
 
 
 def _sync_class(decorator, fn, in_sig, out_sig, check=None, per_item=False, window=_UNSET, hop=_UNSET,
-                skip_startup=False):
+                skip_startup=False, batched=False):
     _plain_function(decorator, fn, "as in '@{}' above a def".format(decorator))
     options = _window_options(decorator, window, hop, skip_startup)
 
@@ -623,7 +880,7 @@ def _sync_class(decorator, fn, in_sig, out_sig, check=None, per_item=False, wind
                 window[which] = _gateway._resolve_size(window[which], values,
                                                        "{}(): {}".format(fn.__qualname__, which))
         work, params = _work_method(decorator, fn, in_sig, out_sig, source=check == 'source',
-                                    per_item=per_item, window=window, values=values)
+                                    per_item=per_item, window=window, values=values, batched=batched)
         info = work.__gr_ports__
         if check == 'source' and info.in_names:
             raise TypeError("{}: {}() has input ports ({}), which a source cannot have; use "
@@ -647,7 +904,7 @@ def _sync_class(decorator, fn, in_sig, out_sig, check=None, per_item=False, wind
 
 
 def sync_function(function=None, *, in_sig=_UNSET, out_sig=_UNSET, per_item=False, window=_UNSET, hop=_UNSET,
-                  skip_startup=False):
+                  skip_startup=False, batched=False):
     """
     Make a gr.sync_block class from a function: one output item for
     each input item.
@@ -685,6 +942,22 @@ def sync_function(function=None, *, in_sig=_UNSET, out_sig=_UNSET, per_item=Fals
     sample, about 1 us per sample or 2000 times slower. The function
     must return its items then (no output buffers to fill). See
     gr.ports.
+
+    batched=True is for a function that is written for one item, as
+    with per_item=True, and that also works with more leading axes
+    (numpy.linalg, ``@``, einsum with ``...``, ``axis=-1``): the block
+    calls it once with all items instead of once per item, which is as
+    fast as the default form::
+
+        @gr.sync_function(batched=True)
+        def solve(a: gr.vector(np.complex64, (4, 4)), b: gr.vector(np.complex64, 4)
+                  ) -> gr.vector(np.complex64, 4):
+            return np.linalg.solve(a, b[..., None])[..., 0]
+
+    The first calls are made both ways and compared; a function that
+    fails the comparison is called once per item from then on, with a
+    RuntimeWarning, so the output is that of per_item=True. See the
+    module gnuradio.gr.function_blocks for the checks and their cost.
 
     window=W hands the function sliding windows of the input instead
     of the items: every input is a read-only array of frames, of shape
@@ -738,7 +1011,7 @@ def sync_function(function=None, *, in_sig=_UNSET, out_sig=_UNSET, per_item=Fals
     """
     return _decorator(lambda fn, **options: _sync_class('gr.sync_function', fn, **options),
                       function, dict(in_sig=in_sig, out_sig=out_sig, per_item=per_item, window=window, hop=hop,
-                                     skip_startup=skip_startup))
+                                     skip_startup=skip_startup, batched=batched))
 
 
 def source_function(function=None, *, out_sig=_UNSET):
@@ -787,7 +1060,8 @@ def sink_function(function=None, *, in_sig=_UNSET, per_item=False, window=_UNSET
                                      skip_startup=skip_startup))
 
 
-def decim_function(function=None, *, decim=_UNSET, in_sig=_UNSET, out_sig=_UNSET, per_item=False):
+def decim_function(function=None, *, decim=_UNSET, in_sig=_UNSET, out_sig=_UNSET, per_item=False,
+                   batched=False):
     """
     Make a gr.decim_block class from a function: one output item for
     every decim input items.
@@ -799,13 +1073,16 @@ def decim_function(function=None, *, decim=_UNSET, in_sig=_UNSET, out_sig=_UNSET
     The function is given k * decim items and returns at most k.
     With per_item=True it is called once per output item: every input
     is the array of the next decim input items, of shape (decim,) +
-    item shape, and it returns one item. decim may be the name of a
+    item shape, and it returns one item. With batched=True a function
+    written like that is called once with all of them, (calls, decim)
+    + item shape, if it gives the same items that way; see
+    gr.sync_function. decim may be the name of a
     parameter of the block, or a function of parameters, as the length
     of a gr.vector may: ``@gr.decim_function(decim="factor")`` with
     ``def f(x: np.float32, *, factor=4)``. Otherwise as
     gr.sync_function.
     """
-    def make(fn, decim, in_sig, out_sig, per_item):
+    def make(fn, decim, in_sig, out_sig, per_item, batched):
         if not _gateway._is_parameter_size(decim):
             decim = _rate('gr.decim_function', 'decim', decim)
         _plain_function('gr.decim_function', fn, "as in '@gr.decim_function(decim=4)' above a def")
@@ -813,16 +1090,18 @@ def decim_function(function=None, *, decim=_UNSET, in_sig=_UNSET, out_sig=_UNSET
         def build(values):
             rate = _gateway._resolve_size(decim, values or {}, "{}(): decim".format(fn.__qualname__))
             work, params = _work_method('gr.decim_function', fn, in_sig, out_sig, per_item=per_item,
-                                        values=values)
+                                        values=values, batched=batched)
             return (_gateway.decim_block,
                     lambda self, name: _gateway.decim_block.__init__(self, name, decim=rate), {'work': work})
 
         return _function_class('gr.decim_function', fn, in_sig, out_sig, [('decim', decim)], build)
 
-    return _decorator(make, function, dict(decim=decim, in_sig=in_sig, out_sig=out_sig, per_item=per_item))
+    return _decorator(make, function, dict(decim=decim, in_sig=in_sig, out_sig=out_sig, per_item=per_item,
+                                           batched=batched))
 
 
-def interp_function(function=None, *, interp=_UNSET, in_sig=_UNSET, out_sig=_UNSET, per_item=False):
+def interp_function(function=None, *, interp=_UNSET, in_sig=_UNSET, out_sig=_UNSET, per_item=False,
+                    batched=False):
     """
     Make a gr.interp_block class from a function: interp output items
     for each input item.
@@ -834,11 +1113,14 @@ def interp_function(function=None, *, interp=_UNSET, in_sig=_UNSET, out_sig=_UNS
     The function is given k items and returns at most k * interp, a
     multiple of interp. With per_item=True it is called once per input
     item, gets that item, and returns interp items for each output, as
-    an array of shape (interp,) + item shape. interp may be the name
+    an array of shape (interp,) + item shape. With batched=True a
+    function written like that is called once with all items and
+    returns (calls, interp) + item shape, if it gives the same items
+    that way; see gr.sync_function. interp may be the name
     of a parameter of the block, or a function of parameters, as the
     length of a gr.vector may. Otherwise as gr.sync_function.
     """
-    def make(fn, interp, in_sig, out_sig, per_item):
+    def make(fn, interp, in_sig, out_sig, per_item, batched):
         if not _gateway._is_parameter_size(interp):
             interp = _rate('gr.interp_function', 'interp', interp)
         _plain_function('gr.interp_function', fn, "as in '@gr.interp_function(interp=2)' above a def")
@@ -846,13 +1128,14 @@ def interp_function(function=None, *, interp=_UNSET, in_sig=_UNSET, out_sig=_UNS
         def build(values):
             rate = _gateway._resolve_size(interp, values or {}, "{}(): interp".format(fn.__qualname__))
             work, params = _work_method('gr.interp_function', fn, in_sig, out_sig, per_item=per_item,
-                                        values=values)
+                                        values=values, batched=batched)
             return (_gateway.interp_block,
                     lambda self, name: _gateway.interp_block.__init__(self, name, interp=rate), {'work': work})
 
         return _function_class('gr.interp_function', fn, in_sig, out_sig, [('interp', interp)], build)
 
-    return _decorator(make, function, dict(interp=interp, in_sig=in_sig, out_sig=out_sig, per_item=per_item))
+    return _decorator(make, function, dict(interp=interp, in_sig=in_sig, out_sig=out_sig, per_item=per_item,
+                                           batched=batched))
 
 
 def _message_spec(decorator, fn, name):
