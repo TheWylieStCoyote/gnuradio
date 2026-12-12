@@ -699,6 +699,17 @@ def _split_signature(sig, what):
     return sig, None
 
 
+def _to_py_io_signature(sig):
+    """
+    The py_io_signature of an in_sig or out_sig that _split_signature
+    has been through: itself, or one port per entry of a sequence of
+    numpy types. Used for Python blocks and for Python hier blocks.
+    """
+    if type(sig) is py_io_signature:
+        return sig
+    return py_io_signature(len(sig), len(sig), sig)
+
+
 ########################################################################
 # Stream port objects: what is known about each stream port of a block
 ########################################################################
@@ -715,8 +726,19 @@ class PortTypeWarning(UserWarning):
 
     No warning for the same element type in another arrangement (an item
     of shape (4, 8) into a vector of 32) nor between int8 and uint8, the
-    two spellings of a byte. Connections that involve a C++ block or a
-    hier block are not checked: only the item size is known there.
+    two spellings of a byte. Connections that involve a C++ block, or a
+    hier block whose signature is a gr.io_signature, are not checked:
+    only the item size is known there. A Python hier block declared with
+    numpy types counts as a Python block, seen from outside and, for its
+    own ports, from inside.
+
+    Also issued inside a hier block declared with numpy types, when one
+    of its own ports is connected to a port of an inner block with items
+    of another size, as in ``self.connect(self, inner)`` with a float32
+    input and an inner block that takes complex64. That connection is
+    accepted when it is made and rejected only when the flowgraph is
+    started, with an error that names neither the hier block nor its
+    port.
     """
 
 
@@ -748,7 +770,7 @@ class stream_port(object):
 
     dtype: the numpy.dtype of one sample, e.g. dtype('complex64'). None
     if only the item size is known, which is the case for C++ blocks and
-    hier blocks.
+    for hier blocks whose signature is a gr.io_signature.
 
     shape: the shape of one item: () for a plain stream, (1024,) for a
     vector of 1024, (4, 8) for a two-dimensional item. None if dtype is.
@@ -861,6 +883,15 @@ def _port_names(block, direction):
     return names[0 if direction == 'input' else 1] or ()
 
 
+def _hier_port_types(block, direction):
+    # The py_io_signature of one side of a Python hier block that was
+    # declared with numpy types; None for anything else.
+    types = getattr(block, '_gr_port_types', None)
+    if type(types) is not tuple or len(types) != 2:
+        return None
+    return types[0 if direction == 'input' else 1]
+
+
 def _make_stream_ports(block, direction, only=None):
     """
     The declared ports of one side of block as a _stream_port_tuple; or,
@@ -879,11 +910,14 @@ def _make_stream_ports(block, direction, only=None):
                 '{} to {}'.format(min_streams, max_streams)))
         indices = (only,)
 
-    if indices and isinstance(block, gateway_block):
-        py_signature = block.in_sig() if direction == 'input' else block.out_sig()
-        types = py_signature.port_types(indices[-1] + 1)
-    else:
-        types = ()
+    types = ()
+    if indices:
+        if isinstance(block, gateway_block):
+            py_signature = block.in_sig() if direction == 'input' else block.out_sig()
+        else:
+            py_signature = _hier_port_types(block, direction)
+        if py_signature is not None:
+            types = py_signature.port_types(indices[-1] + 1)
     names = _port_names(block, direction)
     ports = [stream_port(block, direction, i,
                          names[i] if i < len(names) else None,
@@ -906,10 +940,13 @@ def stream_ports(block):
         outputs[0].vlen         # 1024, or None
 
     A Python block (gr.sync_block and the like) knows the numpy type of
-    its items, so dtype, shape and vlen are set. For a C++ block and for
-    a hier block only itemsize is known and dtype, shape and vlen are
-    None. Names are those of input_names() / output_names() of Python
-    blocks and Python hier blocks; None elsewhere.
+    its items, so dtype, shape and vlen are set, and so does a Python
+    hier block whose ports were declared with numpy types
+    (gr.hier_block2("name", in_sig=[numpy.complex64], ...)). For a C++
+    block and for a hier block whose signature is a gr.io_signature only
+    itemsize is known and dtype, shape and vlen are None. Names are
+    those of input_names() / output_names() of Python blocks and Python
+    hier blocks; None elsewhere.
 
     A block that takes a variable number of streams has, in addition to
     the ports listed, inputs.min_streams and inputs.max_streams (and the
@@ -2260,6 +2297,18 @@ def _missing_argument(cls, arg):
     given a default value because it follows the optional block name.
     """
     return "{0}.__init__() missing 1 required positional argument: '{1}'".format(cls.__name__, arg)
+
+
+def _missing_arguments(blk_class, names):
+    """The TypeError Python raises for missing required arguments."""
+    quoted = ["'{}'".format(n) for n in names]
+    if len(quoted) > 2:
+        listed = ', '.join(quoted[:-1]) + ', and ' + quoted[-1]
+    else:
+        listed = ' and '.join(quoted)
+    return TypeError("{}__init__() missing {} required positional argument{}: {}".format(
+        blk_class + '.' if sys.version_info >= (3, 10) else '', len(quoted),
+        's' if len(quoted) > 1 else '', listed))
 
 
 class gateway_block(object):

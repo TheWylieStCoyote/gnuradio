@@ -53,6 +53,7 @@ if(ENABLE_TESTING)
                             qa_exception_classes.py
                             qa_flowgraph.py
                             qa_function_blocks.py
+                            qa_hier_types.py
                             qa_logger.py
                             qa_logging_handler.py
                             qa_msg_block.py
