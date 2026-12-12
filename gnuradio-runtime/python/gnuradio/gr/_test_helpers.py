@@ -194,6 +194,21 @@ class array_sink(sync_block):
         return sorted(self._tags, key=lambda tag: tag.offset)
 
 
+class _message_feeder(basic_block):
+    """
+    Message-only block with one output port per name, which publishes
+    nothing. Connecting it to the input message ports of a block that has
+    no other connection makes that block part of the flowgraph, so that it
+    is started and handles the messages queued for it.
+    """
+
+    def __init__(self, ports):
+        basic_block.__init__(self, "message_feeder", None, None)
+        self.ports = list(ports)
+        for port in self.ports:
+            self.message_port_register_out(pmt.intern(port))
+
+
 class _message_collector(basic_block):
     """Message-only block that keeps what arrives on each of its ports."""
 
@@ -466,6 +481,14 @@ def run_block(block, data=None, *, in_types=None, out_types=None, outputs=None, 
         collector = _message_collector(_port_names(basic.message_ports_out()))
         for port in collector.messages:
             tb.msg_connect(block, port, collector, port)
+    feeder = None
+    if finish_by_message and not sinks and not (collector and collector.messages):
+        # Nothing else is connected to the block: without an edge it would
+        # not be part of the flowgraph, and would never be started.
+        feeder = _message_feeder(port for port in msg_inputs if not basic.message_port_is_hier_in(pmt.intern(port)))
+        for port in feeder.ports:
+            tb.msg_connect(feeder, port, block, port)
+        feeder.to_basic_block()._post(pmt.intern("system"), pmt.cons(pmt.intern("done"), pmt.from_long(1)))
     for port, to_port in to_send.items():
         for message in to_port:
             basic._post(pmt.intern(port), _as_pmt(message))

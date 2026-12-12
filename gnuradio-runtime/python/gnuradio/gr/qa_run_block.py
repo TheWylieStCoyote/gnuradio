@@ -192,6 +192,19 @@ class message_to_stream(gr.sync_block):
         return n
 
 
+class recorder(gr.basic_block):
+    """Message-only block with an input port and nothing else."""
+
+    def __init__(self):
+        gr.basic_block.__init__(self, "recorder", None, None)
+        self.received = []
+        self.message_port_register_in(pmt.intern("in"))
+        self.set_msg_handler(pmt.intern("in"), self.handle)
+
+    def handle(self, msg):
+        self.received.append(pmt.to_python(msg))
+
+
 class silent(gr.basic_block):
     """Message only, no input: nothing can end it."""
 
@@ -461,6 +474,21 @@ class test_run_block(gr_unittest.TestCase):
     def test_041_message_only_block_nothing_sent(self):
         self.assertEqual(gr_unittest.run_block(doubler(), messages=True).messages, {"out": [], "copy": []})
         self.assertIsNone(gr_unittest.run_block(doubler()))
+
+    def test_046_message_sink(self):
+        # No stream ports and no output message port: nothing to connect
+        # the block to, but it is run and handles what it was sent.
+        for _ in range(20):
+            blk = recorder()
+            result = gr_unittest.run_block(blk, messages={"in": list(range(30))})
+            self.assertEqual(blk.received, list(range(30)))
+            self.assertEqual(result, gr_unittest.block_result(None, None, {}))
+        blk = recorder()
+        self.assertEqual(gr_unittest.run_block(blk, messages=True).messages, {})
+        self.assertEqual(blk.received, [])
+        # ... and it can be run again
+        gr_unittest.run_block(blk, messages={"in": ["again"]})
+        self.assertEqual(blk.received, ["again"])
 
     def test_042_messages_are_handled_before_work(self):
         out = gr_unittest.run_block(scale(1.0), np.ones(5000), messages={"factor": [2.0, 3.0]})
