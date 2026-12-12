@@ -122,9 +122,11 @@ class test_exception_classes(gr_unittest.TestCase):
     def test_002_names_do_not_shadow_builtins(self):
         for name in NEW_CLASSES:
             self.assertFalse(hasattr(builtins, name), name)
-        # Nothing else that looks like an exception class was added to gr.
+        # Nothing else that looks like an exception class was added to gr,
+        # apart from the error of the typed message ports (a TypeError,
+        # tested in qa_msg_handler_types).
         errors = sorted(name for name in dir(gr) if name.endswith("Error"))
-        self.assertEqual(errors, sorted(NEW_CLASSES))
+        self.assertEqual(errors, sorted(list(NEW_CLASSES) + ["MessageTypeError"]))
 
     def test_003_python_exception_module_unchanged(self):
         from gnuradio.gr import exceptions
