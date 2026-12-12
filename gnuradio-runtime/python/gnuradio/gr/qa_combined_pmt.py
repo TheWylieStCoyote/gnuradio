@@ -12,8 +12,8 @@
 The additions to blocks written in Python, used together: gr.msg_handler,
 gr.pdu_handler, msg_outputs and publish(), tags() and add_tag(), with gr.msg_block, gr.ports,
 default block names, gr.BlockDefinitionWarning, raise_block_errors, gr.chain
-and lists in connect(); and with per_item, named ports, gr.message_function
-and gr_unittest.run_block.
+and lists in connect(); and with per_item, named ports, gr.message_function,
+gr_unittest.run_block, gr.tagged_stream_block and >>.
 """
 
 import faulthandler
@@ -274,6 +274,62 @@ class general(gr.basic_block):
 OFFSETS = (0, 1, 96, 97, 500, 1234, 2998, 2999)
 EXPECTED = [(offset, float(offset)) for offset in OFFSETS]
 SEEN = [(offset, offset, float(offset)) for offset in OFFSETS]
+
+
+########################################################################
+# Tagged stream (packet) blocks
+########################################################################
+U8 = np.uint8
+
+
+class packet_scale(gr.tagged_stream_block):
+    """
+    Multiplies every packet by a gain that is set by message, reports the
+    length of each packet, notes the tags of the packet and tags its last
+    item.
+    """
+    msg_outputs = ["report"]
+
+    def __init__(self, length_tag_key="packet_len"):
+        super().__init__(in_sig=[U8], out_sig=[U8], length_tag_key=length_tag_key)
+        self.gain = 1
+        self.seen = []
+
+    @gr.msg_handler("gain", convert=True)
+    def set_gain(self, gain):
+        self.gain = gain
+
+    def work(self, input_items, output_items):
+        packet = input_items[0]
+        self.seen.append([(tag.index, tag.offset, tag.key, tag.value) for tag in self.tags()])
+        self.marks = [(tag.index, tag.value) for tag in self.tags(0, key="mark")]
+        self.lengths = self.tags(0, key="packet_len")
+        output_items[0][:len(packet)] = self.gain * packet
+        self.add_tag(0, len(packet) - 1, "last", len(packet))
+        self.publish("report", len(packet))
+        return len(packet)
+
+
+class named_packets(gr.tagged_stream_block):
+    """Named ports: the tags of the packet are found by port number."""
+
+    def __init__(self):
+        super().__init__(in_sig={"pkt": U8}, out_sig={"out": U8}, length_tag_key="packet_len")
+        self.seen = []
+
+    def work(self, input_items, output_items):
+        n = len(input_items.pkt)
+        self.seen.append([(tag.index, tag.key) for tag in self.tags(0)])
+        output_items.out[:n] = input_items.pkt
+        self.add_tag(0, 0, "first", True)
+        return n
+
+
+PACKET_TAGS = [(0, "packet_len", 2), (1, "mark", 7), (2, "packet_len", 3), (4, "mark", 9)]
+
+
+def plain(tags):
+    return [(tag.offset, pmt.to_python(tag.key), pmt.to_python(tag.value)) for tag in tags]
 
 
 class test_combined_pmt(gr_unittest.TestCase):
@@ -849,6 +905,99 @@ class test_combined_pmt(gr_unittest.TestCase):
         # The error stops the flowgraph, which may be before the block
         # downstream has handled the message that got through.
         self.assertIn(kept.values, ([], [2]))
+
+    # ------------------------------------------------------------------
+    # Tagged stream blocks
+    # ------------------------------------------------------------------
+    def test_070_tags_of_the_packet(self):
+        blk = packet_scale()
+        result = gr_unittest.run_block(blk, np.arange(1, 6, dtype=U8), in_tags=PACKET_TAGS, tags=True,
+                                       messages=True)
+        self.assertEqual(result.data.tolist(), [1, 2, 3, 4, 5])
+        # index counts from the first item of the packet, offset from the start of the stream
+        # and the length tags are left out, as by get_tags_in_window() of the block
+        self.assertEqual(blk.seen, [[(1, 1, "mark", 7)], [(2, 4, "mark", 9)]])
+        self.assertEqual(blk.marks, [(2, 9)])
+        self.assertEqual(blk.lengths, [])
+        # add_tag() counts from the first item of the output packet
+        self.assertEqual(plain(result.tags), [(0, "packet_len", 2), (1, "last", 2),
+                                              (2, "packet_len", 3), (4, "last", 3)])
+        self.assertEqual([pmt.to_python(msg) for msg in result.messages["report"]], [2, 3])
+
+    def test_071_only_while_work_runs(self):
+        blk = packet_scale()
+        with self.assertRaisesRegex(RuntimeError, "only while work"):
+            blk.tags()
+        gr_unittest.run_block(blk, np.arange(2, dtype=U8), in_tags=[(0, "packet_len", 2)])
+        with self.assertRaisesRegex(RuntimeError, "only while work"):
+            blk.add_tag(0, 0, "late", 1)
+
+    def test_072_msg_handler_and_msg_outputs(self):
+        blk = packet_scale()
+        self.assertEqual(ports_in(blk), ["gain"])
+        self.assertEqual(pmt.to_python(blk.message_ports_out()), ["report"])
+        # The handler runs before the block is given items.
+        result = gr_unittest.run_block(blk, np.arange(1, 4, dtype=U8), in_tags=[(0, "packet_len", 3)],
+                                       messages={"gain": [3]})
+        self.assertEqual(blk.gain, 3)
+        self.assertEqual([pmt.to_python(msg) for msg in result.messages["report"]], [3])
+        self.assertIn(result.data.tolist(), ([3, 6, 9], [1, 2, 3]))
+
+    def test_073_named_ports(self):
+        blk = named_packets()
+        result = gr_unittest.run_block(blk, np.arange(1, 6, dtype=U8), in_tags=PACKET_TAGS, tags=True)
+        self.assertEqual(result.data.tolist(), [1, 2, 3, 4, 5])
+        self.assertEqual(blk.seen, [[(1, "mark")], [(2, "mark")]])
+        self.assertEqual(plain(result.tags), [(0, "first", True), (0, "packet_len", 2),
+                                              (2, "first", True), (2, "packet_len", 3)])
+
+    def test_074_no_length_tag_key(self):
+        # Without a key the block is a general block; tags() gives those of all the items.
+        class every(gr.tagged_stream_block):
+            def __init__(self):
+                super().__init__(in_sig=[U8], out_sig=[U8], length_tag_key="")
+                self.seen = []
+
+            def work(self, input_items, output_items):
+                n = min(len(input_items[0]), len(output_items[0]))
+                self.seen.extend((tag.offset, tag.key) for tag in self.tags())
+                output_items[0][:n] = input_items[0][:n]
+                self.consume_each(n)
+                return n
+
+        blk = every()
+        out = gr_unittest.run_block(blk, np.arange(5, dtype=U8), in_tags=[(1, "a", 1), (4, "b", 2)])
+        self.assertEqual(out.tolist(), [0, 1, 2, 3, 4])
+        # A tag is given again if its item was not consumed.
+        self.assertEqual(sorted(set(blk.seen)), [(1, "a"), (4, "b")])
+
+    def test_075_error_with_raise_block_errors(self):
+        class failing(packet_scale):
+            def work(self, input_items, output_items):
+                self.tags()
+                raise ValueError("bad packet")
+
+        blk = failing()
+        src = gr_unittest.array_source(np.arange(3, dtype=U8), tags=[(0, "packet_len", 3)])
+        snk = gr_unittest.array_sink(U8)
+        tb = gr.top_block(raise_block_errors=True)
+        tb.connect(src >> blk >> snk)
+        with self.assertRaisesRegex(ValueError, "bad packet") as caught:
+            tb.run()
+        self.assertIs(caught.exception.block, blk)
+        with self.assertRaisesRegex(RuntimeError, "only while work"):
+            blk.tags()
+
+    def test_076_chain_with_message_ports(self):
+        blk, kept = packet_scale(), keeper()
+        src = gr_unittest.array_source(np.arange(1, 5, dtype=U8), tags=[(0, "packet_len", 4)])
+        snk = gr_unittest.array_sink(U8)
+        tb = gr.top_block()
+        tb.connect(src >> blk[0] >> snk)
+        tb.msg_connect(blk, "report", kept, "in")
+        tb.run()
+        self.assertEqual(snk.data().tolist(), [1, 2, 3, 4])
+        self.assertTrue(wait_until(lambda: kept.values == [4]))
 
     # ------------------------------------------------------------------
     # The namespace

@@ -4323,6 +4323,11 @@ class tagged_stream_block(gateway_block, metaclass=_tagged_stream_block_meta):
     set_tag_propagation_policy(gr.TPP_DONT) and use get_tags_in_window()
     and add_item_tag() in work().
 
+    In work(), self.tags(port) gives the tags of the input packet, also
+    without the length tags, each with the index of its item in the
+    packet, and self.add_tag(port, index, key, value) puts a tag on item
+    index of the output packet.
+
     Packet size: a packet has to fit into the buffers. An input packet
     can be at most one item shorter than the buffer of the block upstream
     and an output packet at most half of this block's output buffer. The
@@ -4487,6 +4492,21 @@ class tagged_stream_block(gateway_block, metaclass=_tagged_stream_block_meta):
             tags = self.gateway.get_tags_in_window(which_input, rel_start, rel_end, key)
         return self._without_length_tags(tags)
 
+    def tags(self, port=0, key=None):
+        """
+        The stream tags on the packet that work() was called with on
+        input port, without the length tags: a list of gr.WorkTag, sorted
+        by offset. See gateway_block.tags(); index counts from the first
+        item of the packet, so input_items[port][tag.index] is the tagged
+        item.
+
+            def work(self, input_items, output_items):
+                for tag in self.tags(0):
+                    tag.index, tag.key, tag.value
+        """
+        length_key = self._length_tag_key
+        return [tag for tag in gateway_block.tags(self, port, key) if not pmt.eq(tag.pmt_key, length_key)]
+
     ####################################################################
     # Not to override
     ####################################################################
@@ -4545,6 +4565,14 @@ class tagged_stream_block(gateway_block, metaclass=_tagged_stream_block_meta):
                 oo = named[1](oo)
         return ii, oo
 
+    def _work_on(self, ii, oo):
+        """Call work(); tags() and add_tag() count from the first item of the packet."""
+        self._work_items = (ii, oo)
+        try:
+            return self.work(ii, oo)
+        finally:
+            self._work_items = None
+
     def _packet_work(self, noutput_items, ninput_items, input_items, output_items):
         gw = self.gateway
         ninputs = len(input_items)
@@ -4563,7 +4591,7 @@ class tagged_stream_block(gateway_block, metaclass=_tagged_stream_block_meta):
             oo = [pointer_to_ndarray(get_pointer(output_items[i], None), out_types[i], noutput_items)
                   for i in range(noutputs)]
             ii, oo = self._named_packet_items(ii, oo)
-            r = self.work(ii, oo)
+            r = self._work_on(ii, oo)
             if type(r) is not int:
                 _check_work_result(self, "work", r)
             return r
@@ -4620,7 +4648,7 @@ class tagged_stream_block(gateway_block, metaclass=_tagged_stream_block_meta):
               for i in range(noutputs)]
         ii, oo = self._named_packet_items(ii, oo)
 
-        n_produced = self.work(ii, oo)
+        n_produced = self._work_on(ii, oo)
 
         if n_produced is None:
             raise TypeError(
