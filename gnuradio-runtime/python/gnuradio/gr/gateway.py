@@ -1209,7 +1209,8 @@ def _block_signatures(blk, name, in_sig, out_sig, method='work'):
     Give the io signatures to make blk with: those passed to __init__,
     or those of a work method (general_work in a basic_block) decorated
     with gr.ports. A signature that is left out of a block with a
-    classic work means "no ports", as None does.
+    classic work means "no ports", as None does; leaving out both is a
+    TypeError if the class defines that work, and "no ports" if not.
     """
     info = getattr(getattr(type(blk), method), '__gr_ports__', None)
     if method == 'work':
@@ -1220,6 +1221,12 @@ def _block_signatures(blk, name, in_sig, out_sig, method='work'):
         raise TypeError("{} '{}': the general_work decorated with gr.ports must be a function named "
                         "general_work, not {}()".format(type(blk).__name__, name, info._fn.__qualname__))
     if info is None:
+        if in_sig is _UNSET and out_sig is _UNSET and getattr(type(blk), method) is not getattr(gateway_block, method):
+            # The class has its own classic work: leaving out both signatures is
+            # a forgotten argument or a forgotten decorator, not "no ports".
+            raise TypeError("{0} '{1}': in_sig and out_sig are missing, and {2}() is not decorated with "
+                            "gr.ports. Pass in_sig and out_sig (None for no ports), or decorate {2}() "
+                            "with @gr.ports".format(type(blk).__name__, name, method))
         return (None if in_sig is _UNSET else in_sig,
                 None if out_sig is _UNSET else out_sig)
 

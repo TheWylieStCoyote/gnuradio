@@ -830,12 +830,41 @@ class test_ports(gr_unittest.TestCase):
         blk = to_complex()
         self.assertEqual(tuple(blk.out_sig()), (np.dtype(C64),))
         self.assertEqual(blk.output_signature().sizeof_stream_item(0), 8)
-        # A classic work in the subclass: signatures that are left out mean
-        # "no ports" again.
-        blk = classic_child()
-        self.assertEqual((tuple(blk.in_sig()), tuple(blk.out_sig())), ((), ()))
+        # A classic work in the subclass: leaving out both signatures is an
+        # error, since nothing says what the ports are any more ...
+        with self.assertRaisesWith(TypeError, "classic_child 'double'", 'in_sig and out_sig are missing',
+                                   'work() is not decorated', '@gr.ports'):
+            classic_child()
+        # ... and "no ports" has to be said, for one signature or for both.
+        for blk in (classic_child(None, None), classic_child(in_sig=None), classic_child(out_sig=None)):
+            self.assertEqual((tuple(blk.in_sig()), tuple(blk.out_sig())), ((), ()))
         blk = classic_child([F32], [np.float64])
         self.assertEqual(tuple(blk.out_sig()), (np.dtype(np.float64),))
+
+    def test_094_omitted_signatures_need_a_decorator(self):
+        # A forgotten decorator (or forgotten signatures) is an error, not a
+        # block without ports. A class without its own work keeps "no ports".
+        class forgot(gr.sync_block):
+            def work(self, input_items, output_items):
+                return 0
+
+        class forgot_general(gr.basic_block):
+            def general_work(self, input_items, output_items):
+                return 0
+
+        with self.assertRaisesWith(TypeError, "forgot 'forgot'", 'in_sig and out_sig are missing', 'work()'):
+            forgot()
+        with self.assertRaisesWith(TypeError, "forgot 'named'", 'work()'):
+            forgot("named")
+        with self.assertRaisesWith(TypeError, "forgot_general 'forgot_general'", 'general_work()'):
+            forgot_general()
+        self.assertEqual(tuple(forgot(in_sig=[F32]).in_sig()), (np.dtype(F32),))
+        self.assertEqual(tuple(forgot("named", None, None).in_sig()), ())
+        self.assertEqual(tuple(forgot_general(out_sig=[F32]).out_sig()), (np.dtype(F32),))
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", gr.BlockDefinitionWarning)
+            self.assertEqual(tuple(gr.sync_block().in_sig()), ())
+            self.assertEqual(tuple(gr.basic_block().in_sig()), ())
 
     def test_048_name_and_signatures_omitted(self):
         # The class gives the name, work gives the ports.
