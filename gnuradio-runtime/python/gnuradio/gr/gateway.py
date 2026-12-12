@@ -14,6 +14,7 @@ import ctypes
 import pmt
 
 from . import gr_python as gr
+from . import _msg_types
 from .gr_python import io_signature  # , io_signaturev
 from .gr_python import block_gateway
 
@@ -97,7 +98,17 @@ class py_io_signature(object):
 ########################################################################
 
 
-def msg_handler(port, *, convert=False):
+class _by_annotation(object):
+    """ The default of convert in msg_handler() """
+
+    def __repr__(self):
+        return "<by the annotation>"
+
+
+_BY_ANNOTATION = _by_annotation()
+
+
+def msg_handler(port, *, convert=_BY_ANNOTATION):
     """
     Make a method of a Python block the handler of an input message port.
 
@@ -125,15 +136,63 @@ def msg_handler(port, *, convert=False):
     port (str): name of the input message port. It is the only positional
     argument; the options are keyword-only.
 
-    convert (bool): False, the default, gives the method the message as it
-    arrives, a PMT. With True the method gets a Python value, what
+    convert (bool): False gives the method the message as it arrives, a
+    PMT. With True the method gets a Python value, what
     ``pmt.to_python()`` makes of the message:
 
         @gr.msg_handler("freq", convert=True)
         def set_freq(self, freq):       # a float, not a PMT
             self.freq = freq
 
+    Left out, the annotation of the parameter decides: a method whose
+    message parameter has none, or pmt.pmt_base, gets the PMT, as with
+    False. Any other annotation is the type of the port, see below.
+
     See ``gr.pdu_handler()`` for a handler of PDUs.
+
+    The type of the port:
+
+        @gr.msg_handler("freq")
+        def set_freq(self, freq: float):
+            self.freq = freq
+
+    The annotation of the parameter that takes the message declares what
+    the port accepts. Each message is converted to a Python value and
+    checked. One of another type raises a gr.MessageTypeError, a TypeError,
+    and the method is not called:
+
+        tuner(3): message port 'freq', handler set_freq: expected float,
+        received str ('fast')
+
+    - The types: float, int, complex, bool, str, bytes, None, dict, list
+      and tuple, also with parameters (typing.List[float], typing.Dict[str,
+      float]), numpy scalar types, arrays (numpy.ndarray,
+      numpy.typing.NDArray[numpy.float32], gr.Array[numpy.float32]), PDUs
+      (gr.PDU[numpy.uint8], which gives the method a gr.PDU), and
+      typing.Union, typing.Optional and typing.Literal of these.
+    - An int is accepted for a float and for a complex, a float for a
+      complex; a bool is not accepted for an int. The value is handed over
+      as it is, an int stays an int. A method annotated with a numpy scalar
+      type (numpy.float32) gets its value as that type, and one annotated
+      with bytes gets the bytes of a u8vector.
+    - typing.Any (or object) converts and checks nothing: the same as
+      convert=True without annotation. pmt.pmt_base converts nothing.
+    - With convert=True the annotation is used in the same way; an
+      annotation of pmt.pmt_base is then a TypeError. With convert=False
+      the annotation is ignored: the method gets the PMT and the type of
+      the port is unknown.
+    - The type belongs to the port, as declared where the port is named:
+      stacked decorators give all their ports the type of the one
+      parameter, and an override that is not decorated keeps the type of
+      the method it overrides, whatever its own annotations.
+    - An annotation that is no such type raises a TypeError when the class
+      is defined. One written as a str, as all are under ``from __future__
+      import annotations``, is looked up when a block is constructed, in
+      the module of the method and in the class; one that can't be found
+      there (a class defined inside of a function) is a TypeError then.
+    - Only messages that arrive at the port are checked, not direct calls
+      of the method.
+    - The check costs a fraction of what the conversion costs.
 
     - Stack the decorator to have one method handle several ports.
     - Handlers are inherited. A subclass that overrides a handler without
@@ -171,6 +230,8 @@ def msg_handler(port, *, convert=False):
     out: write @gr.msg_handler("in")), if convert is not a bool or if what
     is decorated is no function, and ValueError if the name is empty.
     """
+    if convert is _BY_ANNOTATION:
+        return _msg_handler_decorator("msg_handler", port, _BY_ANNOTATION)
     if not isinstance(convert, bool):
         # checked after the port, to keep the errors for a wrong port
         _check_msg_port("msg_handler", port)
@@ -214,6 +275,20 @@ def pdu_handler(port):
     called with different arguments: that raises a ValueError when the class
     is defined.
 
+    Annotations of the two parameters declare what the PDUs are:
+
+        @gr.pdu_handler("pdus")
+        def handle(self, meta: dict, data: gr.Array[np.uint8]):
+            ...
+
+    The port then has the type gr.PDU[numpy.uint8, dict], and a PDU with
+    other data raises a gr.MessageTypeError, a TypeError, that names the
+    block, the port, the handler, the type expected and what arrived. The
+    annotation of data is an array type (numpy.ndarray,
+    numpy.typing.NDArray[...], gr.Array[...]), that of meta a dict type;
+    either may be left out. Without annotations the port has the type
+    gr.PDU. All that ``gr.msg_handler()`` says about annotations holds.
+
     Raises TypeError if port is not a str (as when the parentheses are left
     out: write @gr.pdu_handler("pdus")) or if what is decorated is no
     function, and ValueError if the name is empty.
@@ -225,6 +300,8 @@ def pdu_handler(port):
 # port in the __gr_msg_convert__ of the function, for the ports that have one.
 _CONVERT_PYTHON = 'python'
 _CONVERT_PDU = 'pdu'
+# as _CONVERT_PYTHON, asked for by an annotation and not with convert=True
+_CONVERT_TYPED = 'typed'
 
 
 def _check_msg_port(decorator, port):
@@ -240,7 +317,7 @@ def _check_msg_port(decorator, port):
         raise ValueError("%s: the name of the port is empty" % decorator)
 
 
-def _msg_handler_decorator(decorator, port, mode):
+def _msg_handler_decorator(decorator, port, decorator_mode):
     _check_msg_port(decorator, port)
 
     def decorate(function):
@@ -251,11 +328,23 @@ def _msg_handler_decorator(decorator, port, mode):
         modes = getattr(function, '__gr_msg_convert__', {})
         name = getattr(function, '__name__', repr(function))
         for other in ports:
-            if (modes.get(other) == _CONVERT_PDU) != (mode == _CONVERT_PDU):
+            if (modes.get(other) == _CONVERT_PDU) != (decorator_mode == _CONVERT_PDU):
                 raise ValueError(
                     "%s: a method can't be both a msg_handler and a pdu_handler (ports %r and "
                     "%r), as the two are called with different arguments" % (name, other, port))
-        if port in ports and modes.get(port) != mode:
+        mode = decorator_mode
+        if mode is _BY_ANNOTATION:
+            # the PMT for a method that does not say what it wants
+            mode = _CONVERT_TYPED
+            if all(annotation is _msg_types.EMPTY or annotation is pmt.pmt_base
+                   for annotation in _msg_types.annotations(function)):
+                mode = None
+        if mode is not None and not any(isinstance(annotation, str) for annotation in
+                                        _msg_types.annotations(function, 2 if mode == _CONVERT_PDU else 1)):
+            # a wrong annotation is reported now; one that is a str can't
+            # be looked up before the class and its module are complete
+            _handler_types(function, mode)
+        if port in ports and (modes.get(port) is None) != (mode is None):
             raise ValueError(
                 "%s: the message port %r is named both with and without convert=True" %
                 (name, port))
@@ -276,6 +365,14 @@ def _msg_handler_declarations(cls):
     msg_handler and pdu_handler: a list of (name of the port, name of the
     method, how the message is converted).
     """
+    return [declaration[:3] for declaration in _msg_handler_table(cls)]
+
+
+def _msg_handler_table(cls):
+    """
+    As _msg_handler_declarations(), with a fourth item: the function that
+    names the port, which is the one whose annotations count.
+    """
     handlers = {}   # port -> (method, class that declares it, conversion)
     decided = set()  # methods of which a more derived class has declared the ports
     for klass in cls.__mro__:
@@ -295,12 +392,12 @@ def _msg_handler_declarations(cls):
             for port in ports:
                 other = handlers.get(port)
                 if other is None:
-                    handlers[port] = (name, klass, modes.get(port))
+                    handlers[port] = (name, klass, modes.get(port), attr)
                 elif other[1] is klass and other[0] != name:
                     raise ValueError(
                         "%s: the message port %r has two handlers, %s and %s" %
                         (klass.__name__, port, other[0], name))
-    return [(port, name, mode) for port, (name, _, mode) in handlers.items()]
+    return [(port, name, mode, function) for port, (name, _, mode, function) in handlers.items()]
 
 
 def _declared_msg_handlers(cls):
@@ -312,17 +409,70 @@ def _declared_msg_handlers(cls):
     return [(port, name) for port, name, _ in _msg_handler_declarations(cls)]
 
 
-def _converting_handler(block, port, name, mode):
+def _handler_types(function, mode, cls=None):
+    """
+    What the annotations of a handler say, for a port named with mode: a
+    pair of the spec of _msg_types to check the messages with, None if
+    there is nothing to check, and the spec of the port, None if its type
+    is unknown. The first is raw for a handler that is to get the PMT.
+    Raises TypeError for annotations that are no message types.
+    """
+    name = getattr(function, '__qualname__', None) or getattr(function, '__name__', repr(function))
+    if mode == _CONVERT_PDU:
+        meta, data = _msg_types.handler_spec(function, cls, 2)
+        for what, spec, kinds in (("data", data, _msg_types.ARRAY_SPECS), ("metadata", meta, _msg_types.DICT_SPECS)):
+            if spec is not None and not (isinstance(spec, kinds) or (spec.unknown and not spec.raw)):
+                raise TypeError("%s: the %s of a PDU is %s, which %s is not" % (
+                    name, what, "a numpy array (annotate it with numpy.ndarray, numpy.typing.NDArray[dtype] "
+                    "or gr.Array[dtype])" if what == "data" else "a dict", spec.text))
+        if (meta is None or meta.unknown) and (data is None or data.unknown):
+            return None, _msg_types.compile_type(_msg_types.PDU)
+        spec = _msg_types.compile_type(_msg_types.PDU[
+            _msg_types.typing.Any if data is None or data.unknown else data.dtype,
+            _msg_types.typing.Any if meta is None else meta.declared])
+        return spec, spec
+    spec, = _msg_types.handler_spec(function, cls)
+    if spec is None:
+        return None, None
+    if spec.raw:
+        if mode == _CONVERT_PYTHON:
+            raise TypeError("%s: convert=True gives the method a Python value, and its annotation says "
+                            "that it takes a PMT" % name)
+        return spec, None
+    if spec.unknown:
+        return None, None
+    return spec, spec
+
+
+def _converting_handler(block, port, name, mode, spec=None):
     """
     The function that C++ calls with a message for a port whose handler
     wants Python values: it converts the message and calls the method called
     name of block. The method is looked up for every message, as C++ does
-    for a handler that gets the PMT.
+    for a handler that gets the PMT. With a spec of _msg_types, the message
+    is also checked against that type.
     """
     def error_prefix():
         return "%s: message port %r, handler %s: " % (block.gateway.identifier(), port, name)
 
-    if mode == _CONVERT_PDU:
+    if spec is not None:
+        from_pmt = spec.from_pmt
+        type_error = _msg_types.MessageTypeError
+        unpack = mode == _CONVERT_PDU
+        what = "PDU can't be converted to Python values" if unpack else \
+            "message can't be converted to a Python value"
+
+        def handler(msg):
+            try:
+                value = from_pmt(msg)
+            except type_error as error:
+                raise error.with_context(error_prefix()) from None
+            except ValueError as error:
+                raise ValueError("%sthe %s: %s" % (error_prefix(), what, error)) from error
+            if unpack:
+                return getattr(block, name)(value[0], value[1])
+            return getattr(block, name)(value)
+    elif mode == _CONVERT_PDU:
         split_pdu = pmt.split_pdu
 
         def handler(msg):
@@ -438,8 +588,16 @@ class gateway_block(object):
 
         # The handlers declared with @msg_handler and @pdu_handler. C++ looks
         # the handler up by name on this object, as for set_msg_handler().
-        for port, name, mode in _msg_handler_declarations(type(self)):
+        for port, name, mode, function in _msg_handler_table(type(self)):
             port_id = pmt.intern(port)
+            spec = None
+            if mode is not None:
+                # what the annotations of the handler say of the messages
+                spec, port_type = _handler_types(function, mode, type(self))
+                if spec is not None and spec.raw:
+                    mode = spec = None
+                if port_type is not None:
+                    _msg_types.set_port_type(self, 'input', port, port_type)
             self.gateway.message_port_register_in(port_id)
             if mode is None:
                 self.gateway.set_msg_handler_pybind(port_id, name)
@@ -448,7 +606,7 @@ class gateway_block(object):
                 # What C++ calls is a function that converts the message and
                 # calls the method. It is an attribute of this object under
                 # a name no method can have.
-                handler = _converting_handler(self, port, name, mode)
+                handler = _converting_handler(self, port, name, mode, spec)
                 setattr(self, handler.__name__, handler)
                 self.gateway.set_msg_handler_pybind(port_id, handler.__name__)
                 self.msg_handlers[port_id] = handler
