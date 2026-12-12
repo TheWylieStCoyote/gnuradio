@@ -1495,15 +1495,23 @@ class _ports_info(object):
 
     per_item (bool): True if the function is called once per item
     (``@gr.ports(per_item=True)``), False if it gets the whole batch.
-    """
-    __slots__ = ('_fn', '_spec', '_per_item')
 
-    def __init__(self, fn, spec=None, per_item=False):
+    window, hop (int or None), skip_startup (bool): the arguments of
+    ``@gr.ports(window=64, hop=16)``; window and hop are None without
+    a window.
+    """
+    __slots__ = ('_fn', '_spec', '_per_item', '_window')
+
+    def __init__(self, fn, spec=None, per_item=False, window=None):
         self._fn = fn
         self._spec = spec
         self._per_item = per_item
+        # None, or (window, hop, skip_startup)
+        self._window = window
         if per_item and spec is not None:
             _check_per_item(fn, spec)
+        if window is not None and spec is not None:
+            _check_window(fn, spec)
 
     def _resolve(self):
         # Only does work when an annotation was a string that could not
@@ -1516,6 +1524,8 @@ class _ports_info(object):
                     self._fn.__qualname__, e)) from None
             if self._per_item:
                 _check_per_item(self._fn, spec)
+            if self._window is not None:
+                _check_window(self._fn, spec)
             self._spec = spec
         return self._spec
 
@@ -1526,6 +1536,9 @@ class _ports_info(object):
     out_names = property(lambda self: self._resolve().out_names)
     in_place = property(lambda self: self._resolve().in_place)
     per_item = property(lambda self: self._per_item)
+    window = property(lambda self: None if self._window is None else self._window[0])
+    hop = property(lambda self: None if self._window is None else self._window[1])
+    skip_startup = property(lambda self: self._window is not None and self._window[2])
 
     def __repr__(self):
         if self._spec is None:
@@ -1534,10 +1547,12 @@ class _ports_info(object):
             outputs = ', '.join('{}: {}'.format(n, t) for n, t in zip(self.out_names, self.out_types))
         else:
             outputs = ', '.join(str(t) for t in self.out_types)
-        return '<gr.ports of {}: in ({}) out ({}){}>'.format(
+        return '<gr.ports of {}: in ({}) out ({}){}{}>'.format(
             self._fn.__qualname__,
             ', '.join('{}: {}'.format(n, t) for n, t in zip(self.in_names, self.in_types)),
-            outputs, ' in place' if self.in_place else ' per item' if self._per_item else '')
+            outputs, ' in place' if self.in_place else ' per item' if self._per_item else '',
+            '' if self._window is None else ' window {} hop {}{}'.format(
+                self._window[0], self._window[1], ' skip startup' if self._window[2] else ''))
 
 
 def _eval_str_signature(fn):
@@ -1951,6 +1966,7 @@ def _per_item_store(blk, spec, outs, index, result):
 def _per_item_work(fn, info):
     """The classic (input_items, output_items) method that calls fn once per item."""
     ndarray = numpy.ndarray
+    windowed = info._window is not None
 
     @functools.wraps(fn)
     def work(self, input_items, output_items):
@@ -1965,17 +1981,23 @@ def _per_item_work(fn, info):
         if len(output_items) != nout:
             raise ValueError("{}: work() got {} output buffers for its {} output ports".format(
                 _block_desc(self), len(output_items), nout))
-        if self.history() != 1:
-            raise ValueError("{}: gr.ports(per_item=True) does not support a block with history ({}); "
-                             "{}".format(_block_desc(self), self.history(), _PER_ITEM_BATCHED))
         interp, decim = self._interp, self._decim
-        calls = len(output_items[0]) // interp if nout else len(input_items[0]) // decim
-        # One row per call: an item, or the decim items of a decimator,
-        # or the interp items an interpolator returns.
-        if decim == 1:
-            ins = [x[:calls] for x in input_items]
+        if windowed:
+            # One row per call: a frame of window items
+            ins = _window_frames(self, input_items)
+            if ins is None:
+                return 0
         else:
-            ins = [x[:calls * decim].reshape((calls, decim) + x.shape[1:]) for x in input_items]
+            if self.history() != 1:
+                raise ValueError("{}: gr.ports(per_item=True) does not support a block with history ({}); "
+                                 "{}".format(_block_desc(self), self.history(), _PER_ITEM_BATCHED))
+            calls = len(output_items[0]) // interp if nout else len(input_items[0]) // decim
+            # One row per call: an item, or the decim items of a decimator,
+            # or the interp items an interpolator returns.
+            if decim == 1:
+                ins = [x[:calls] for x in input_items]
+            else:
+                ins = [x[:calls * decim].reshape((calls, decim) + x.shape[1:]) for x in input_items]
         if interp == 1:
             outs = output_items
         else:
@@ -2024,11 +2046,134 @@ def _per_item_work(fn, info):
     return work
 
 
-def _ports_work(fn, per_item=False):
+_WINDOW_PLAIN = "leave window out and call self.set_history() in __init__"
+
+
+def _check_window(fn, spec):
+    """Refuse what gr.ports(window=...) cannot hand frames to."""
+    name = fn.__qualname__
+    if spec.general:
+        raise TypeError("gr.ports: {}(): window= is not available for general_work, which does its own "
+                        "arithmetic of what it needs and consumes; put it on work of a "
+                        "gr.decim_block".format(name))
+    if spec.in_place:
+        raise TypeError("gr.ports: {}(): window= needs the returning form, but {}() has keyword-only "
+                        "parameters ({}), which are output buffers to fill. Return one item per frame "
+                        "(declare the outputs as the return annotation instead), or {}".format(
+                            name, fn.__name__, ', '.join("'{}'".format(n) for n in spec.out_names),
+                            _WINDOW_PLAIN))
+    if not spec.in_names:
+        raise TypeError("gr.ports: {}(): window= needs at least one input port, since it says how the "
+                        "input items are handed to {}()".format(name, fn.__name__))
+
+
+def _window_size(which, value):
+    """Validate window or hop of gr.ports and return it as an int."""
+    if isinstance(value, (bool, numpy.bool_)) or not isinstance(value, (int, numpy.integer)):
+        raise TypeError("gr.ports: {} must be an integer of at least 1, not {!r}".format(which, value))
+    if value < 1:
+        raise ValueError("gr.ports: {} must be an integer of at least 1, not {!r}".format(which, value))
+    return int(value)
+
+
+def _window_arguments(window, hop, skip_startup):
+    """The (window, hop, skip_startup) of gr.ports, checked; None without a window."""
+    if window is None:
+        if hop is not None or skip_startup is not False:
+            raise TypeError("gr.ports: {} is only understood together with window=, as in "
+                            "@gr.ports(window=64, hop=16)".format(
+                                'hop' if hop is not None else 'skip_startup'))
+        return None
+    if type(skip_startup) is not bool:
+        raise TypeError("gr.ports: skip_startup must be True or False, not {!r}".format(skip_startup))
+    return (_window_size('window', window), _window_size('hop', 1 if hop is None else hop), skip_startup)
+
+
+def _window_decim(blk, name, decim):
+    """
+    For a gr.decim_block whose work has gr.ports(window=...): the
+    decimation, which is the hop. None for any other block.
+    """
+    info = getattr(getattr(type(blk), 'work', None), '__gr_ports__', None)
+    if info is None or info._window is None:
+        return None
+    hop = info._window[1]
+    if decim is not None and decim != hop:
+        raise ValueError("{} '{}': decim={!r} differs from hop={} of gr.ports(window=...) on {}(): the "
+                         "block makes one output item per hop input items. Leave decim out".format(
+                             type(blk).__name__, name, decim, hop, info._fn.__qualname__))
+    return hop
+
+
+def _window_setup(blk):
+    """Set the history that the frames of gr.ports(window=...) need, once the C++ block exists."""
+    info = type(blk).work.__gr_ports__
+    window, hop, skip_startup = info._window
+    # The items of a frame that the frame before it has seen already
+    overlap = max(window - hop, 0)
+    blk.gateway.set_history(overlap + 1)
+    if not info.out_types:
+        # A sink has no output rate. The scheduler would use the rate to
+        # guess how much a sink can take, and with a rate below 1 it
+        # waits for ever on the last items of a stream if they are fewer
+        # than a hop, instead of asking forecast() and ending the block.
+        blk.gateway.set_relative_rate(1, 1)
+    # window, hop, the history, and the number of start-up frames still to drop
+    blk._gr_window = [window, hop, overlap + 1, -(-overlap // hop) if skip_startup else 0]
+
+
+def _window_frames(blk, input_items):
+    """
+    The input buffers of a gr.ports(window=...) block as read-only
+    arrays of frames, (frames, window) + item shape. None if this call
+    only dropped start-up frames (skip_startup), which it has consumed.
+    """
+    state = blk._gr_window
+    window, hop, history, skip = state
+    if blk.gateway.history() != history:
+        raise ValueError("{}: gr.ports(window={}, hop={}) has set the history of the block to {}, but it "
+                         "is {} now; do not call set_history() in such a block".format(
+                             _block_desc(blk), window, hop, history, blk.gateway.history()))
+    frames = (len(input_items[0]) - (history - 1)) // hop
+    if skip:
+        drop = min(skip, frames)
+        state[3] = skip - drop
+        blk.gateway.consume_each(drop * hop)
+        return None
+    result = []
+    for x in input_items:
+        if (frames - 1) * hop + window > len(x):
+            raise ValueError("{}: work() got {} input items, which do not hold {} frames of {} items "
+                             "every {} items".format(_block_desc(blk), len(x), frames, window, hop))
+        step = x.strides[0]
+        result.append(numpy.lib.stride_tricks.as_strided(
+            x, (frames, window) + x.shape[1:], (step * hop, step) + x.strides[1:], writeable=False))
+    return result
+
+
+def _window_work(fn, info):
+    """The classic (input_items, output_items) method that hands frames to fn."""
+    @functools.wraps(fn)
+    def work(self, input_items, output_items):
+        spec = info._spec or info._resolve()
+        if len(input_items) != len(spec.in_names):
+            raise ValueError("{}: work() got {} input buffers for its {} input ports".format(
+                _block_desc(self), len(input_items), len(spec.in_names)))
+        frames = _window_frames(self, input_items)
+        if frames is None:
+            return 0
+        return _store_outputs(self, spec, input_items, output_items, fn(self, *frames))
+
+    work.__gr_ports__ = info
+    return work
+
+
+def _ports_work(fn, per_item=False, window=None, hop=None, skip_startup=False):
     if not inspect.isfunction(fn):
         raise TypeError("gr.ports must decorate the work method of a block, not {!r}".format(fn))
     if type(per_item) is not bool:
         raise TypeError("gr.ports: per_item must be True or False, not {!r}".format(per_item))
+    window = _window_arguments(window, hop, skip_startup)
     spec = None
     positional, keyword_only = _port_parameters(fn, inspect.signature(fn))
     try:
@@ -2037,13 +2182,16 @@ def _ports_work(fn, per_item=False):
         # A string annotation names something that is not defined yet:
         # try again when the first block is made.
         pass
-    info = _ports_info(fn, spec, per_item)
+    info = _ports_info(fn, spec, per_item, window)
+    if spec is None and (per_item or window is not None) and (keyword_only or fn.__name__ == 'general_work'):
+        # Known without the annotations: no need to wait for them.
+        (_check_per_item if per_item else _check_window)(
+            fn, _ports_spec((), (), (), False, None, tuple(p.name for p in keyword_only),
+                            True, fn.__name__ == 'general_work'))
     if per_item:
-        if spec is None and (keyword_only or fn.__name__ == 'general_work'):
-            # Known without the annotations: no need to wait for them.
-            _check_per_item(fn, _ports_spec((), (), (), False, None, tuple(p.name for p in keyword_only),
-                                            True, fn.__name__ == 'general_work'))
         return _per_item_work(fn, info)
+    if window is not None:
+        return _window_work(fn, info)
     if keyword_only or fn.__name__ == 'general_work':
         return _in_place_work(fn, info, len(positional), tuple(p.name for p in keyword_only))
 
@@ -2235,6 +2383,67 @@ def ports(*args, **kwargs):
     things out at low rates, but it is not for signals at a rate that
     matters: use per_item for ports of vectors.
 
+    Sliding windows: ``@gr.ports(window=W, hop=H)`` on work of a
+    gr.decim_block hands work frames of W consecutive input items, one
+    frame every H items, and work returns one output item per frame.
+    The block sets its own history and rate, so there is no
+    set_history(), forecast() or index arithmetic to write, and the
+    decim argument of the block is left out (it is H)::
+
+        class frame_energy(gr.decim_block):
+            def __init__(self):
+                gr.decim_block.__init__(self, "frame_energy")
+
+            @gr.ports(window=64, hop=16)
+            def work(self, x: np.complex64) -> np.float32:
+                return np.sum(np.abs(x) ** 2, axis=-1)      # x.shape == (frames, 64)
+
+    The rules, with W = window and H = hop:
+
+    - hop defaults to 1: a frame for every input item. Both are ints
+      of at least 1. The block makes one output item per H input items
+      (relative rate 1/H) whatever W is, and it is a gr.decim_block
+      also for H = 1; on any other kind of block window= is a
+      TypeError when the block is made.
+    - Every input parameter is a read-only array of shape
+      (frames, W) + item shape: x[j] is frame j, x[j, i] its item i,
+      oldest first; for a port of gr.vector(np.float32, 8) the shape is
+      (frames, W, 8). It is a strided view of the input buffer, not a
+      copy: reduce it over axis 1, and copy what is kept after the call.
+    - Which items: frame j of the stream ends with input item
+      (j + 1) * H - 1. Its last H items are new, the W - H before them
+      were in earlier frames. With H > W there is no overlap: frame j
+      is the items j * H to j * H + W - 1 and the H - W after them are
+      skipped. H = W cuts the stream into frames without overlap.
+    - Start: the first frames reach back before the start of the
+      stream, where GNU Radio's history puts zeros: frame 0 is W - H
+      zeros and the first H items (no zeros if H >= W).
+      skip_startup=True drops the frames that hold such zeros, the
+      first ceil((W - H) / H); the first frame work gets is then the
+      first W items of the stream if H divides W, and starts up to
+      H - 1 items later if not. The dropped frames produce no output
+      items.
+    - End: only whole hops are handed over. A stream of N items gives
+      N // H frames (less the dropped ones); the last N % H items, and
+      with skip_startup a stream shorter than W, give nothing.
+    - Several inputs: all get the same window and hop (a block has one
+      history and one rate), and frame j of every input covers the same
+      item numbers.
+    - Outputs: the returning form only (one item per frame for every
+      output port, None in a block without outputs); returning fewer
+      items than frames leaves the other frames for the next call.
+      With per_item=True work is called once per frame, with arrays of
+      shape (W,) + item shape, and returns one item.
+    - Tags are propagated as in any gr.decim_block: a tag on input
+      item n arrives on output item round(n / H), which skip_startup
+      does not shift. In work, frame j of a call ends with the item at
+      self.nitems_read(0) + (j + 1) * H - 1 (starts with
+      self.nitems_read(0) + j * H if H > W).
+    - The history (max(W - H, 0) + 1) belongs to the decorator: calling
+      set_history() in such a block is a ValueError in work. The
+      keyword-only (in-place) form, general_work and blocks without
+      inputs are refused when the class is made.
+
     Not supported: other arguments to the decorator (reserved).
     Message ports are declared as before.
 
@@ -2252,16 +2461,20 @@ def ports(*args, **kwargs):
     gr.basic_block takes its signatures from general_work in the same way.
     """
     per_item = kwargs.pop('per_item', False)
+    window = dict((key, kwargs.pop(key)) for key in ('window', 'hop', 'skip_startup') if key in kwargs)
     if kwargs:
         raise TypeError("gr.ports: arguments ({}) are not supported yet; use a bare @gr.ports".format(
             ', '.join(sorted(kwargs))))
     if not args:
         if type(per_item) is not bool:
             raise TypeError("gr.ports: per_item must be True or False, not {!r}".format(per_item))
+        if window:
+            _window_arguments(window.get('window'), window.get('hop'), window.get('skip_startup', False))
+            return functools.partial(_ports_work, per_item=per_item, **window)
         return functools.partial(_ports_work, per_item=per_item) if per_item else _ports_work
     if len(args) != 1:
         raise TypeError("gr.ports: arguments are not supported yet; use a bare @gr.ports")
-    return _ports_work(args[0], per_item)
+    return _ports_work(args[0], per_item, **window)
 
 
 def _same_signature(sig, types):
@@ -2299,6 +2512,11 @@ def _block_signatures(blk, name, in_sig, out_sig, method='work'):
                 None if out_sig is _UNSET else out_sig)
 
     spec = info._spec or info._resolve()
+    if info._window is not None and not isinstance(blk, decim_block):
+        raise TypeError("{} '{}': gr.ports(window=...) is on work of a gr.{}, but it makes one output item "
+                        "per hop input items, which is a gr.decim_block: derive the class from "
+                        "gr.decim_block (decim is the hop then, and is left out)".format(
+                            type(blk).__name__, name, _block_kind(blk)))
     signatures = []
     # The outputs of a function that returns its items have no names of
     # their own: a mapping given as out_sig may name them.
@@ -4650,7 +4868,9 @@ class decim_block(gateway_block):
     in_sig and out_sig may also be left out if work is decorated with
     gr.ports, which takes the ports from the signature of work; if they
     are given then, they must agree with it. decim is then passed by
-    keyword: super().__init__(decim=4).
+    keyword: super().__init__(decim=4). With gr.ports(window=W, hop=H)
+    on work, which hands work sliding windows of the input, decim is
+    left out: it is the hop.
 
     This block adds up every two items of its input:
 
@@ -4717,6 +4937,9 @@ class decim_block(gateway_block):
         """
         # Check the name first: a misplaced signature is the likelier mistake
         name = _block_name(self, name)
+        hop = _window_decim(self, name, decim)
+        if hop is not None:
+            decim = hop
         if decim is None:
             raise TypeError(_missing_argument(decim_block, 'decim'))
         in_sig, out_sig = _block_signatures(self, name, in_sig, out_sig)
@@ -4732,6 +4955,8 @@ class decim_block(gateway_block):
         self._interp = 1
         self.gateway.set_relative_rate(self._interp, self._decim)
         self.gateway.set_output_multiple(self._interp)
+        if hop is not None:
+            _window_setup(self)
 
     def consume_items(self, nitems):
         """
