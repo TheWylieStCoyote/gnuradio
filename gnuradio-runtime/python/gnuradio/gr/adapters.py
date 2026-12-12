@@ -183,10 +183,33 @@ class to_vector(_adapter):
     neighbours, and (adapter, 0) is the only tuple form. Inside a hier
     block `self.connect(self, gr.to_vector(64), blk)` takes the size
     from the signature of the hier block.
+
+    An adapter can also be an element of a chain made with >>:
+    `tb.connect(src >> gr.to_vector(1024) >> fft)`.
+
+    Before it is used in connect() the adapter is not a block yet:
+
+        >>> adapter = gr.to_vector(1024)
+        >>> adapter
+        <gr.to_vector(1024), unresolved: not used in connect() yet>
+        >>> adapter.n, adapter.resolved, adapter.block
+        (1024, False, None)
+        >>> gr.to_vector(1024, numpy.complex64)
+        <gr.to_vector(1024, numpy.complex64), unresolved: not used in connect() yet>
     """
     _blocks_name = 'stream_to_vector'
 
     def __init__(self, n, item=None):
+        """
+        n (int): the number of upstream items in one vector, at least 1.
+        item: optional, a numpy type or a size in bytes: what one
+        upstream item is.
+
+            >>> gr.to_vector(0)
+            Traceback (most recent call last):
+                ...
+            ValueError: gr.to_vector(n): n must be at least 1, not 0
+        """
         self._n = _index(n)
         if self._n is None:
             raise TypeError("gr.to_vector(n): n is the number of items in one vector, an int, not {!r}".format(n))
@@ -232,10 +255,23 @@ class to_stream(_adapter):
 
     See gr.to_vector for how an adapter becomes a block in connect(),
     what `block` and `resolved` are, and where an adapter may be used.
+
+        >>> adapter = gr.to_stream()
+        >>> adapter
+        <gr.to_stream(), unresolved: not used in connect() yet>
+        >>> adapter.resolved
+        False
     """
     _blocks_name = 'vector_to_stream'
 
     def __init__(self, item=None):
+        """
+        item: optional, a numpy type or a size in bytes: what one element
+        of the upstream vector is.
+
+            >>> gr.to_stream(numpy.float32)
+            <gr.to_stream(numpy.float32), unresolved: not used in connect() yet>
+        """
         self._itemsize, self._item_text = _item_size(item, 'gr.to_stream(item)')
 
     def _call_text(self):

@@ -14,14 +14,18 @@ Version of the running GNU Radio as a string and as a comparable tuple.
 be compared like ``sys.version_info``:
 
     >>> from gnuradio import gr
-    >>> gr.__version__
-    '3.11.0.0git-1239-g285dec2c'
-    >>> gr.version_info
-    version_info(major=3, api=11, abi=0, patch=0, extra='git-1239-g285dec2c')
+    >>> gr.__version__ == gr.version().lstrip('v')
+    True
+    >>> gr.version_info._fields
+    ('major', 'api', 'abi', 'patch', 'extra')
     >>> gr.version_info >= (3, 10)
     True
-    >>> gr.version_info[:2] == (3, 11)
+    >>> gr.version_info[:2] == (gr.version_info.major, gr.version_info.api)
     True
+
+For a build from a git checkout the two are, for example,
+``'3.11.0.0git-1239-g285dec2c'`` and ``version_info(major=3, api=11, abi=0,
+patch=0, extra='git-1239-g285dec2c')``.
 
 ``major``, ``api``, ``abi`` and ``patch`` are always integers. ``extra`` is
 the part of the version string that is not numeric: ``''`` for a release,

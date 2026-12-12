@@ -20,6 +20,47 @@ block[n] and block["name"] make a block_port, which is the tuple
 
 Neither connects anything. A chain that is not passed to connect() has
 no effect, so a line reading only `src >> sink` does nothing.
+
+A complete flowgraph, with a source whose output is called "out":
+
+    >>> import numpy
+    >>> from gnuradio import gr
+    >>> class ramp(gr.sync_block):
+    ...     def __init__(self, n):
+    ...         gr.sync_block.__init__(self, "ramp", None, {"out": numpy.float32})
+    ...         self.left = n
+    ...     def work(self, input_items, output_items):
+    ...         n = min(self.left, len(output_items[0]))
+    ...         output_items[0][:n] = self.nitems_written(0) + numpy.arange(n)
+    ...         self.left -= n
+    ...         return n or -1
+    >>> class double(gr.sync_block):
+    ...     def __init__(self):
+    ...         gr.sync_block.__init__(self, "double", [numpy.float32], [numpy.float32])
+    ...     def work(self, input_items, output_items):
+    ...         output_items[0][:] = 2 * input_items[0]
+    ...         return len(output_items[0])
+    >>> class keep(gr.sync_block):
+    ...     def __init__(self):
+    ...         gr.sync_block.__init__(self, "keep", [numpy.float32], None)
+    ...         self.data = []
+    ...     def work(self, input_items, output_items):
+    ...         self.data.extend(input_items[0].tolist())
+    ...         return len(input_items[0])
+    >>> tb = gr.top_block()
+    >>> src, blk, snk = ramp(4), double(), keep()
+    >>> src["out"]
+    <gr.block_port ramp['out']>
+    >>> chain = src["out"] >> blk >> snk
+    >>> chain
+    <gr.port_chain ramp['out'] >> double >> keep>
+    >>> tb.connections()            # the chain connected nothing
+    []
+    >>> tb.connect(chain)
+    >>> tb.run()
+    >>> snk.data
+    [0.0, 2.0, 4.0, 6.0]
+    >>> tb.disconnect(chain)
 """
 
 import operator as _operator
@@ -56,6 +97,19 @@ class block_port(tuple):
     negative numbers are reserved and refused.
 
     Making a block_port connects nothing.
+
+        >>> blk = gr.msg_block("demo")      # any block will do
+        >>> port = blk[1]
+        >>> port
+        <gr.block_port demo[1]>
+        >>> port == (blk, 1), port.block is blk, port.port
+        (True, True, 1)
+        >>> blk["iq"].port
+        'iq'
+        >>> blk[-1]
+        Traceback (most recent call last):
+            ...
+        IndexError: demo[-1]: a port number cannot be negative
     """
 
     __slots__ = ()
@@ -77,18 +131,22 @@ class block_port(tuple):
         return tuple.__new__(cls, (block, port))
 
     def __getnewargs__(self):
+        """The arguments that make an equal block_port, for copy."""
         return tuple(self)
 
     block = property(_operator.itemgetter(0), doc="The block.")
     port = property(_operator.itemgetter(1), doc="The port: a number, or the name of a stream port.")
 
     def __repr__(self):
+        """The name of the block and the port, as in <gr.block_port src[1]>."""
         return "<gr.block_port {}>".format(_describe(self))
 
     def __rshift__(self, other):
+        """self >> other: the gr.port_chain of this port followed by other."""
         return _join(self, other)
 
     def __rrshift__(self, other):
+        """other >> self, for an other without >> of its own, such as a (block, port) tuple."""
         return _join(other, self)
 
 
@@ -101,8 +159,10 @@ class port_chain(object):
 
     Each side of >> is a block (its port 0), block[port], a (block,
     port) tuple or another chain. One side at least must be a block,
-    block[port] or a chain: Python has no >> for two plain tuples. A
-    list is not an endpoint here.
+    block[port] or a chain: Python has no >> for two plain tuples. An
+    adapter (gr.to_vector, gr.to_stream) counts as a block. A list is
+    not an endpoint here: a list of endpoints is a fan (see connect())
+    and is given to connect() as an argument, not to >>.
 
     A CHAIN CONNECTS NOTHING. It has an effect only when it is passed to
     connect() or disconnect() of a hier or top block, which read its
@@ -112,11 +172,33 @@ class port_chain(object):
     A chain is not changed by >>, which makes a new one, so it can be
     kept and used again, for instance to disconnect what it connected.
     endpoints is the tuple of its endpoints.
+
+        >>> a, b, c = gr.msg_block("a"), gr.msg_block("b"), gr.msg_block("c")
+        >>> chain = a >> b[1] >> (c, 2)
+        >>> chain
+        <gr.port_chain a >> b[1] >> c[2]>
+        >>> chain.endpoints == (a, (b, 1), (c, 2))
+        True
+        >>> (a >> b) >> c
+        <gr.port_chain a >> b >> c>
+        >>> a >> [b, c]
+        Traceback (most recent call last):
+            ...
+        TypeError: unsupported operand type(s) for >>: 'msg_block' and 'list'
     """
 
     __slots__ = ('_endpoints',)
 
     def __init__(self, *endpoints):
+        """
+        Make a chain from two or more endpoints, each a block,
+        block[port], a (block, port) tuple or a chain, whose endpoints
+        are taken. This is what >> does.
+
+            >>> a, b, c = gr.msg_block("a"), gr.msg_block("b"), gr.msg_block("c")
+            >>> gr.port_chain(a, b >> c)
+            <gr.port_chain a >> b >> c>
+        """
         points = ()
         for point in endpoints:
             found = _endpoints_of(point)
@@ -134,12 +216,15 @@ class port_chain(object):
         return self._endpoints
 
     def __repr__(self):
+        """The endpoints as they would be written with >>."""
         return "<gr.port_chain {}>".format(' >> '.join(_describe(point) for point in self._endpoints))
 
     def __rshift__(self, other):
+        """self >> other: a new chain, this one followed by other."""
         return _join(self, other)
 
     def __rrshift__(self, other):
+        """other >> self, for an other without >> of its own, such as a (block, port) tuple."""
         return _join(other, self)
 
 
@@ -260,7 +345,7 @@ def _keep_mixin_methods(cls):
 
 
 def _unsubscriptable(self, port):
-    # A top block has no ports: tb[0] stays the TypeError it was.
+    """A top block has no stream ports: tb[port] is the TypeError it always was."""
     raise TypeError("'{}' object is not subscriptable".format(type(self).__name__))
 
 

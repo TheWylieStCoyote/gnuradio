@@ -16,6 +16,19 @@ Decorators that make a block class from a function.
 
     tb.connect(src, mag_squared(), snk)
 
+The same with a parameter, run on three items by gr_unittest.run_block():
+
+    >>> import numpy
+    >>> from gnuradio import gr, gr_unittest
+    >>> @gr.sync_function
+    ... def scale(x: numpy.float32, *, gain=1.0) -> numpy.float32:
+    ...     return gain * x
+    >>> blk = scale(gain=2.0)
+    >>> blk.name(), blk.input_names(), blk.gain
+    ('scale', ('x',), 2.0)
+    >>> gr_unittest.run_block(blk, numpy.array([1, 2, 3], dtype=numpy.float32)).tolist()
+    [2.0, 4.0, 6.0]
+
 The decorated name is a block class: every call makes a new block. The
 function is the work of that block, written as gr.ports describes it
 for a method, without self:

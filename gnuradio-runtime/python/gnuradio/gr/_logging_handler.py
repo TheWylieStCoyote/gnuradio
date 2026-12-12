@@ -107,9 +107,27 @@ class logging_handler(logging.Handler):
 
     Nothing flows in the other direction: GNU Radio's own log output is not
     fed into Python's ``logging``, so there is no loop.
+
+        >>> import logging
+        >>> handler = gr.logging_handler("my_app", level=logging.WARNING)
+        >>> isinstance(handler, logging.Handler), handler.level == logging.WARNING
+        (True, True)
+        >>> log = logging.getLogger("my_app.quiet")
+        >>> log.addHandler(handler)
+        >>> log.info("below the level of the handler: not passed on")
+        >>> log.removeHandler(handler)
     """
 
     def __init__(self, logger=None, level=logging.NOTSET):
+        """
+        Make the handler; see the docstring of the class for logger and
+        level.
+
+            >>> gr.logging_handler(42)
+            Traceback (most recent call last):
+                ...
+            TypeError: logger must be None, a gr.logger or a str, not int
+        """
         if isinstance(logger, str):
             logger = _gr_logger(logger)
         elif logger is not None and not isinstance(logger, _gr_logger):

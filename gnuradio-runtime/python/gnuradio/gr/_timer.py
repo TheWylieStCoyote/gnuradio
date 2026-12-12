@@ -71,9 +71,31 @@ class timer(object):
 
     The keyword arguments ``now`` (a callable returning integer ticks) and
     ``tps`` (ticks per second) replace the clock; they exist for testing.
+    Here the clock is a list of tick counts, 1000 ticks to the second:
+
+        >>> ticks = iter([0, 250, 1000, 1500])
+        >>> t = gr.timer(now=lambda: next(ticks), tps=1000)
+        >>> with t:
+        ...     pass
+        >>> t.elapsed, t.count
+        (0.25, 1)
+        >>> with t:
+        ...     pass
+        >>> t.elapsed, t.total, t.count
+        (0.5, 0.75, 2)
+        >>> t
+        <gr.timer elapsed=0.5 s, count=2, total=0.75 s>
     """
 
     def __init__(self, *, now=None, tps=None):
+        """
+        Make a timer that is not running. now and tps replace the clock,
+        see the docstring of the class.
+
+            >>> t = gr.timer()
+            >>> t.running, t.elapsed, t.count
+            (False, 0.0, 0)
+        """
         self._now = high_res_timer_now if now is None else now
         self._tps = high_res_timer_tps() if tps is None else tps
         self._depth = 0         # nesting level, 0 when not running
@@ -137,9 +159,11 @@ class timer(object):
         return self._count
 
     def __enter__(self):
+        """Start the timer on entering a with block; returns the timer."""
         return self.start()
 
     def __exit__(self, exc_type, exc_value, traceback):
+        """Stop the timer on leaving the with block; an exception of the body is passed on."""
         self.stop()
         return False            # never suppress an exception
 
@@ -161,6 +185,7 @@ class timer(object):
         return wrapper
 
     def __repr__(self):
+        """The elapsed time and, when not running, the count and the total."""
         try:
             if self.running:
                 return "<gr.timer elapsed=%.6g s, running>" % (self.elapsed,)

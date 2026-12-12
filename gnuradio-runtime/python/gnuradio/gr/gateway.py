@@ -10,8 +10,9 @@
 """
 Blocks written in Python.
 
-A block is a subclass of one of four classes, which are available as
-gr.sync_block, gr.decim_block, gr.interp_block and gr.basic_block:
+A block is a subclass of one of these classes, which are available as
+gr.sync_block, gr.decim_block, gr.interp_block, gr.basic_block,
+gr.msg_block and gr.tagged_stream_block:
 
 sync_block: as many output items as input items; also sources and sinks.
 
@@ -22,9 +23,22 @@ interp_block: interp output items for every input item.
 basic_block: no fixed relation between input and output items; also blocks
 that only have message ports.
 
+msg_block: a block that only has message ports.
+
+tagged_stream_block: a block that works on one packet of a tagged stream
+at a time.
+
 The docstring of each has a complete example. See gateway_block, their
-common base class, for what a block can override and call. The examples
-assume
+common base class, for what a block can override and call.
+
+Also here, and available in gr under the same names: ports, the decorator
+that takes the ports of a block from the signature of its work method;
+vector, a name for the item type of a vector port; py_io_signature;
+stream_port, stream_ports and stream_port_of, which tell what the ports
+of a block carry; and the warning classes BlockDefinitionWarning and
+PortTypeWarning. Blocks made from a function are in function_blocks.
+
+The examples assume
 
     >>> import numpy
     >>> from gnuradio import gr
@@ -321,22 +335,24 @@ class vector(tuple):
         class spectrum_avg(gr.sync_block):
             def __init__(self, fft_size=1024):
                 gr.sync_block.__init__(self, "spectrum_avg",
-                                       in_sig=[gr.vector(np.complex64, fft_size)],
-                                       out_sig=[gr.vector(np.float32, fft_size)])
+                                       in_sig=[gr.vector(numpy.complex64, fft_size)],
+                                       out_sig=[gr.vector(numpy.float32, fft_size)])
 
-        >>> v = gr.vector(np.complex64, 1024)
+        >>> v = gr.vector(numpy.complex64, 1024)
         >>> v
         gr.vector(complex64, 1024)
         >>> v.dtype, v.vlen, v.itemsize
         (dtype('complex64'), 1024, 8192)
-        >>> v == (np.complex64, 1024)
+        >>> v == (numpy.complex64, 1024)
         True
+        >>> gr.vector("float32", (4, 8)).shape
+        (4, 8)
 
     A gr.vector is the tuple (scalar type, length) that io signatures
     have always accepted, with a name: it compares and hashes equal to
     that tuple, numpy.dtype() reads both alike, and the bare tuple keeps
     working. Type names and dtypes are stored as the numpy scalar type,
-    so gr.vector("complex64", 4) == (np.complex64, 4); only types that a
+    so gr.vector("complex64", 4) == (numpy.complex64, 4); only types that a
     scalar type cannot express (">f4", structured types) stay dtypes.
 
     A length of 1 is the tuple (dtype, 1), which numpy has so far read
@@ -367,19 +383,29 @@ class vector(tuple):
         return tuple.__new__(cls, (element, length))
 
     def __getnewargs__(self):
+        """The arguments that make an equal gr.vector, for pickle and copy."""
         return tuple(self)
 
     def __repr__(self):
+        """
+        The call that makes this type, with the short name of a numpy
+        scalar type.
+
+            >>> gr.vector(numpy.float32, 4)
+            gr.vector(float32, 4)
+        """
         element = self[0]
         return "gr.vector({}, {!r})".format(
             element.__name__ if isinstance(element, type) else repr(element), self[1])
 
     @property
     def dtype(self):
+        """The numpy.dtype of one element."""
         return numpy.dtype(self[0])
 
     @property
     def shape(self):
+        """The shape of one item, a tuple: (1024,) for a vector of 1024."""
         if self[1] == 1:
             # What (dtype, 1) means is up to numpy, which warns about it.
             with warnings.catch_warnings():
@@ -389,12 +415,14 @@ class vector(tuple):
 
     @property
     def vlen(self):
+        """The number of elements in one item; the product of the shape."""
         if isinstance(self[1], tuple):
             return int(numpy.prod(self[1], dtype=numpy.int64))
         return self[1]
 
     @property
     def itemsize(self):
+        """The size of one item in bytes."""
         return self.dtype.itemsize * self.vlen
 
 
@@ -407,8 +435,12 @@ class py_io_signature(object):
     fixed number of ports; a py_io_signature is needed for a block that
     lets the flowgraph decide how many of its ports are connected:
 
+        >>> class add(gr.sync_block):
+        ...     def work(self, input_items, output_items):
+        ...         output_items[0][:] = sum(input_items)
+        ...         return len(output_items[0])
         >>> sig = gr.py_io_signature(1, -1, [numpy.float32])
-        >>> blk = gr.sync_block("add", sig, [numpy.float32])
+        >>> blk = add("add", sig, [numpy.float32])
         >>> blk.input_signature().min_streams(), blk.input_signature().max_streams()
         (1, -1)
         >>> blk.in_sig() is sig
@@ -887,10 +919,31 @@ class stream_port(object):
     for a vector of 1024, 32 for shape (4, 8). None if dtype is None.
 
     Two ports are equal if they are the same port of the same block.
+
+        >>> class power(gr.sync_block):
+        ...     def __init__(self):
+        ...         gr.sync_block.__init__(self, in_sig={"iq": gr.vector(numpy.complex64, 4)},
+        ...                                out_sig={"power": numpy.float32})
+        ...     def work(self, input_items, output_items):
+        ...         output_items.power[:] = (numpy.abs(input_items.iq) ** 2).sum(axis=1)
+        ...         return len(output_items.power)
+        >>> blk = power()
+        >>> port = blk.inputs[0]
+        >>> port
+        <gr.stream_port input 0 'iq' of power 'power': complex64 x 4>
+        >>> port.name, port.dtype, port.shape, port.vlen, port.itemsize
+        ('iq', dtype('complex64'), (4,), 4, 32)
+        >>> port == gr.stream_port_of((blk, "iq"), 'input') == gr.stream_ports(blk)[0][0]
+        True
     """
     __slots__ = ('_block', '_direction', '_index', '_name', '_itemsize', '_dtype', '_shape')
 
     def __init__(self, block, direction, index, name, itemsize, dtype=None):
+        """
+        Made by gr.stream_ports() and gr.stream_port_of(), not by user
+        code. dtype is the type of one item, with its shape, or None if
+        only itemsize is known.
+        """
         if dtype is not None:
             dtype = numpy.dtype(dtype)
             self._shape = tuple(int(n) for n in dtype.shape)
@@ -945,19 +998,23 @@ class stream_port(object):
                                       _block_text(self._block))
 
     def __repr__(self):
+        """Which port of which block this is, and what its items are."""
         return '<gr.stream_port {}: {}>'.format(self._port_text(), self._type_text())
 
     def __eq__(self, other):
+        """Equal if both are the same port (direction and number) of the same block object."""
         if not isinstance(other, stream_port):
             return NotImplemented
         return (self._block is other._block and self._direction == other._direction and
                 self._index == other._index)
 
     def __ne__(self, other):
+        """The opposite of ==."""
         result = self.__eq__(other)
         return result if result is NotImplemented else not result
 
     def __hash__(self):
+        """Equal ports hash alike, so ports can be set members and dict keys."""
         return hash((id(self._block), self._direction, self._index))
 
 
@@ -2269,7 +2326,10 @@ class gateway_block(object):
         call the __init__ of its base class before it uses any other
         method of the block.
 
-            >>> blk = gr.sync_block("demo", [numpy.float32, numpy.float32], None)
+            >>> class demo(gr.sync_block):
+            ...     def work(self, input_items, output_items):
+            ...         return len(input_items[0])
+            >>> blk = demo("demo", [numpy.float32, numpy.float32], None)
             >>> list(blk.in_sig())
             [dtype('float32'), dtype('float32')]
             >>> list(blk.out_sig())
@@ -2343,7 +2403,11 @@ class gateway_block(object):
         first: work(), start(), stop(), forecast() and set_msg_handler()
         are the Python methods.
 
-            >>> blk = gr.sync_block("demo", [numpy.float32], [numpy.float32])
+            >>> class demo(gr.sync_block):
+            ...     def work(self, input_items, output_items):
+            ...         output_items[0][:] = input_items[0]
+            ...         return len(output_items[0])
+            >>> blk = demo("demo", [numpy.float32], [numpy.float32])
             >>> blk.name()
             'demo'
             >>> blk.set_history(4)
@@ -2382,7 +2446,11 @@ class gateway_block(object):
         Returns the C++ block. connect() and msg_connect() call it for
         their arguments, so a Python block is passed to them as it is.
 
-            >>> blk = gr.sync_block("demo", [numpy.float32], [numpy.float32])
+            >>> class demo(gr.sync_block):
+            ...     def work(self, input_items, output_items):
+            ...         output_items[0][:] = input_items[0]
+            ...         return len(output_items[0])
+            >>> blk = demo("demo", [numpy.float32], [numpy.float32])
             >>> blk.to_basic_block() is blk.gateway
             True
         """
@@ -2401,11 +2469,19 @@ class gateway_block(object):
         is given to produce noutput_items output items: noutput_items times
         the decimation, divided by the interpolation, plus history() - 1.
 
-            >>> gr.sync_block("s", [numpy.float32], [numpy.float32]).fixed_rate_noutput_to_ninput(8)
+            >>> def work(self, input_items, output_items):
+            ...     return 0
+            >>> class sync(gr.sync_block):
+            ...     work = work
+            >>> class decim(gr.decim_block):
+            ...     work = work
+            >>> class interp(gr.interp_block):
+            ...     work = work
+            >>> sync("s", [numpy.float32], [numpy.float32]).fixed_rate_noutput_to_ninput(8)
             8
-            >>> gr.decim_block("d", [numpy.float32], [numpy.float32], 4).fixed_rate_noutput_to_ninput(8)
+            >>> decim("d", [numpy.float32], [numpy.float32], 4).fixed_rate_noutput_to_ninput(8)
             32
-            >>> gr.interp_block("i", [numpy.float32], [numpy.float32], 4).fixed_rate_noutput_to_ninput(8)
+            >>> interp("i", [numpy.float32], [numpy.float32], 4).fixed_rate_noutput_to_ninput(8)
             2
         """
         return int((noutput_items * self._decim / self._interp) + self.gateway.history() - 1)
@@ -2418,7 +2494,10 @@ class gateway_block(object):
         It returns what forecast() returns; override forecast(), not this
         method.
 
-            >>> gr.basic_block("demo", [numpy.float32], [numpy.float32]).handle_forecast(8, 1)
+            >>> class demo(gr.basic_block):
+            ...     def general_work(self, input_items, output_items):
+            ...         return 0
+            >>> demo("demo", [numpy.float32], [numpy.float32]).handle_forecast(8, 1)
             [8]
         """
         if self._block_error_sink is not None:
@@ -2471,7 +2550,10 @@ class gateway_block(object):
         whose output is not as long as its input overrides it; decim_block
         and interp_block have their own.
 
-            >>> blk = gr.basic_block("demo", [numpy.float32, numpy.float32], [numpy.float32])
+            >>> class demo(gr.basic_block):
+            ...     def general_work(self, input_items, output_items):
+            ...         return 0
+            >>> blk = demo("demo", [numpy.float32, numpy.float32], [numpy.float32])
             >>> blk.forecast(8, 2)
             [8, 8]
             >>> blk.set_history(3)
@@ -2480,7 +2562,7 @@ class gateway_block(object):
 
         A block that needs two input items for an output item:
 
-            >>> class pair_block(gr.basic_block):
+            >>> class pair_block(demo):
             ...     def forecast(self, noutput_items, ninputs):
             ...         return [2 * noutput_items] * ninputs
             >>> pair_block("pairs", [numpy.float32], [numpy.float32]).forecast(8, 1)
@@ -2852,7 +2934,10 @@ class gateway_block(object):
         """
         Return the input signature of the block, a py_io_signature.
 
-            >>> blk = gr.sync_block("demo", [numpy.float32, numpy.complex64], [numpy.int16])
+            >>> class demo(gr.sync_block):
+            ...     def work(self, input_items, output_items):
+            ...         return len(output_items[0])
+            >>> blk = demo("demo", [numpy.float32, numpy.complex64], [numpy.int16])
             >>> list(blk.in_sig())
             [dtype('float32'), dtype('complex64')]
         """
@@ -2862,7 +2947,10 @@ class gateway_block(object):
         """
         Return the output signature of the block, a py_io_signature.
 
-            >>> blk = gr.sync_block("demo", [numpy.float32, numpy.complex64], [numpy.int16])
+            >>> class demo(gr.sync_block):
+            ...     def work(self, input_items, output_items):
+            ...         return len(output_items[0])
+            >>> blk = demo("demo", [numpy.float32, numpy.complex64], [numpy.int16])
             >>> list(blk.out_sig())
             [dtype('int16')]
         """
@@ -3057,6 +3145,11 @@ class basic_block(gateway_block):
             ...     def __init__(self, gain):
             ...         gr.basic_block.__init__(self, "my_block", [numpy.float32], [numpy.float32])
             ...         self.gain = gain
+            ...     def general_work(self, input_items, output_items):
+            ...         n = min(len(input_items[0]), len(output_items[0]))
+            ...         output_items[0][:n] = self.gain * input_items[0][:n]
+            ...         self.consume_each(n)
+            ...         return n
             >>> my_block(2).name()
             'my_block'
         """
@@ -3082,7 +3175,10 @@ class basic_block(gateway_block):
         Does nothing: general_work() of a basic_block consumes its input
         itself, with consume() or consume_each().
 
-            >>> gr.basic_block("demo", [numpy.float32], [numpy.float32]).consume_items(4)
+            >>> class demo(gr.basic_block):
+            ...     def general_work(self, input_items, output_items):
+            ...         return 0
+            >>> demo("demo", [numpy.float32], [numpy.float32]).consume_items(4)
         """
         pass
 
@@ -3206,6 +3302,9 @@ class sync_block(gateway_block):
             ...     def __init__(self, gain):
             ...         gr.sync_block.__init__(self, "my_block", [numpy.float32], [numpy.float32])
             ...         self.gain = gain
+            ...     def work(self, input_items, output_items):
+            ...         output_items[0][:] = self.gain * input_items[0]
+            ...         return len(output_items[0])
             >>> my_block(2).name()
             'my_block'
         """
@@ -3315,6 +3414,9 @@ class decim_block(gateway_block):
             >>> class my_block(gr.decim_block):
             ...     def __init__(self, decim):
             ...         gr.decim_block.__init__(self, "my_block", [numpy.float32], [numpy.float32], decim)
+            ...     def work(self, input_items, output_items):
+            ...         output_items[0][:] = input_items[0][::self._decim]
+            ...         return len(output_items[0])
             >>> my_block(4).relative_rate()
             0.25
         """
@@ -3348,7 +3450,11 @@ class decim_block(gateway_block):
         noutput_items output items: decim times as many, plus
         history() - 1.
 
-            >>> gr.decim_block("demo", [numpy.float32], [numpy.float32], 4).forecast(8, 1)
+            >>> class demo(gr.decim_block):
+            ...     def work(self, input_items, output_items):
+            ...         output_items[0][:] = input_items[0][::4]
+            ...         return len(output_items[0])
+            >>> demo("demo", [numpy.float32], [numpy.float32], 4).forecast(8, 1)
             [32]
         """
         return [self.fixed_rate_noutput_to_ninput(noutput_items) for ii in range(ninputs)]
@@ -3437,6 +3543,9 @@ class interp_block(gateway_block):
             >>> class my_block(gr.interp_block):
             ...     def __init__(self, interp):
             ...         gr.interp_block.__init__(self, "my_block", [numpy.float32], [numpy.float32], interp)
+            ...     def work(self, input_items, output_items):
+            ...         output_items[0][:] = numpy.repeat(input_items[0], self._interp)
+            ...         return len(output_items[0])
             >>> my_block(4).relative_rate()
             4.0
         """
@@ -3471,7 +3580,11 @@ class interp_block(gateway_block):
         noutput_items output items: noutput_items divided by interp, plus
         history() - 1.
 
-            >>> gr.interp_block("demo", [numpy.float32], [numpy.float32], 4).forecast(8, 1)
+            >>> class demo(gr.interp_block):
+            ...     def work(self, input_items, output_items):
+            ...         output_items[0][:] = numpy.repeat(input_items[0], 4)
+            ...         return len(output_items[0])
+            >>> demo("demo", [numpy.float32], [numpy.float32], 4).forecast(8, 1)
             [2]
         """
         # print("{},{},{}".format(noutput_items, ninputs, [self.fixed_rate_noutput_to_ninput(noutput_items)  for ii in range(ninputs)]))
@@ -3511,6 +3624,28 @@ class msg_block(gateway_block):
     """
 
     def __init__(self, name=None):
+        """
+        Make the block; name defaults to the name of the class. A
+        subclass calls it first in its own __init__() and then registers
+        its message ports:
+
+            >>> class collector(gr.msg_block):
+            ...     def __init__(self):
+            ...         super().__init__()
+            ...         self.message_port_register_in(pmt.intern("in"))
+            ...         self.set_msg_handler(pmt.intern("in"), self.handle)
+            ...         self.messages = []
+            ...     def handle(self, msg):
+            ...         self.messages.append(pmt.to_python(msg))
+            >>> blk = collector()
+            >>> blk.name()
+            'collector'
+            >>> blk.input_signature().max_streams(), blk.output_signature().max_streams()
+            (0, 0)
+            >>> blk.handle(pmt.to_pmt("hello"))     # what the flowgraph does for a message
+            >>> blk.messages
+            ['hello']
+        """
         if name is None:
             name = type(self).__name__
         if not isinstance(name, str):
@@ -3659,6 +3794,31 @@ class tagged_stream_block(gateway_block, metaclass=_tagged_stream_block_meta):
     """
 
     def __init__(self, name=None, in_sig=_UNSET, out_sig=_UNSET, length_tag_key=_UNSET):
+        """
+        Make the block; see the docstring of the class for the arguments.
+        A subclass calls it first in its own __init__(). This block puts
+        a zero after every packet; gr_unittest.run_block() runs it on two
+        packets, of two items and of one:
+
+            >>> from gnuradio import gr_unittest
+            >>> class add_zero(gr.tagged_stream_block):
+            ...     def __init__(self):
+            ...         gr.tagged_stream_block.__init__(self, "add_zero", [numpy.uint8], [numpy.uint8],
+            ...                                         length_tag_key="packet_len")
+            ...     def calculate_output_stream_length(self, ninput_items):
+            ...         return ninput_items[0] + 1
+            ...     def work(self, input_items, output_items):
+            ...         packet = input_items[0]
+            ...         output_items[0][:len(packet)] = packet
+            ...         output_items[0][len(packet)] = 0
+            ...         return len(packet) + 1
+            >>> result = gr_unittest.run_block(add_zero(), numpy.array([1, 2, 3], dtype=numpy.uint8),
+            ...                                in_tags=[(0, "packet_len", 2), (2, "packet_len", 1)], tags=True)
+            >>> result.data.tolist()
+            [1, 2, 0, 3, 0]
+            >>> [(tag.offset, pmt.to_python(tag.key), pmt.to_python(tag.value)) for tag in result.tags]
+            [(0, 'packet_len', 3), (3, 'packet_len', 2)]
+        """
         # Check the name first: a misplaced signature is the likelier mistake
         name = _block_name(self, name)
         if length_tag_key is _UNSET:
