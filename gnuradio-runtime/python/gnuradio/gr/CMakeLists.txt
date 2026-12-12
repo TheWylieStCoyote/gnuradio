@@ -19,6 +19,7 @@ gr_python_install(
           _msg_types.py
           block_methods.py
           _test_helpers.py
+          declared_tags.py
           exceptions.py
           _tag_types.py
           tag_keys.py
@@ -52,6 +53,7 @@ if(ENABLE_TESTING)
                             qa_connect_fan.py
                             qa_connect_syntax.py
                             qa_connections.py
+                            qa_declared_tags.py
                             qa_deprecated.py
                             qa_docstrings.py
                             qa_edge_equality.py

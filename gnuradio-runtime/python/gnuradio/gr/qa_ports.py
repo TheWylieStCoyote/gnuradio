@@ -817,7 +817,9 @@ class test_ports(gr_unittest.TestCase):
                            (gr.decim_block, ['self', 'name', 'in_sig', 'out_sig', 'decim']),
                            (gr.interp_block, ['self', 'name', 'in_sig', 'out_sig', 'interp']),
                            (gr.basic_block, ['self', 'name', 'in_sig', 'out_sig'])):
-            self.assertEqual(list(inspect.signature(cls.__init__).parameters), names)
+            # in_tags and out_tags (declared tags) are keyword-only and come after these
+            parameters = inspect.signature(cls.__init__).parameters.values()
+            self.assertEqual([p.name for p in parameters if p.kind is not p.KEYWORD_ONLY], names)
 
     def test_046_decim_interp_keyword(self):
         blk = sum4()

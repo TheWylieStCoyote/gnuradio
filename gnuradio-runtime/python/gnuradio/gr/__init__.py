@@ -90,6 +90,8 @@ from .hier_block2 import *
 from .tag_utils import *
 from . import tag_keys
 from .tag_keys import tag_key, time_tag
+from . import declared_tags
+from .declared_tags import optional_tag, tag_info, check_tags
 from . import block_methods
 from .connect_syntax import block_port, port_chain
 from .gateway import basic_block, sync_block, decim_block, interp_block, msg_block, py_io_signature, BlockDefinitionWarning, vector, ports
