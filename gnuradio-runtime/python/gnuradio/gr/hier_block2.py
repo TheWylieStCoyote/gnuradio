@@ -37,6 +37,7 @@ from .gateway import _split_signature
 from .gateway import _to_py_io_signature
 from .gateway import _UNSET
 from .adapters import _adapter
+from .adapters import _declaration
 from .adapters import _index
 from . import connect_syntax as _connect_syntax
 
@@ -324,6 +325,11 @@ def _check_fan_adapters(func_name, fan):
     """
     for element in fan:
         adapter = _adapter_of(element)
+        if isinstance(adapter, _declaration):
+            raise ValueError(
+                "{0}: {1} cannot be an element of a list of endpoints (fan): it says what shape the items "
+                "between the one endpoint before and the one after it have. Write it in a call of its own, as "
+                "in connect(src, {1}, dst)".format(func_name, adapter._call_text()))
         if adapter is not None and adapter._block is None:
             raise ValueError(
                 "{0}: {1} cannot be an element of a list of endpoints (fan) before it is a block: it takes its "
@@ -339,9 +345,9 @@ def _neighbour_port(hier, func_name, adapter, point, as_source):
     """
     if _is_fan(point):
         raise ValueError(
-            "{}: {} takes its item size from the endpoint {} it, which is a list of endpoints (fan); an "
+            "{}: {} takes its {} from the endpoint {} it, which is a list of endpoints (fan); an "
             "adapter goes between two single endpoints. Use one adapter per element, each in a call of "
-            "its own".format(func_name, adapter._call_text(), 'before' if as_source else 'after'))
+            "its own".format(func_name, adapter._call_text(), adapter._takes, 'before' if as_source else 'after'))
     try:
         block = _endpoint_block(point)
         port = 0 if block is point else point[1]
@@ -352,24 +358,47 @@ def _neighbour_port(hier, func_name, adapter, point, as_source):
         # Inside a hier block its own inputs are sources, its outputs destinations
         return _make_stream_ports(block, 'input' if as_source is (block is hier) else 'output', _index(port))
     except (TypeError, IndexError, AttributeError) as err:
-        raise ValueError("{}: {} takes its item size from the endpoint {} it, which cannot be used: {}".format(
-            func_name, adapter._call_text(), 'before' if as_source else 'after', err)) from None
+        raise ValueError("{}: {} takes its {} from the endpoint {} it, which cannot be used: {}".format(
+            func_name, adapter._call_text(), adapter._takes, 'before' if as_source else 'after', err)) from None
 
 
 def _resolve_adapters(hier, func_name, points):
     """
     The endpoints of a connect or disconnect call that has adapters
-    (gr.to_vector, gr.to_stream) among them, with every adapter replaced
-    by its block, and the list of (adapter, block, made) of the adapters
-    that become a block in this call. Those are not changed here: the
-    caller does that once nothing else can fail before the first edge.
+    among them, as (points, pending, reshaped). In points every adapter
+    that is or becomes a block (gr.to_vector, gr.to_stream,
+    gr.transpose, gr.moveaxis) is replaced by its block, and every
+    adapter that only declares a shape (gr.reshape, gr.flatten) is left
+    out, so that its two neighbours are next to each other. pending is
+    the list of (adapter, block, made) of the adapters that become a
+    block in this call. Those are not changed here: the caller does
+    that once nothing else can fail before the first edge. reshaped is
+    the set of the positions in points of the endpoints that had a
+    declaration in front of them.
     """
     points = list(points)
     last = len(points) - 1
     fresh = {}
+    declared = {}
     for i, point in enumerate(points):
         adapter = None if _is_fan(point) else _adapter_of(point)
         if adapter is None:
+            continue
+        if isinstance(adapter, _declaration):
+            text = adapter._call_text()
+            if adapter is not point:
+                raise ValueError("{}: {} is not a block and has no ports: give it as it is, not as {!r}".format(
+                    func_name, text, point))
+            if i == 0 or i == last:
+                raise ValueError(
+                    "{}: {} cannot be the {} endpoint: it says what shape the items between the endpoints before "
+                    "and after it have, as in {}(src, {}, dst)".format(
+                        func_name, text, 'only' if last == 0 else 'last' if i else 'first', func_name, text))
+            if i - 1 in declared:
+                raise ValueError("{}: {} and {} are next to each other; the items between two endpoints have "
+                                 "one shape. Write the one that is meant".format(
+                                     func_name, declared[i - 1]._call_text(), text))
+            declared[i] = adapter
             continue
         if adapter is not point:
             if len(point) != 2 or _index(point[1]) != 0:
@@ -385,29 +414,56 @@ def _resolve_adapters(hier, func_name, points):
                              "the second place".format(func_name, adapter._call_text()))
         if i == 0 or i == last:
             raise ValueError(
-                "{}: {} cannot be the {} endpoint: it takes its item size from the endpoints before and after "
+                "{}: {} cannot be the {} endpoint: it takes its {} from the endpoints before and after "
                 "it, as in connect(src, {}, dst)".format(
                     func_name, adapter._call_text(), 'only' if last == 0 else 'last' if i else 'first',
-                    adapter._call_text()))
-        if i - 1 in fresh:
+                    adapter._takes, adapter._call_text()))
+        before = i - 1 if i - 1 in fresh else i - 2 if i - 1 in declared and i - 2 in fresh else None
+        if before is not None:
             raise ValueError(
-                "{}: {} and {} are next to each other; an adapter takes its item size from the blocks before "
+                "{}: {} and {} are next to each other; an adapter takes its {} from the blocks before "
                 "and after it. Put a block between them, or connect the first one in a call of its own and "
-                "use it as a block afterwards".format(func_name, fresh[i - 1]._call_text(), adapter._call_text()))
+                "use it as a block afterwards".format(
+                    func_name, fresh[before]._call_text(), adapter._call_text(), adapter._takes))
         fresh[i] = adapter
 
+    def neighbour(adapter, i, as_source):
+        return _neighbour_port(hier, func_name, adapter, points[i], as_source)
+
     # The sizes of all of them, then the blocks: no block is made if
-    # one of the adapters does not fit
+    # one of the adapters does not fit. A declaration next to an adapter
+    # that becomes a block tells that one what it is given (in front of
+    # it), or stands for whatever follows (after it).
+    check = func_name == 'connect'
     sized = []
     for i, adapter in fresh.items():
-        upstream = _neighbour_port(hier, func_name, adapter, points[i - 1], True)
-        downstream = _neighbour_port(hier, func_name, adapter, points[i + 1], False)
+        if i - 1 in declared:
+            upstream = declared[i - 1]._declare(func_name, neighbour(declared[i - 1], i - 2, True), None)
+        else:
+            upstream = neighbour(adapter, i - 1, True)
+        if i + 1 in declared:
+            downstream = neighbour(declared[i + 1], i + 2, False)
+            downstream = type(downstream)(downstream.block, downstream.direction, downstream.index, downstream.name,
+                                          downstream.itemsize)
+        else:
+            downstream = neighbour(adapter, i + 1, False)
         sized.append((i, adapter, upstream, downstream, adapter._sizes(func_name, upstream, downstream)))
+    for i, adapter in declared.items():
+        if check and i - 1 not in fresh and i + 1 not in fresh:
+            adapter._declare(func_name, neighbour(adapter, i - 1, True), neighbour(adapter, i + 1, False))
     pending = []
     for i, adapter, upstream, downstream, made in sized:
         points[i] = adapter._make(func_name, upstream, downstream, made)
         pending.append((adapter, points[i], made))
-    return points, pending
+    for i, adapter in declared.items():
+        if i - 1 in fresh:
+            # what the new block before it makes is known now
+            adapter._declare(func_name, _make_stream_ports(points[i - 1], 'output', 0),
+                             neighbour(adapter, i + 1, False))
+    # The declarations have said what they had to say
+    reshaped = {i - position for position, i in enumerate(sorted(declared))}
+    points = [point for i, point in enumerate(points) if i not in declared]
+    return points, pending, reshaped
 
 
 def _item_type(hier, block, port, as_source):
@@ -425,7 +481,7 @@ def _item_type(hier, block, port, as_source):
     return signature.port_types(port + 1)[port]
 
 
-def _connect_warning(hier, src_block, src_port, dst_block, dst_port):
+def _connect_warning(hier, src_block, src_port, dst_block, dst_port, reshaped=False):
     """
     The text of the gr.PortTypeWarning for a connection made in hier,
     or None. There are three: items of the same size but another type on
@@ -435,6 +491,8 @@ def _connect_warning(hier, src_block, src_port, dst_block, dst_port):
     not the same one; and a port of hier itself,
     declared with a numpy type, connected inside to a port of any block
     with items of another size, which the C++ connect does not check.
+    reshaped: the connection was written with a gr.reshape or a
+    gr.flatten, which has checked the shapes.
     """
     try:
         src_type = _item_type(hier, src_block, src_port, True)
@@ -465,14 +523,15 @@ def _connect_warning(hier, src_block, src_port, dst_block, dst_port):
             # In another arrangement. A vector does not say how its
             # samples are arranged, so (4, 8) and 32 go together; two
             # shapes of more than one dimension have to be the same.
-            if len(src_type.shape) < 2 or len(dst_type.shape) < 2 or src_type.shape == dst_type.shape:
+            if reshaped or len(src_type.shape) < 2 or len(dst_type.shape) < 2 or src_type.shape == dst_type.shape:
                 return None
             return ("connect: {} is {} and {} {} {}: both are {} bytes per item, so they are connected, but "
                     "the items will be read with the other shape, sample by sample in the same order (the "
-                    "last axis varies fastest). If this is intended, ignore gr.PortTypeWarning with "
-                    "warnings.filterwarnings".format(src._port_text(), src._type_text(True), dst._port_text(),
-                                                     'is' if dst_block is hier else 'expects',
-                                                     dst._type_text(True), src.itemsize))
+                    "last axis varies fastest). If this is intended, say so with gr.reshape({}) between the "
+                    "two in connect; gr.transpose changes the order of the axes".format(
+                        src._port_text(), src._type_text(True), dst._port_text(),
+                        'is' if dst_block is hier else 'expects', dst._type_text(True), src.itemsize,
+                        dst.shape))
         return ("connect: {} is {} and {} {} {}: both are {} bytes per item, so they are connected, but "
                 "the items will be read as the other type. If this is intended, ignore gr.PortTypeWarning "
                 "with warnings.filterwarnings".format(src._port_text(), src._type_text(True), dst._port_text(),
@@ -508,6 +567,7 @@ def _multiple_endpoints(func):
     @functools.wraps(func)
     def wrapped(self, *points):
         adapters = ()
+        reshaped = ()
         has_adapters = False
         for point in points:
             if type(point) is list and _is_fan(point):
@@ -516,9 +576,11 @@ def _multiple_endpoints(func):
                                                  len(point) > 0 and isinstance(point[0], _adapter)):
                 has_adapters = True
         if has_adapters:
-            # gr.to_vector, gr.to_stream: from here on the blocks
-            # they stand for are the endpoints
-            points, adapters = _resolve_adapters(self, func.__name__, points)
+            # gr.to_vector, gr.to_stream, gr.transpose: from here on
+            # the blocks they stand for are the endpoints. gr.reshape,
+            # gr.flatten: checked and left out, the endpoint after each
+            # is noted in reshaped.
+            points, adapters, reshaped = _resolve_adapters(self, func.__name__, points)
 
         if not points:
             raise ValueError("At least one block required for " + func.__name__)
@@ -556,27 +618,29 @@ def _multiple_endpoints(func):
 
             passed = [[_endpoint_block(e) for e in p] if fan else _endpoint_block(p)
                       for p, fan in zip(points, fans)]
-            # Each edge: the four arguments of func, then the blocks as they were passed
+            # Each edge: the four arguments of func, then the blocks as they were passed,
+            # and whether a gr.reshape or gr.flatten was written between the two
             edges = []
-            for src, src_is_fan, src_blk, dst, dst_is_fan, dst_blk in zip(
-                    endp, fans, passed, endp[1:], fans[1:], passed[1:]):
+            for position, (src, src_is_fan, src_blk, dst, dst_is_fan, dst_blk) in enumerate(zip(
+                    endp, fans, passed, endp[1:], fans[1:], passed[1:]), 1):
                 if src_is_fan:
                     # fan-in: element i goes to input (given port + i) of dst
                     dst, dst_port = dst
                     dst_port = number(dst_blk, dst_port, False)
                     for i, ((elem, elem_port), elem_blk) in enumerate(zip(src, src_blk)):
                         edges.append((elem, number(elem_blk, elem_port, True),
-                                      dst, (dst_port + i) if i else dst_port, elem_blk, dst_blk))
+                                      dst, (dst_port + i) if i else dst_port, elem_blk, dst_blk, False))
                 elif dst_is_fan:
                     # fan-out: the one output of src goes to every element
                     src, src_port = src
                     src_port = number(src_blk, src_port, True)
                     for (elem, elem_port), elem_blk in zip(dst, dst_blk):
-                        edges.append((src, src_port, elem, number(elem_blk, elem_port, False), src_blk, elem_blk))
+                        edges.append((src, src_port, elem, number(elem_blk, elem_port, False), src_blk, elem_blk,
+                                      False))
                 else:
                     (src, src_port), (dst, dst_port) = src, dst
                     edges.append((src, number(src_blk, src_port, True),
-                                  dst, number(dst_blk, dst_port, False), src_blk, dst_blk))
+                                  dst, number(dst_blk, dst_port, False), src_blk, dst_blk, position in reshaped))
 
             # Nothing was connected so far and all that can be checked
             # was: the new adapters are blocks of this flowgraph now
@@ -587,7 +651,7 @@ def _multiple_endpoints(func):
                 if passed_blocks is not None:
                     passed_blocks[_block_key(block.to_basic_block())] = adapter
 
-            for src, src_port, dst, dst_port, src_block, dst_block in edges:
+            for src, src_port, dst, dst_port, src_block, dst_block, is_reshaped in edges:
                 if not explain:
                     func(self, src, src_port, dst, dst_port)
                     continue
@@ -608,7 +672,7 @@ def _multiple_endpoints(func):
                 # Written out to cost next to nothing for C++ blocks.
                 if dst_block is self or (isinstance(src_block, _typed_blocks) and
                                          (src_block is self or isinstance(dst_block, _typed_blocks))):
-                    message = _connect_warning(self, src_block, src_port, dst_block, dst_port)
+                    message = _connect_warning(self, src_block, src_port, dst_block, dst_port, is_reshaped)
                     if message is not None:
                         _warnings.warn(message, PortTypeWarning, stacklevel=_WARN_STACKLEVEL)
             _remember_python_blocks(self, [
@@ -1063,6 +1127,7 @@ class hier_block2(object):
         dimension, and not the same one, as (4, 8) into (8, 4), are connected with a
         gr.PortTypeWarning. A plain vector goes with any shape of as many samples (32 into
         (4, 8) and back) without a warning. Nothing is known of the shapes of a C++ block.
+        To say that another shape is meant, write gr.reshape(shape) between the two.
 
         Inside a hier block, the item size of its own ports is not compared with that of
         the inner ports when they are connected, only when the flowgraph is started. If the
@@ -1078,6 +1143,20 @@ class hier_block2(object):
 
         Nothing is inserted unless it is written. All adapters of a call are worked out,
         and their errors raised, before anything is connected. See gr.to_vector.
+
+        Adapters for the shape of the items, between blocks that declare one (gr.matrix,
+        gr.tensor, gr.vector with a shape):
+
+            tb.connect(src, gr.reshape((4, 8)), blk)        # read with another shape
+            tb.connect(blk, gr.flatten(), sink)             # read as a plain vector
+            tb.connect(blk, gr.transpose(1, 0), sink2)      # rows and columns swapped
+
+        gr.reshape and gr.flatten move nothing and insert no block: they say that the
+        shape of the next input is meant, are checked (same number of elements, the shape
+        the input declares), and the two neighbours are connected to each other, without
+        the gr.PortTypeWarning for two shapes that differ. connections() and blocks() list
+        what was connected: the two neighbours. gr.transpose and gr.moveaxis move the
+        elements and become one Python block of the runtime. See gr.reshape, gr.transpose.
 
         A list of endpoints in place of an endpoint is a fan, and wires its elements
         in parallel:
@@ -1151,7 +1230,9 @@ class hier_block2(object):
 
         As in connect, the port of a (block, port) tuple may be the name of a stream port,
         and block[port] and a chain made with >> are accepted: tb.disconnect(src >> filt).
-        An adapter (gr.to_vector, gr.to_stream) that was used in connect stands for its block.
+        An adapter (gr.to_vector, gr.to_stream, gr.transpose, gr.moveaxis) that was used in
+        connect stands for its block. A gr.reshape or gr.flatten is not a block and is left
+        out: disconnect(src, gr.reshape((4, 8)), blk) is disconnect(src, blk).
 
         A list of endpoints is a fan, with the same rules as in connect: the arguments
         that were given to connect, given to disconnect, undo what that call connected.
