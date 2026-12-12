@@ -19,6 +19,7 @@ from . import gr_python as gr
 from . import tag_utils as _tag_utils
 from . import _tag_types
 from .tag_keys import tag_key as _tag_key
+from . import declared_tags as _declared_tags
 from .gr_python import io_signature  # , io_signaturev
 from .gr_python import block_gateway
 
@@ -116,7 +117,13 @@ class gateway_block(object):
     # tags() and add_tag(); None when work() is not running.
     _work_items = None
 
-    def __init__(self, name, in_sig, out_sig, block_type):
+    # What the block declared with in_tags and out_tags; None if it did not.
+    _in_tags = None
+    _out_tags = None
+
+    def __init__(self, name, in_sig, out_sig, block_type, in_tags=None, out_tags=None):
+        if in_tags is not None or out_tags is not None:
+            _declared_tags._declare_block(self, in_tags, out_tags)
         self._decim = 1
         self._interp = 1
         self._block_type = block_type
@@ -279,6 +286,9 @@ class gateway_block(object):
         left out; with the name of the key, a str, they are read as they
         are.
 
+        A block that was given in_tags reads the tags it declared there as
+        with their gr.tag_key, if key is their name.
+
         These are the tags on the items that were not there in an earlier
         call. A block with a history of more than one item is also given
         the last history() - 1 items of before, and no tags for those. A tag
@@ -310,6 +320,12 @@ class gateway_block(object):
         if key is None:
             found = gateway.get_tags_in_range(port, start, end)
         elif isinstance(key, _tag_key):
+            found = gateway.get_tags_in_range(port, start, end, key._symbol)
+            found.sort(key=_tag_offset)
+            return self._typed_tags(port, key, found, start - nhistory, mismatch)
+        elif self._in_tags is not None and isinstance(self._in_tags.typed(port, key), _tag_key):
+            # a name that the block declared with in_tags: as the gr.tag_key
+            key = self._in_tags.typed(port, key)
             found = gateway.get_tags_in_range(port, start, end, key._symbol)
             found.sort(key=_tag_offset)
             return self._typed_tags(port, key, found, start - nhistory, mismatch)
@@ -379,6 +395,10 @@ class gateway_block(object):
             PACKET_LEN = gr.tag_key('packet_len', int)
             self.add_tag(0, index, PACKET_LEN, 64)      # a TypeError for '64'
 
+        A block that was given out_tags adds only the tags it declared
+        there, by their name or their gr.tag_key, with a value of the type
+        it declared: another key is a ValueError.
+
         This is add_item_tag() with an index in place of the offset, and
         adds to the tags that the tag propagation policy of the block has
         the scheduler copy from the inputs.
@@ -402,6 +422,9 @@ class gateway_block(object):
                              "output_items[%d], and can't be negative" % (index, port))
         gateway = self.gateway
         offset = gateway.nitems_written(port) + index
+        if self._out_tags is not None:
+            # only what was declared, and as the gr.tag_key it was declared with
+            key = self._out_tags.checked(self, port, key, 'add_tag')
         if isinstance(key, _tag_key):
             try:
                 if isinstance(value, pmt.pmt_base):
@@ -482,14 +505,30 @@ class basic_block(gateway_block):
 
     For backward compatibility, a sequence of numpy type names is also
     accepted as an io signature.
+
+    The stream tags of the block can be declared: in_tags are those it
+    needs, out_tags those it adds, as a mapping of the name of a key to the
+    type of its value or a list of gr.tag_key, for all inputs or outputs:
+
+        gr.sync_block.__init__(self, "burst", [np.complex64], [np.complex64],
+                               in_tags={'packet_len': int},
+                               out_tags=[gr.tag_key('burst_start', bool)])
+
+    or per port, {0: {'packet_len': int}, 1: [...]}, with nothing for the
+    ports left out. A block that was given out_tags can add no other tags;
+    one that was given in_tags reads these with values of their types, see
+    tags(). gr.tag_info(block) gives what was declared, gr.check_tags()
+    looks for tags that are needed and not emitted. See gr.declared_tags.
     """
 
-    def __init__(self, name, in_sig, out_sig):
+    def __init__(self, name, in_sig, out_sig, *, in_tags=None, out_tags=None):
         gateway_block.__init__(self,
                                name=name,
                                in_sig=in_sig,
                                out_sig=out_sig,
-                               block_type=gr.GW_BLOCK_GENERAL
+                               block_type=gr.GW_BLOCK_GENERAL,
+                               in_tags=in_tags,
+                               out_tags=out_tags
                                )
 
     def consume_items(self, nitems):
@@ -507,14 +546,30 @@ class sync_block(gateway_block):
 
     For backward compatibility, a sequence of numpy type names is also
     accepted as an io signature.
+
+    The stream tags of the block can be declared: in_tags are those it
+    needs, out_tags those it adds, as a mapping of the name of a key to the
+    type of its value or a list of gr.tag_key, for all inputs or outputs:
+
+        gr.sync_block.__init__(self, "burst", [np.complex64], [np.complex64],
+                               in_tags={'packet_len': int},
+                               out_tags=[gr.tag_key('burst_start', bool)])
+
+    or per port, {0: {'packet_len': int}, 1: [...]}, with nothing for the
+    ports left out. A block that was given out_tags can add no other tags;
+    one that was given in_tags reads these with values of their types, see
+    tags(). gr.tag_info(block) gives what was declared, gr.check_tags()
+    looks for tags that are needed and not emitted. See gr.declared_tags.
     """
 
-    def __init__(self, name, in_sig, out_sig):
+    def __init__(self, name, in_sig, out_sig, *, in_tags=None, out_tags=None):
         gateway_block.__init__(self,
                                name=name,
                                in_sig=in_sig,
                                out_sig=out_sig,
-                               block_type=gr.GW_BLOCK_SYNC
+                               block_type=gr.GW_BLOCK_SYNC,
+                               in_tags=in_tags,
+                               out_tags=out_tags
                                )
         self._decim = 1
         self._interp = 1
@@ -535,14 +590,30 @@ class decim_block(gateway_block):
 
     For backward compatibility, a sequence of numpy type names is also
     accepted as an io signature.
+
+    The stream tags of the block can be declared: in_tags are those it
+    needs, out_tags those it adds, as a mapping of the name of a key to the
+    type of its value or a list of gr.tag_key, for all inputs or outputs:
+
+        gr.sync_block.__init__(self, "burst", [np.complex64], [np.complex64],
+                               in_tags={'packet_len': int},
+                               out_tags=[gr.tag_key('burst_start', bool)])
+
+    or per port, {0: {'packet_len': int}, 1: [...]}, with nothing for the
+    ports left out. A block that was given out_tags can add no other tags;
+    one that was given in_tags reads these with values of their types, see
+    tags(). gr.tag_info(block) gives what was declared, gr.check_tags()
+    looks for tags that are needed and not emitted. See gr.declared_tags.
     """
 
-    def __init__(self, name, in_sig, out_sig, decim):
+    def __init__(self, name, in_sig, out_sig, decim, *, in_tags=None, out_tags=None):
         gateway_block.__init__(self,
                                name=name,
                                in_sig=in_sig,
                                out_sig=out_sig,
-                               block_type=gr.GW_BLOCK_DECIM
+                               block_type=gr.GW_BLOCK_DECIM,
+                               in_tags=in_tags,
+                               out_tags=out_tags
                                )
         self._decim = decim
         self._interp = 1
@@ -568,14 +639,30 @@ class interp_block(gateway_block):
 
     For backward compatibility, a sequence of numpy type names is also
     accepted as an io signature.
+
+    The stream tags of the block can be declared: in_tags are those it
+    needs, out_tags those it adds, as a mapping of the name of a key to the
+    type of its value or a list of gr.tag_key, for all inputs or outputs:
+
+        gr.sync_block.__init__(self, "burst", [np.complex64], [np.complex64],
+                               in_tags={'packet_len': int},
+                               out_tags=[gr.tag_key('burst_start', bool)])
+
+    or per port, {0: {'packet_len': int}, 1: [...]}, with nothing for the
+    ports left out. A block that was given out_tags can add no other tags;
+    one that was given in_tags reads these with values of their types, see
+    tags(). gr.tag_info(block) gives what was declared, gr.check_tags()
+    looks for tags that are needed and not emitted. See gr.declared_tags.
     """
 
-    def __init__(self, name, in_sig, out_sig, interp):
+    def __init__(self, name, in_sig, out_sig, interp, *, in_tags=None, out_tags=None):
         gateway_block.__init__(self,
                                name=name,
                                in_sig=in_sig,
                                out_sig=out_sig,
-                               block_type=gr.GW_BLOCK_DECIM
+                               block_type=gr.GW_BLOCK_DECIM,
+                               in_tags=in_tags,
+                               out_tags=out_tags
                                )
         self._decim = 1
         self._interp = interp
