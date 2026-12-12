@@ -12,6 +12,48 @@
 
 """
 Core contents.
+
+This is the GNU Radio runtime: flowgraphs (top_block, hier_block2), the
+base classes for blocks written in Python (sync_block, decim_block,
+interp_block, basic_block), stream tags (tag_t, tag_to_python,
+python_to_tag), I/O signatures, logging and preferences. The signal
+processing blocks are in the other gnuradio modules, such as
+gnuradio.blocks.
+
+A flowgraph is a top_block with connected blocks in it. This one has two
+blocks, both written here in Python: a source, which ends the flowgraph by
+returning -1 from work() when its data is used up, and a sink.
+
+    >>> import numpy
+    >>> from gnuradio import gr
+    >>> class source(gr.sync_block):
+    ...     def __init__(self, data):
+    ...         gr.sync_block.__init__(self, "source", None, [numpy.float32])
+    ...         self.data = list(data)
+    ...     def work(self, input_items, output_items):
+    ...         n = min(len(self.data), len(output_items[0]))
+    ...         output_items[0][:n] = self.data[:n]
+    ...         del self.data[:n]
+    ...         return n or -1
+    >>> class sink(gr.sync_block):
+    ...     def __init__(self):
+    ...         gr.sync_block.__init__(self, "sink", [numpy.float32], None)
+    ...         self.data = []
+    ...     def work(self, input_items, output_items):
+    ...         self.data.extend(input_items[0].tolist())
+    ...         return len(input_items[0])
+    >>> tb = gr.top_block("example")
+    >>> src, snk = source([1, 2, 3]), sink()
+    >>> tb.connect(src, snk)
+    >>> tb.run()
+    >>> snk.data
+    [1.0, 2.0, 3.0]
+
+See help(gr.top_block) for running flowgraphs, help(gr.hier_block2) for
+connecting blocks and for blocks made of other blocks, help(gr.sync_block),
+help(gr.decim_block), help(gr.interp_block) and help(gr.basic_block) for
+writing blocks, and help(gr.tag_to_python) and help(gr.python_to_tag) for
+stream tags.
 """
 
 # This is the main GNU Radio python module.
