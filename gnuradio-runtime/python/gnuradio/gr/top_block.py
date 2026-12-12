@@ -346,9 +346,10 @@ class top_block(hier_block2):
         block is asked to produce in one call of its work function. Smaller
         values lower the latency of the flowgraph.
 
-        Raises a RuntimeError if the flowgraph is already running, or was
-        not waited for after it was stopped, and if a block has an input or
-        output that is not connected.
+        Raises a gr.TopBlockStateError if the flowgraph is already running,
+        or was not waited for after it was stopped, and a gr.FlowgraphError
+        if a block has an input or output that is not connected. Both are
+        RuntimeErrors.
 
             >>> class counter(gr.sync_block):
             ...     def __init__(self):
@@ -369,10 +370,11 @@ class top_block(hier_block2):
             >>> tb.start()
             >>> while snk.value is None:    # the flowgraph runs in its own threads
             ...     time.sleep(0.01)
-            >>> tb.start()
-            Traceback (most recent call last):
-                ...
-            RuntimeError: top_block::start: top block already running or wait() not called after previous stop()
+            >>> try:
+            ...     tb.start()
+            ... except gr.TopBlockStateError as error:      # a RuntimeError
+            ...     print(error)
+            top_block::start: top block already running or wait() not called after previous stop()
             >>> tb.stop()
             >>> tb.wait()
             >>> snk.value >= 0
@@ -497,7 +499,7 @@ class top_block(hier_block2):
         changes take effect, and the flowgraph continues, when unlock() has
         been called as often as lock(). Both must not be called from the
         work function or a message handler of a block. An unlock() without
-        a lock() raises a RuntimeError.
+        a lock() raises a gr.TopBlockStateError, which is a RuntimeError.
 
             >>> class ones(gr.sync_block):
             ...     def __init__(self):
@@ -533,10 +535,11 @@ class top_block(hier_block2):
             ...     time.sleep(0.01)
             >>> tb.stop()
             >>> tb.wait()
-            >>> tb.unlock()
-            Traceback (most recent call last):
-                ...
-            RuntimeError: unpaired unlock() call
+            >>> try:
+            ...     tb.unlock()
+            ... except gr.TopBlockStateError as error:
+            ...     print(error)
+            unpaired unlock() call
         """
         if self._raise_block_errors:
             # blocks that were connected while the flowgraph was locked

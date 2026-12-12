@@ -59,6 +59,18 @@ def warn_deprecated(message, *, since=None, category=DeprecationWarning, stackle
     stacklevel has the meaning it has for warnings.warn(): 1 attributes the
     warning to the line calling warn_deprecated(), the default of 2 to the
     caller of the function that contains that line.
+
+        >>> import warnings
+        >>> def tune(freq, filename=None):
+        ...     if filename:
+        ...         gr.warn_deprecated("the filename argument has no effect", since="3.11")
+        ...     return freq
+        >>> with warnings.catch_warnings(record=True) as caught:
+        ...     warnings.simplefilter("always")
+        ...     tune(915e6, "old.dat")
+        915000000.0
+        >>> print(caught[0].category.__name__, caught[0].message, sep=": ")
+        DeprecationWarning: Deprecated since GNU Radio 3.11: the filename argument has no effect
     """
     _check_arguments(message, since, category)
     if since:
@@ -161,6 +173,21 @@ def deprecated(message, *, since=None, category=DeprecationWarning):
     depend on it and works on all Python versions GNU Radio supports. It
     differs by the since argument and the generated message text, and static
     type checkers do not know it; __deprecated__ follows the same convention.
+
+        >>> import warnings
+        >>> @gr.deprecated("use set_frequency() instead", since="3.11")
+        ... def set_freq(f):
+        ...     return f
+        >>> with warnings.catch_warnings(record=True) as caught:
+        ...     warnings.simplefilter("always")
+        ...     set_freq(915e6)
+        915000000.0
+        >>> print(caught[0].message)
+        set_freq() is deprecated since GNU Radio 3.11: use set_frequency() instead
+        >>> set_freq.__deprecated__
+        'use set_frequency() instead'
+        >>> set_freq.__doc__
+        'Deprecated since GNU Radio 3.11: use set_frequency() instead'
     """
     _check_arguments(message, since, category)
 

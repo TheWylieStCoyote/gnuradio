@@ -712,7 +712,7 @@ class hier_block2(object):
     The public methods of the C++ hierarchical block are made attributes of
     the object when it is created, so they can be called on it: name(),
     symbol_name(), unique_id(), input_signature(), output_signature(),
-    to_basic_block(), disconnect_all(), lock(), unlock(),
+    to_basic_block(), lock(), unlock(),
     message_port_register_in() and the other message port methods,
     set_processor_affinity(), set_min_output_buffer(),
     set_max_output_buffer(), set_log_level() and more. A method that a
@@ -723,9 +723,11 @@ class hier_block2(object):
         >>> blk.input_signature().sizeof_stream_item(0)
         4
 
-    connect(), disconnect(), msg_connect() and msg_disconnect() are defined
-    here; they take Python blocks and the endpoint forms described in their
-    docstrings.
+    connect(), disconnect(), disconnect_all(), msg_connect() and
+    msg_disconnect() are defined here; they take Python blocks and the
+    endpoint forms described in their docstrings. connections(),
+    msg_connections() and blocks() list what was connected, and locked()
+    is lock() and unlock() as a context manager.
 
     Attributes:
 
@@ -925,10 +927,13 @@ class hier_block2(object):
 
         The blocks of these examples only have ports, they do no work:
 
-            >>> src = gr.sync_block("src", None, [numpy.float32])
-            >>> split = gr.sync_block("split", [numpy.float32], [numpy.float32, numpy.float32])
-            >>> add = gr.sync_block("add", [numpy.float32, numpy.float32], [numpy.float32])
-            >>> dst = gr.sync_block("dst", [numpy.float32], None)
+            >>> class ports(gr.sync_block):
+            ...     def work(self, input_items, output_items):
+            ...         return -1
+            >>> src = ports("src", None, [numpy.float32])
+            >>> split = ports("split", [numpy.float32], [numpy.float32, numpy.float32])
+            >>> add = ports("add", [numpy.float32, numpy.float32], [numpy.float32])
+            >>> dst = ports("dst", [numpy.float32], None)
             >>> tb = gr.top_block()
 
         Two blocks: output 0 of the first is connected to input 0 of the
@@ -956,10 +961,12 @@ class hier_block2(object):
             >>> tb.connect(control)
 
         A ValueError is raised if there are no arguments, if the arguments
-        cannot be used as endpoints, if a port number is too large, if the
-        item sizes of the two ports differ and if the input is already
-        connected. That every port of a block is connected is checked when
-        the flowgraph is started.
+        cannot be used as endpoints, if a port number is too large
+        (gr.InvalidPortError), if the item sizes of the two ports differ
+        (gr.ItemsizeMismatchError) and if the input is already connected
+        (gr.AlreadyConnectedError); the three classes are ValueErrors. That
+        every port of a block is connected is checked when the flowgraph is
+        started.
 
             >>> tb.connect()
             Traceback (most recent call last):
@@ -969,10 +976,11 @@ class hier_block2(object):
             Traceback (most recent call last):
                 ...
             ValueError: Unable to coerce endpoints: 'str' object has no attribute 'to_basic_block'
-            >>> tb.connect(add, (dst, 1))
-            Traceback (most recent call last):
-                ...
-            ValueError: port number 1 exceeds max of 0
+            >>> try:
+            ...     tb.connect(add, (dst, 1))
+            ... except gr.InvalidPortError as error:        # a ValueError
+            ...     print(error)
+            port number 1 exceeds max of 0
 
         Connecting a block written in Python does not keep its Python
         object alive: keep a reference to it, in a variable or an attribute,
@@ -1093,11 +1101,15 @@ class hier_block2(object):
 
         The arguments are those of connect(): blocks, (block, port) tuples,
         a chain of them, or a single block that was added on its own. A
-        ValueError is raised for a connection that does not exist.
+        gr.NotConnectedError, which is a ValueError, is raised for a
+        connection that does not exist.
 
-            >>> src = gr.sync_block("src", None, [numpy.float32])
-            >>> mid = gr.sync_block("mid", [numpy.float32], [numpy.float32])
-            >>> dst = gr.sync_block("dst", [numpy.float32], None)
+            >>> class ports(gr.sync_block):
+            ...     def work(self, input_items, output_items):
+            ...         return -1
+            >>> src = ports("src", None, [numpy.float32])
+            >>> mid = ports("mid", [numpy.float32], [numpy.float32])
+            >>> dst = ports("dst", [numpy.float32], None)
             >>> tb = gr.top_block()
             >>> tb.connect(src, mid, dst)
             >>> tb.disconnect(mid, dst)
@@ -1162,10 +1174,11 @@ class hier_block2(object):
 
             >>> other = receiver()
             >>> tb.msg_connect((tx, "out"), (other, "in"))
-            >>> tb.msg_connect(tx, "nope", other, "in")
-            Traceback (most recent call last):
-                ...
-            ValueError: invalid msg port in connect() or disconnect()
+            >>> try:
+            ...     tb.msg_connect(tx, "nope", other, "in")
+            ... except gr.InvalidPortError as error:        # a ValueError
+            ...     print(error)
+            invalid msg port in connect() or disconnect()
 
         In a hierarchical block, 'self' with a port registered by
         message_port_register_hier_in() or message_port_register_hier_out()

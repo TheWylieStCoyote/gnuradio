@@ -15,6 +15,31 @@ use: gr_unittest.run_block(...), gr_unittest.array_source(...).
 
 Nothing here needs gr-blocks: the source and the sink are small Python
 blocks, which is fine for test vectors and too slow for anything else.
+
+    >>> import numpy
+    >>> from gnuradio import gr, gr_unittest
+    >>> class scale(gr.sync_block):
+    ...     def __init__(self, gain):
+    ...         gr.sync_block.__init__(self, in_sig=[numpy.float32], out_sig=[numpy.float32])
+    ...         self.gain = gain
+    ...     def work(self, input_items, output_items):
+    ...         output_items[0][:] = self.gain * input_items[0]
+    ...         return len(output_items[0])
+    >>> out = gr_unittest.run_block(scale(2.0), numpy.array([1, 2, 3], dtype=numpy.float32))
+    >>> out.dtype, out.tolist()
+    (dtype('float32'), [2.0, 4.0, 6.0])
+
+By hand, with a tag on the second item:
+
+    >>> src = gr_unittest.array_source([1, 2, 3], numpy.float32, tags=[(1, "mark", 7)])
+    >>> snk = gr_unittest.array_sink(numpy.float32)
+    >>> tb = gr.top_block()
+    >>> tb.connect(src, scale(3.0), snk)
+    >>> tb.run()
+    >>> snk.data().tolist()
+    [3.0, 6.0, 9.0]
+    >>> [(tag.offset, pmt.to_python(tag.key), pmt.to_python(tag.value)) for tag in snk.tags()]
+    [(1, 'mark', 7)]
 """
 
 import collections
@@ -117,6 +142,7 @@ class array_source(sync_block):
     """
 
     def __init__(self, data, dtype=None, tags=None):
+        """Make the source; see the docstring of the class for the arguments."""
         self._data, dtype = _as_items(data, dtype, "array_source")
         sync_block.__init__(self, "array_source", None, [dtype])
         self._tags = sorted((_as_tag(tag) for tag in tags or ()), key=lambda tag: tag.offset)
@@ -126,6 +152,7 @@ class array_source(sync_block):
         self._next_tag = 0
 
     def work(self, input_items, output_items):
+        """Output the next items with their tags; -1 (done) after the last item."""
         out = output_items[0]
         n = min(len(out), len(self._data) - self._pos)
         if n == 0:
@@ -154,6 +181,7 @@ class array_sink(sync_block):
     """
 
     def __init__(self, dtype, max_items=None):
+        """Make the sink; see the docstring of the class for the arguments."""
         self._dtype = numpy.dtype(dtype)
         sync_block.__init__(self, "array_sink", [self._dtype], None)
         self._max_items = max_items
@@ -167,6 +195,7 @@ class array_sink(sync_block):
         self._count = 0
 
     def work(self, input_items, output_items):
+        """Keep a copy of the items and their tags, up to max_items."""
         items = input_items[0]
         take = len(items)
         if self._max_items is not None:

@@ -15,7 +15,9 @@ Core contents.
 
 This is the GNU Radio runtime: flowgraphs (top_block, hier_block2), the
 base classes for blocks written in Python (sync_block, decim_block,
-interp_block, basic_block), stream tags (tag_t, tag_to_python,
+interp_block, basic_block, msg_block, tagged_stream_block) and the
+decorators that make a block from a function (sync_function and its
+relatives), stream tags (tag_t, tag_to_python,
 python_to_tag), I/O signatures, logging and preferences. The signal
 processing blocks are in the other gnuradio modules, such as
 gnuradio.blocks.
@@ -54,6 +56,14 @@ connecting blocks and for blocks made of other blocks, help(gr.sync_block),
 help(gr.decim_block), help(gr.interp_block) and help(gr.basic_block) for
 writing blocks, and help(gr.tag_to_python) and help(gr.python_to_tag) for
 stream tags.
+
+Further help: gr.msg_block and gr.tagged_stream_block (blocks for messages
+and for packets), gr.ports and gr.sync_function (ports from the signature
+of a function), gr.vector, gr.stream_ports, gr.to_vector and gr.to_stream
+(vector ports), gr.block_port and gr.port_chain (block[port] and >> in
+connect), gr.chain (a hier block from blocks in series), gr.timer,
+gr.logging_handler, gr.deprecated, gr.version_info, and
+gnuradio.gr_unittest.run_block for testing one block.
 """
 
 # This is the main GNU Radio python module.

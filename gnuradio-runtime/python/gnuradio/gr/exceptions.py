@@ -11,7 +11,15 @@ Exception classes of the gr module.
 
 They are available as gr.NotDAG and gr.CantHappen. GNU Radio itself does
 not raise them: the errors of flowgraphs and blocks are reported with the
-built-in exceptions, ValueError and RuntimeError mostly.
+built-in exceptions, ValueError and RuntimeError mostly, and with these
+subclasses of the two, which are made by the C++ bindings and are also in
+gr: InvalidPortError, ItemsizeMismatchError, AlreadyConnectedError and
+NotConnectedError (ValueErrors raised by connect() and disconnect()),
+FlowgraphError and TopBlockStateError (RuntimeErrors raised when a
+flowgraph is started or unlocked).
+
+    >>> issubclass(gr.ItemsizeMismatchError, ValueError), issubclass(gr.FlowgraphError, RuntimeError)
+    (True, True)
 """
 
 
