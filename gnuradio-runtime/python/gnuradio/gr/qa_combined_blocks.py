@@ -11,12 +11,16 @@
 The ways of writing and connecting Python blocks, used together: blocks
 from functions, per_item, named ports, gr.vector, stream port objects,
 adapters, fans, gr.chain, raise_block_errors, run_block, the checks
-made when a block class is defined and hier blocks declared with numpy
-types. Each has its own QA file; here they meet.
+made when a block class is defined, hier blocks declared with numpy
+types, tagged stream blocks, block[port] and >>, and path-like file
+names. Each has its own QA file; here they meet.
 """
 
 import contextlib
+import os
+import pathlib
 import sys
+import tempfile
 import types
 import warnings
 
@@ -24,6 +28,7 @@ import numpy as np
 import pmt
 
 from gnuradio import gr, gr_unittest
+from gnuradio.gr.pubsub import pubsub
 
 F32 = np.float32
 C64 = np.complex64
@@ -216,6 +221,70 @@ class typed_limit(gr.hier_block2):
         gr.hier_block2.__init__(self, "typed_limit", in_sig=[F32], out_sig={"limited": F32})
         self.limit = limit()
         self.connect(self, self.limit, (self, "limited"))
+
+
+# ----------------------------------------------------------------------
+# Tagged stream blocks
+# ----------------------------------------------------------------------
+U8 = np.uint8
+KEY = "packet_len"
+
+
+class reverse_packet(gr.tagged_stream_block):
+    """Mapping signatures and the default block name."""
+
+    def __init__(self):
+        super().__init__(in_sig={"packet": U8}, out_sig={"reversed": U8}, length_tag_key=KEY)
+
+    def work(self, input_items, output_items):
+        packet = input_items.packet
+        output_items.reversed[:len(packet)] = packet[::-1]
+        return len(packet)
+
+
+class double_packet(gr.tagged_stream_block):
+    """Ports from gr.ports; the output packet is what work returns."""
+
+    def __init__(self):
+        super().__init__(length_tag_key=KEY)
+
+    def calculate_output_stream_length(self, ninput_items):
+        return 2 * ninput_items[0]
+
+    @gr.ports
+    def work(self, packet: U8) -> U8:
+        return np.concatenate([packet, packet])
+
+
+class failing_packet(gr.tagged_stream_block):
+    def __init__(self):
+        gr.tagged_stream_block.__init__(self, "failing_packet", [U8], [U8], KEY)
+
+    def work(self, input_items, output_items):
+        if len(input_items[0]) > 2:
+            raise OverflowError("failing_packet: a packet of %d items" % len(input_items[0]))
+        output_items[0][:len(input_items[0])] = input_items[0]
+        return len(input_items[0])
+
+
+def packets(*lengths):
+    """Items 0, 1, 2, ... cut into packets of these lengths: (data, in_tags) for run_block."""
+    data = np.arange(sum(lengths), dtype=U8)
+    offsets = np.cumsum((0,) + lengths[:-1]).tolist()
+    return data, [(offset, KEY, length) for offset, length in zip(offsets, lengths)]
+
+
+def length_tags(tags):
+    return [(tag.offset, pmt.to_python(tag.value)) for tag in tags if pmt.symbol_to_string(tag.key) == KEY]
+
+
+# ----------------------------------------------------------------------
+# Flowgraphs that are also containers
+# ----------------------------------------------------------------------
+class settings_top(gr.top_block, pubsub):
+    def __init__(self, **kwargs):
+        gr.top_block.__init__(self, "settings_top", **kwargs)
+        pubsub.__init__(self)
 
 
 @contextlib.contextmanager
@@ -938,6 +1007,434 @@ class test_combined_blocks(gr_unittest.TestCase):
             gr.chain("both", typed_pair(), scale())
             gr.hier_block2("empty", in_sig=None, out_sig=[])
         self.assertEqual([str(w.message) for w in found], [])
+
+    # ------------------------------------------------------------------
+    # Tagged stream blocks
+    # ------------------------------------------------------------------
+    def test_070_tagged_stream_name_names_and_ports(self):
+        blk = reverse_packet()
+        self.assertEqual(blk.name(), "reverse_packet")
+        self.assertEqual((blk.input_names(), blk.output_names()), (("packet",), ("reversed",)))
+        inputs, outputs = gr.stream_ports(blk)
+        self.assertEqual([(p.name, p.dtype, p.vlen) for p in inputs + outputs],
+                         [("packet", np.dtype(U8), 1), ("reversed", np.dtype(U8), 1)])
+        self.assertEqual(blk.inputs[0], gr.stream_port_of(blk["packet"], 'input'))
+        self.assertEqual(blk.length_tag_key, KEY)
+        # gr.ports: the names are those of the parameters, and the name is still the default
+        blk = double_packet()
+        self.assertEqual((blk.name(), blk.input_names(), blk.output_names()), ("double_packet", ("packet",), (None,)))
+        self.assertEqual(gr.stream_ports(blk)[1][0].dtype, np.dtype(U8))
+        # the length tag key stays required
+        with self.assertRaisesRegex(TypeError, "missing 1 required positional argument: 'length_tag_key'"):
+            gr.tagged_stream_block("x", [U8], [U8])
+        with self.assertRaisesRegex(TypeError, "length_tag_key must be a str or a PMT symbol, not NoneType"):
+            gr.tagged_stream_block("x", [U8], [U8], None)
+
+    def test_071_tagged_stream_run_block(self):
+        data, in_tags = packets(3, 1, 4)
+        result = gr_unittest.run_block(reverse_packet(), data, in_tags=in_tags, tags=True)
+        self.assertEqual(result.data.tolist(), [2, 1, 0, 3, 7, 6, 5, 4])
+        self.assertEqual(length_tags(result.tags), [(0, 3), (3, 1), (4, 4)])
+        result = gr_unittest.run_block(double_packet(), data, in_tags=in_tags, tags=True)
+        self.assertEqual(result.data.tolist(), [0, 1, 2, 0, 1, 2, 3, 3, 4, 5, 6, 7, 4, 5, 6, 7])
+        self.assertEqual(length_tags(result.tags), [(0, 6), (6, 2), (8, 8)])
+        # another tag on the first item of a packet follows the packet
+        result = gr_unittest.run_block(double_packet(), data, in_tags=in_tags + [(3, "burst", 7)], tags=True)
+        self.assertEqual([(tag.offset, pmt.to_python(tag.value)) for tag in result.tags
+                          if pmt.symbol_to_string(tag.key) == "burst"], [(6, 7)])
+
+    def test_072_tagged_stream_connected_by_name_and_in_a_chain(self):
+        data, in_tags = packets(2, 3)
+        src = gr_unittest.array_source(data, tags=in_tags)
+        first, second, snk = reverse_packet(), double_packet(), gr_unittest.array_sink(U8)
+        self.tb.connect(src >> first["packet"])
+        self.tb.connect((first, "reversed"), (second, "packet"))
+        self.tb.connect(gr.chain("last", second) >> snk)
+        self.tb.run()
+        self.assertEqual(snk.data().tolist(), [1, 0, 1, 0, 4, 3, 2, 4, 3, 2])
+        self.assertEqual(length_tags(snk.tags()), [(0, 4), (4, 6)])
+        with self.assertRaisesRegex(ValueError, "reverse_packet 'reverse_packet' has no input port named 'reversed'"):
+            self.tb.connect(src >> first["reversed"])
+
+    def test_073_tagged_stream_raise_block_errors(self):
+        data, in_tags = packets(2, 3, 1)
+        # run_block raises what work raised
+        with self.assertRaisesRegex(OverflowError, "a packet of 3 items"):
+            gr_unittest.run_block(failing_packet(), data, in_tags=in_tags)
+        # and what the packet handling of the base class raised
+        with self.assertRaisesRegex(RuntimeError, "reverse_packet: missing length tag 'packet_len' on input 0: "
+                                    "a packet has to start at item 2"):
+            gr_unittest.run_block(reverse_packet(), data, in_tags=in_tags[:1])
+        # in a flowgraph of one's own: both reach the caller of run(), and say which block it was
+        for blk, tags, error in ((failing_packet(), in_tags, OverflowError),
+                                 (reverse_packet(), in_tags[:1], RuntimeError)):
+            tb = gr.top_block(raise_block_errors=True)
+            src, snk = gr_unittest.array_source(data, tags=tags), gr_unittest.array_sink(U8)
+            tb.connect(src >> blk >> snk)
+            with self.assertRaises(error) as caught:
+                tb.run()
+            self.assertIs(caught.exception.block, blk)
+            self.assertEqual(sorted(snk.data().tolist()), [0, 1])
+        # a block that does not fail runs as ever with the option
+        self.assertEqual(gr_unittest.run_block(failing_packet(), *packets(2, 1)[:1],
+                                               in_tags=packets(2, 1)[1]).tolist(), [0, 1, 2])
+
+    def test_074_tagged_stream_bad_results(self):
+        class returns(gr.tagged_stream_block):
+            def __init__(self, value):
+                gr.tagged_stream_block.__init__(self, "returns", [U8], [U8], KEY)
+                self.value = value
+
+            def work(self, input_items, output_items):
+                return self.value
+
+        data, in_tags = packets(2)
+        for value, error, text in (
+                (None, TypeError, "returns: work\\(\\) must return the number of items in the output packet, not None"),
+                (1.0, TypeError, "returns \\(tagged_stream_block 'returns'\\): work\\(\\) returned 1.0 \\(of type "
+                                 "float\\); it must return the number of items in the output packet as an int"),
+                ("two", ValueError, "work\\(\\) returned 'two' \\(of type str\\)")):
+            with self.assertRaisesRegex(error, text):
+                gr_unittest.run_block(returns(value), data, in_tags=in_tags)
+        # a numpy integer is a number of items
+        self.assertEqual(len(gr_unittest.run_block(returns(np.int64(2)), data, in_tags=in_tags)), 2)
+
+    def test_075_tagged_stream_definition_checks(self):
+        with recorded_warnings(gr.BlockDefinitionWarning) as found:
+            class only_work(gr.tagged_stream_block):
+                def __init__(self):
+                    super().__init__(in_sig=[U8], out_sig=[U8], length_tag_key=KEY)
+
+                def work(self, input_items, output_items):
+                    return 0
+
+            class with_length(only_work):
+                def calculate_output_stream_length(self, ninput_items):
+                    return ninput_items[0]
+
+                def parse_length_tags(self, tags):
+                    return super().parse_length_tags(tags)
+
+            class sink(gr.tagged_stream_block):
+                def __init__(self):
+                    super().__init__(in_sig=[U8], out_sig=None, length_tag_key=KEY)
+
+                def work(self, input_items, output_items):
+                    return 0
+
+            only_work(), with_length(), sink(), reverse_packet(), double_packet(), failing_packet()
+        self.assertEqual([str(w.message) for w in found], [])
+
+        with recorded_warnings(gr.BlockDefinitionWarning) as found:
+            class general(gr.tagged_stream_block):
+                def __init__(self):
+                    super().__init__(in_sig=[U8], out_sig=[U8], length_tag_key=KEY)
+
+                def general_work(self, input_items, output_items):
+                    return 0
+
+            class one_argument(gr.tagged_stream_block):
+                def work(self, input_items):
+                    return 0
+
+            class no_work(gr.tagged_stream_block):
+                def __init__(self):
+                    super().__init__(in_sig=[U8], out_sig=[U8], length_tag_key=KEY)
+
+            no_work()
+        texts = [str(w.message) for w in found]
+        self.assertEqual(len(texts), 3, texts)
+        self.assertIn("general defines general_work() but no work(): a gr.tagged_stream_block only calls work(",
+                      texts[0])
+        self.assertIn("one_argument.work(self, input_items) cannot be called the way GNU Radio calls it", texts[1])
+        self.assertIn("no_work defines neither work(self, input_items, output_items) itself nor inherits it from "
+                      "a base class, but it is a gr.tagged_stream_block with stream ports", texts[2])
+        # leaving out both signatures with a classic work is the TypeError of the other blocks
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore', gr.BlockDefinitionWarning)
+
+            class no_signatures(gr.tagged_stream_block):
+                def __init__(self):
+                    super().__init__(length_tag_key=KEY)
+
+                def work(self, input_items, output_items):
+                    return 0
+
+        with self.assertRaisesRegex(TypeError, "no_signatures 'no_signatures': in_sig and out_sig are missing, "
+                                    "and work\\(\\) is not decorated with gr.ports"):
+            no_signatures()
+
+    # ------------------------------------------------------------------
+    # block[port] and >>
+    # ------------------------------------------------------------------
+    def test_080_chain_of_function_and_named_blocks(self):
+        src, blk, plus, snk = ramp(4), scale(), add_one(), keep()
+        self.assertIsInstance(blk["x"], gr.block_port)
+        chain = src["out"] >> blk >> plus[0] >> snk["inp"]
+        self.assertIsInstance(chain, gr.port_chain)
+        self.assertEqual(repr(chain), "<gr.port_chain ramp['out'] >> scale >> add_one[0] >> keep['inp']>")
+        self.tb.connect(chain)
+        # what was passed is what is listed
+        self.assertEqual(self.tb.blocks(), [src, blk, plus, snk])
+        self.assertEqual(self.tb.connections(), [(src, 0, blk, 0), (blk, 0, plus, 0), (plus, 0, snk, 0)])
+        self.assertTrue(all(c.src is a and c.dst is b for c, a, b in zip(
+            self.tb.connections(), (src, blk, plus), (blk, plus, snk))))
+        self.tb.run()
+        self.assertEqual(snk.items, [1.0, 3.0, 5.0, 7.0])
+        self.tb.disconnect(chain)
+        self.assertEqual((self.tb.blocks(), self.tb.connections()), ([], []))
+        # names are looked up by connect, before anything is connected: in the middle of a chain a
+        # name is needed in both directions
+        with self.assertRaisesRegex(ValueError, "scale 'scale' has no output port named 'x'"):
+            self.tb.connect(src >> plus >> blk["x"] >> snk)
+        self.assertEqual(self.tb.connections(), [])
+        self.tb.connect(src >> blk["x"])
+        self.assertEqual(self.tb.connections(), [(src, 0, blk, 0)])
+
+    def test_081_fans_and_chains(self):
+        src, one, two, both, snk = ramp(4), scale(), scale(gain=3.0), add(), keep()
+        # the elements of a fan are endpoints, so block[port] is one
+        self.tb.connect(src["out"], [one["x"], two[0]])
+        self.tb.connect([one, two[0]], both["a"])
+        self.tb.connect(both >> snk)
+        self.assertEqual(ports_of(self.tb.connections()), [(0, 0), (0, 0), (0, 0), (0, 1), (0, 0)])
+        self.tb.run()
+        self.assertEqual(snk.items, [0.0, 5.0, 10.0, 15.0])
+        # >> takes single endpoints: a fan is an argument of connect, not a side of >>
+        for make in (lambda: src >> [one, two], lambda: [one, two] >> both, lambda: (src >> one) >> [two, both],
+                     lambda: gr.port_chain(src, [one, two], both)):
+            with self.assertRaises(TypeError):
+                make()
+        # and a chain is not an element of a fan, nor an endpoint next to one
+        with self.assertRaisesRegex(ValueError, "Unable to coerce .* in a list of endpoints"):
+            self.tb.connect(src, [one >> both, two])
+        with self.assertRaisesRegex(ValueError, "a chain made with >> must be the only argument"):
+            self.tb.connect(src >> one, [two, both])
+
+    def test_082_adapters_in_a_chain(self):
+        with conversion_blocks():
+            src, to_vec, rows, to_str, snk = ramp(16), gr.to_vector(4), reverse(), gr.to_stream(), keep()
+            chain = src >> to_vec >> rows >> to_str >> snk
+            self.assertEqual(chain.endpoints, (src, to_vec, rows, to_str, snk))
+            self.assertFalse(to_vec.resolved)
+            self.tb.connect(chain)
+            self.assertTrue(to_vec.resolved and to_str.resolved)
+            # the adapters are listed as they were passed
+            self.assertEqual(self.tb.blocks(), [src, to_vec, rows, to_str, snk])
+            self.tb.run()
+            self.assertEqual(snk.items[:8], [3.0, 2.0, 1.0, 0.0, 7.0, 6.0, 5.0, 4.0])
+            self.tb.disconnect(chain)
+            self.assertEqual(self.tb.connections(), [])
+
+            # an adapter on the left of >>, next to a tuple and next to block[port]
+            tb, src, snk = gr.top_block(), ramp(8), keep(VEC4)
+            tb.connect((src, "out") >> gr.to_vector(4) >> (snk, "inp"))
+            tb.connect(src["out"] >> gr.to_vector(4) >> keep(VEC4)["inp"])
+            self.assertEqual(len(tb.connections()), 4)
+            tb.run()
+            self.assertEqual(snk.items, [[0.0, 1.0, 2.0, 3.0], [4.0, 5.0, 6.0, 7.0]])
+
+            # the rules of adapters are those of connect: checked before anything is connected
+            tb = gr.top_block()
+            with self.assertRaisesRegex(ValueError, "cannot be the last endpoint"):
+                tb.connect(ramp() >> gr.to_vector(4))
+            with self.assertRaisesRegex(ValueError, "are next to each other"):
+                tb.connect(ramp() >> gr.to_vector(4) >> gr.to_stream() >> keep())
+            with self.assertRaisesRegex(ValueError, "is not a block yet"):
+                tb.disconnect(ramp() >> gr.to_vector(4) >> keep(VEC4))
+            self.assertEqual(tb.connections(), [])
+        # >> only lists: no gr-blocks is needed before connect
+        self.assertIsInstance(gr.to_vector(4) >> gr.to_stream(), gr.port_chain)
+        self.assertIsInstance((ramp(), 0) >> gr.to_vector(4), gr.port_chain)
+        self.assertIsInstance(gr.to_vector(4) >> (keep(VEC4), "inp"), gr.port_chain)
+
+    def test_083_typed_hier_blocks(self):
+        this_file = __file__
+
+        class inside(gr.hier_block2):
+            def __init__(self):
+                gr.hier_block2.__init__(self, "inside", in_sig={"samples": F32}, out_sig={"scaled": F32, "more": F32})
+                self.scale, self.add_one = scale(), add_one()
+                self.connect(self["samples"] >> self.scale["x"])
+                self.connect(self.scale >> self["scaled"])
+                self.connect(self.scale >> self.add_one >> self["more"])
+
+        src, hier, scaled, more = ramp(4), inside(), keep(), keep()
+        self.assertEqual(len(hier.connections()), 4)
+        self.tb.connect(src >> hier["samples"])
+        self.tb.connect(hier["scaled"] >> scaled)
+        self.tb.connect(hier["more"] >> more["inp"])
+        self.tb.run()
+        self.assertEqual((scaled.items, more.items), ([0.0, 2.0, 4.0, 6.0], [1.0, 3.0, 5.0, 7.0]))
+        self.assertEqual(gr.stream_port_of(hier["more"], 'output').dtype, np.dtype(F32))
+        self.assertEqual(gr.stream_port_of(hier["more"], 'output'), gr.stream_ports(hier)[1][1])
+
+        # the warning for another type of the same size is located at the caller of connect
+        as_ints = keep(np.int32)
+        line = sys._getframe().f_lineno + 2
+        with recorded_warnings(Warning) as found:
+            self.tb.connect(hier["more"] >> as_ints)
+        self.assertEqual([(w.category, w.filename, w.lineno) for w in found], [(gr.PortTypeWarning, this_file, line)])
+        # and another size is explained
+        with self.assertRaises(gr.ItemsizeMismatchError) as caught:
+            self.tb.connect(ramp(4, C64) >> inside()["samples"])
+        self.assertIn("is complex64 (a stream), input 0 'samples' of inside 'inside' expects float32 (a stream)",
+                      str(caught.exception))
+        with self.assertRaisesRegex(ValueError, "inside 'inside' has no output port named 'samples'"):
+            self.tb.connect(hier["samples"] >> keep())
+
+    def test_084_chain_and_port_chain_are_two_things(self):
+        self.assertIsNot(gr.chain, gr.port_chain)
+        src, snk = ramp(4), keep()
+        series = gr.chain("series", scale(), add_one())
+        self.assertIsInstance(series, gr.hier_block2)
+        chain = src >> series >> snk
+        self.assertIsInstance(chain, gr.port_chain)
+        self.assertIsInstance(series[0], gr.block_port)
+        self.tb.connect(chain)
+        self.tb.run()
+        self.assertEqual(snk.items, [1.0, 3.0, 5.0, 7.0])
+        self.assertEqual(self.tb.blocks(), [src, series, snk])
+        # gr.chain takes blocks; what >> and block[port] make are not blocks
+        with self.assertRaisesRegex(TypeError, "chain element 0 is not a block"):
+            gr.chain("wrong", scale() >> add_one())
+        with self.assertRaisesRegex(TypeError, "chain element 1 is not a block"):
+            gr.chain("wrong", scale(), add_one()[0])
+
+    def test_085_with_statement_and_raise_block_errors(self):
+        src, blk, snk = ramp(4), scale(), keep()
+        with gr.top_block() as tb:
+            # connecting needs the lock in a flowgraph that runs
+            with tb.locked():
+                tb.connect(src["out"] >> blk >> snk["inp"])
+            tb.wait()
+        self.assertEqual(snk.items, [0.0, 2.0, 4.0, 6.0])
+
+        tb = gr.top_block(raise_block_errors=True)
+        blk, snk = fails(), keep()
+        tb.connect(ramp(4) >> blk["x"])
+        tb.connect(blk >> snk)
+        with self.assertRaises(KeyError) as caught:
+            tb.run()
+        self.assertIs(caught.exception.block, blk)
+
+    def test_086_stream_port_of_block_port(self):
+        blk = power()
+        port = gr.stream_port_of(blk["iq"], 'input')
+        self.assertEqual((port.name, port.index, port.vlen, port.dtype.base), ("iq", 0, 4, np.dtype(C64)))
+        self.assertEqual(port, gr.stream_port_of((blk, "iq"), 'input'))
+        self.assertEqual(gr.stream_port_of(blk[0], 'output'), blk.outputs[0])
+        self.assertEqual(gr.stream_port_of(scale()["x"], 'input').name, "x")
+        with self.assertRaisesRegex(ValueError, "has no output port named 'iq'"):
+            gr.stream_port_of(blk["iq"], 'output')
+        with self.assertRaises(IndexError):
+            gr.stream_port_of(blk[3], 'input')
+        # a chain is not an endpoint
+        with self.assertRaisesRegex(TypeError, "an endpoint is a block or a \\(block, port\\) pair"):
+            gr.stream_port_of(blk >> keep(), 'output')
+
+    def test_087_pubsub_top_block(self):
+        tb = settings_top(raise_block_errors=True)
+        self.assertIs(type(tb).__getitem__, pubsub.__getitem__)
+        seen = []
+        only_here = []
+        tb.subscribe("gain", seen.append)
+
+        @tb.subscribe("gain")
+        def doubled(value):
+            seen.append(2 * value)
+
+        @tb.publish("rate")
+        def rate():
+            return 32000
+
+        tb["gain"] = 3
+        self.assertEqual((seen, tb["gain"], tb["rate"], tb["nothing"]), ([3, 6], 3, 32000, None))
+        self.assertTrue("gain" in tb and "nope" not in tb)
+        with tb.subscribed("gain", only_here.append):
+            tb["gain"] = 4
+        tb["gain"] = 5
+        self.assertEqual((seen, only_here), ([3, 6, 4, 8, 5, 10], [4]))
+        self.assertEqual(sorted(tb), ["gain", "nothing", "rate"])
+        self.assertNotIsInstance(tb[0], gr.block_port)
+        # and it is the flowgraph it was: chains, names, the with statement
+        src, blk, snk = ramp(4), scale(), keep()
+        tb.connect(src >> blk >> snk)
+        with tb:
+            tb.wait()
+        self.assertEqual(snk.items, [0.0, 2.0, 4.0, 6.0])
+        self.assertEqual(tb.blocks(), [src, blk, snk])
+
+    def test_088_both_class_hooks_run(self):
+        # A class that is a block and a container: the container keeps self[key], and the mistakes in
+        # the block are still reported when the class is defined
+        with recorded_warnings(gr.BlockDefinitionWarning) as found:
+            class settings_block(gr.sync_block, pubsub):
+                def __init__(self):
+                    gr.sync_block.__init__(self, in_sig=[F32], out_sig=[F32])
+                    pubsub.__init__(self)
+
+                def work(self, input_items):
+                    return 0
+
+        self.assertEqual(len(found), 1)
+        self.assertIn("settings_block.work(self, input_items) cannot be called", str(found[0].message))
+        self.assertIs(settings_block.__getitem__, pubsub.__getitem__)
+
+        # the error of gr.ports on the work of a basic_block comes first, as before
+        with self.assertRaisesRegex(TypeError, "gr.ports is on work, but a gr.basic_block calls general_work"):
+            class wrong(gr.basic_block, pubsub):
+                @gr.ports
+                def work(self, x: F32) -> F32:
+                    return x
+
+        with recorded_warnings(gr.BlockDefinitionWarning) as found:
+            class general(gr.basic_block, pubsub):
+                def __init__(self):
+                    gr.basic_block.__init__(self, in_sig=[F32], out_sig=[F32])
+                    pubsub.__init__(self)
+
+                def general_work(self, input_items, output_items):
+                    return 0
+
+            class packet_settings(gr.tagged_stream_block, pubsub):
+                def __init__(self):
+                    gr.tagged_stream_block.__init__(self, in_sig=[U8], out_sig=[U8], length_tag_key=KEY)
+                    pubsub.__init__(self)
+
+                def work(self, input_items, output_items):
+                    return 0
+
+        self.assertEqual(found, [])
+        for cls in (general, packet_settings):
+            blk = cls()
+            blk["key"] = 1
+            self.assertEqual((blk["key"], list(blk)), (1, ["key"]))
+        # a block without a container has block[port], with or without the checks
+        self.assertIsInstance(reverse_packet()["packet"], gr.block_port)
+        self.assertIsInstance(gr.msg_block()[0], gr.block_port)
+        self.assertIsInstance(increment()[0], gr.block_port)
+
+    # ------------------------------------------------------------------
+    # Path-like file names
+    # ------------------------------------------------------------------
+    def test_090_prefs_with_pathlib(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            name = os.path.join(tmpdir, "combined.conf")
+            with open(name, "w", encoding="utf-8") as conf:
+                conf.write("[COMBINED]\nanswer=42\nlevel=debug\n")
+            for given in (pathlib.Path(name), name, os.fsencode(name)):
+                prefs = gr.prefs()
+                self.assertEqual(prefs.get_long("COMBINED", "answer", 0), 0)
+                self.assertIsNone(prefs.add_config_file(given))
+                self.assertEqual(prefs.get_long("COMBINED", "answer", 0), 42)
+                self.assertTrue(prefs.has_option("COMBINED", "level"))
+                self.assertEqual(prefs.get_string("COMBINED", "level", ""), "debug")
+        # the prefs object is the one it was, and the logger that reads it still works
+        self.assertEqual(gr.prefs().get_string("NO_SECTION", "nothing", "default"), "default")
+        gr.logger("combined").set_level("info")
+        with self.assertRaises(TypeError):
+            gr.prefs().add_config_file(42)
 
 
 if __name__ == '__main__':
