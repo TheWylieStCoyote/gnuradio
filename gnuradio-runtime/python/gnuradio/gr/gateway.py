@@ -9,9 +9,11 @@
 
 
 import collections
+import collections.abc
 import ctypes
 import functools
 import inspect
+import keyword
 import operator
 from operator import index as _index
 import sys
@@ -610,6 +612,91 @@ def _instantiation_mistake(block, block_type, in_sig, out_sig):
             "itself nor inherits it from a base class, but it is a gr.{2} "
             "with stream ports; the flowgraph will fail when it runs.".format(
                 cls.__name__, method, base))
+
+
+########################################################################
+# Named stream ports
+########################################################################
+
+
+def _check_port_names(names, what):
+    """
+    Return names as a tuple, after checking that every one is a valid
+    Python identifier and that none is repeated. Raises ValueError.
+    """
+    names = tuple(names)
+    for name in names:
+        if not isinstance(name, str) or not name.isidentifier() or keyword.iskeyword(name):
+            raise ValueError("{}: port name {!r} is not a valid Python identifier".format(what, name))
+        if names.count(name) > 1:
+            raise ValueError("{}: port name '{}' is used more than once".format(what, name))
+    return names
+
+
+_list_getitem = list.__getitem__
+
+
+class _named_items(list):
+    """
+    The list of port buffers that work() receives from a block whose
+    signature is a mapping. It is a list in every respect; in addition a
+    buffer is found under the name of its port, as an attribute
+    (``x.iq``) and as ``x["iq"]``. Each such block has its own subclass,
+    made by _named_items_class.
+    """
+    __slots__ = ()
+    _gr_names = {}
+    _gr_kind = 'input'
+
+    def __getitem__(self, key):
+        if isinstance(key, str):
+            try:
+                key = self._gr_names[key]
+            except KeyError:
+                raise KeyError("no {} port named '{}'; the {} ports are: {}".format(
+                    self._gr_kind, key, self._gr_kind, ', '.join(self._gr_names))) from None
+        return _list_getitem(self, key)
+
+    def __getattr__(self, name):
+        raise AttributeError("'{}' object has no attribute '{}'; the {} ports are: {}".format(
+            type(self).__name__, name, self._gr_kind, ', '.join(self._gr_names)))
+
+
+def _named_items_class(names, kind, what):
+    """Make the subclass of _named_items for the ports called names."""
+    def buffer_property(index, name):
+        def get(self):
+            return _list_getitem(self, index)
+
+        def set(self, value):
+            raise AttributeError("'{0}' is the buffer of an {1} port and cannot be replaced; write into "
+                                 "it, as in x.{0}[:] = ...".format(name, kind))
+
+        return property(get, set, doc="The buffer of {} port '{}'.".format(kind, name))
+
+    namespace = {'__slots__': (), '_gr_names': {name: i for i, name in enumerate(names)}, '_gr_kind': kind}
+    for index, name in enumerate(names):
+        if hasattr(_named_items, name):
+            raise ValueError("{}: port name '{}' is also an attribute of the list that work() receives; "
+                             "choose another name".format(what, name))
+        namespace[name] = buffer_property(index, name)
+    return type('named_items', (_named_items,), namespace)
+
+
+def _split_signature(sig, what):
+    """
+    Give (signature, names) for an in_sig or out_sig as passed by the
+    user. A mapping with string keys names its ports: the item types are
+    its values, in order. Anything else has no names (names is None) and
+    is returned as it is.
+    """
+    if isinstance(sig, collections.abc.Mapping) and sig and all(isinstance(key, str) for key in sig):
+        names = _check_port_names(sig, what)
+        for name in names:
+            if sig[name] is None:
+                raise ValueError("{}: port '{}' needs an item type, not None".format(what, name))
+        return [sig[name] for name in names], names
+    return sig, None
 
 
 ########################################################################
@@ -1248,7 +1335,8 @@ def ports(*args, **kwargs):
     io signature, including (np.complex64, 1024) for a port of vectors.
     The parameter receives the numpy view of the input buffer that the
     classic work finds in input_items[i], of shape (n,) or (n, 1024).
-    The parameter name is recorded as the name of the port. In a string
+    The parameter name is the name of the port, which connect accepts
+    in place of the port number: tb.connect(src, (blk, "ref")). In a string
     annotation (from __future__ import annotations) write an expression
     such as "np.float32", not a numpy type name such as "float32".
 
@@ -1304,8 +1392,8 @@ def ports(*args, **kwargs):
             np.multiply(x, 2, out=out)
 
     Every keyword-only parameter is one output port, in order; the
-    annotation is the item type and the name is recorded as the name of
-    the port. The parameter receives the numpy view of the output
+    annotation is the item type and the name is the name of the port,
+    as for the inputs. The parameter receives the numpy view of the output
     buffer that the classic work finds in output_items[i]; assign to
     its items (``out[:] = ...``, ``out[:n] = ...``, ``out=out``), since
     ``out = ...`` only rebinds the name. work then returns the number
@@ -1404,7 +1492,10 @@ def ports(*args, **kwargs):
     every decorated work can still be called that way.
 
     in_sig and out_sig may then be left out of __init__; if given, they
-    must agree with the annotations. What was found is available as
+    must agree with the annotations, and a mapping must also give the
+    ports the names of the parameters. The outputs of a work that
+    returns its items have no names, unless out_sig is given as a
+    mapping: out_sig={"power": np.float32}. What was found is available as
     ``type(blk).work.__gr_ports__`` (provisional).
     gr.basic_block takes its signatures from general_work in the same way.
     """
@@ -1456,13 +1547,27 @@ def _block_signatures(blk, name, in_sig, out_sig, method='work'):
                 None if out_sig is _UNSET else out_sig)
 
     spec = info._spec or info._resolve()
-    for which, given, types in (('in_sig', in_sig, spec.in_types), ('out_sig', out_sig, spec.out_types)):
-        if given is not _UNSET and not _same_signature(given, types):
-            raise ValueError("{} '{}': {}={!r} differs from the ports that gr.ports found on {}(): [{}]. "
-                             "Leave {} out, or make them agree".format(
-                                 type(blk).__name__, name, which, given, info._fn.__qualname__,
-                                 ', '.join(str(t) for t in types), which))
-    return list(spec.in_types), list(spec.out_types)
+    signatures = []
+    # The outputs of a function that returns its items have no names of
+    # their own: a mapping given as out_sig may name them.
+    for which, given, types, names, named in (('in_sig', in_sig, spec.in_types, spec.in_names, True),
+                                              ('out_sig', out_sig, spec.out_types, spec.out_names, spec.in_place)):
+        if given is not _UNSET:
+            plain, given_names = _split_signature(given, "{} '{}': {}".format(type(blk).__name__, name, which))
+            if not _same_signature(plain, types):
+                raise ValueError("{} '{}': {}={!r} differs from the ports that gr.ports found on {}(): [{}]. "
+                                 "Leave {} out, or make them agree".format(
+                                     type(blk).__name__, name, which, given, info._fn.__qualname__,
+                                     ', '.join(str(t) for t in types), which))
+            if not named:
+                names = given_names or ()
+            elif given_names is not None and given_names != names:
+                raise ValueError("{} '{}': {} names its ports {}, but the parameters of {}() name them {}. "
+                                 "Leave {} out, or make them agree".format(
+                                     type(blk).__name__, name, which, ', '.join(given_names),
+                                     info._fn.__qualname__, ', '.join(names), which))
+        signatures.append(dict(zip(names, types)) if names else list(types))
+    return signatures
 
 
 def _reject_ports(work, what):
@@ -1947,6 +2052,11 @@ class gateway_block(object):
         in_sig = in_sig or ()
         out_sig = out_sig or ()
 
+        # A mapping names its ports: {"iq": numpy.complex64}
+        what = "{} '{}'".format(type(self).__name__, name)
+        in_sig, in_names = _split_signature(in_sig, what + ': in_sig')
+        out_sig, out_names = _split_signature(out_sig, what + ': out_sig')
+
         # Backward compatibility: array of type strings -> py_io_signature
         if type(in_sig) is py_io_signature:
             self.__in_sig = in_sig
@@ -1968,8 +2078,22 @@ class gateway_block(object):
                 lambda frame: (frame.f_code.co_name == '__init__' and
                                _first_argument(frame) is self))
 
-        self.gateway = block_gateway(
-            self, name, self.__in_sig.gr_io_signature(), self.__out_sig.gr_io_signature())
+        gr_in_sig = self.__in_sig.gr_io_signature()
+        gr_out_sig = self.__out_sig.gr_io_signature()
+
+        # work() receives lists that know the names, unless it is a
+        # gr.ports function, which gets each buffer as a parameter.
+        self._gr_named_items = None
+        if in_names or out_names:
+            method = 'general_work' if block_type == gr.GW_BLOCK_GENERAL else 'work'
+            if getattr(getattr(type(self), method, None), '__gr_ports__', None) is None:
+                self._gr_named_items = (
+                    _named_items_class(in_names, 'input', what + ': in_sig') if in_names else None,
+                    _named_items_class(out_names, 'output', what + ': out_sig') if out_names else None)
+        self._gr_port_names = (in_names or (None,) * gr_in_sig.min_streams(),
+                               out_names or (None,) * gr_out_sig.min_streams())
+
+        self.gateway = block_gateway(self, name, gr_in_sig, gr_out_sig)
 
         self.msg_handlers = {}
 
@@ -2124,6 +2248,13 @@ class gateway_block(object):
             out_types[i],
             noutput_items
         ) for i in range(noutputs)]
+
+        named = self._gr_named_items
+        if named is not None:
+            if named[0] is not None:
+                ii = named[0](ii)
+            if named[1] is not None:
+                oo = named[1](oo)
 
         # tags() and add_tag() count from the first item of these arrays
         self._work_items = (ii, oo)
@@ -2399,6 +2530,23 @@ class gateway_block(object):
     def out_sig(self):
         return self.__out_sig
 
+    def input_names(self):
+        """
+        The names of the input stream ports: a tuple with one entry per
+        port, in port order, which is the name (str) or None for a port
+        without name. Ports have names if in_sig was given as a mapping
+        or if work is a gr.ports function. A signature with a variable
+        number of ports has no names and gives one None per port that
+        must be connected.
+        """
+        return self._gr_port_names[0]
+
+    def output_names(self):
+        """
+        The names of the output stream ports; see input_names.
+        """
+        return self._gr_port_names[1]
+
     def set_msg_handler(self, which_port, handler_function):
         """
         Have handler_function called with every message that arrives at
@@ -2529,6 +2677,16 @@ class basic_block(gateway_block):
     reported as a gr.BlockDefinitionWarning; to silence that, use
     warnings.filterwarnings("ignore", category=gr.BlockDefinitionWarning)
 
+    A signature may also be a mapping from port names to types, such as
+    in_sig={"iq": numpy.complex64}. The order of the mapping is the
+    order of the ports. The names are valid Python identifiers, and
+    none may be an attribute of list (count, index, ...). Then
+    general_work receives lists that also find a buffer by the name of its
+    port (input_items.iq, input_items["iq"], besides input_items[0]),
+    and connect accepts the name in place of the port number:
+    tb.connect(src, (blk, "iq")). input_names() and output_names()
+    return the names.
+
     in_sig and out_sig may be left out if general_work is decorated with
     gr.ports, which takes the ports from the signature of general_work:
     positional parameters are the inputs, keyword-only parameters the
@@ -2574,6 +2732,16 @@ class sync_block(gateway_block):
 
     For backward compatibility, a sequence of numpy type names is also
     accepted as an io signature. Use gr.vector for a vector port.
+
+    A signature may also be a mapping from port names to types, such as
+    in_sig={"iq": numpy.complex64}. The order of the mapping is the
+    order of the ports. The names are valid Python identifiers, and
+    none may be an attribute of list (count, index, ...). Then
+    work receives lists that also find a buffer by the name of its
+    port (input_items.iq, input_items["iq"], besides input_items[0]),
+    and connect accepts the name in place of the port number:
+    tb.connect(src, (blk, "iq")). input_names() and output_names()
+    return the names.
 
     in_sig and out_sig may also be left out if work is decorated with
     gr.ports, which takes the ports from the signature of work; if they
@@ -2641,6 +2809,16 @@ class decim_block(gateway_block):
     For backward compatibility, a sequence of numpy type names is also
     accepted as an io signature. Use gr.vector for a vector port.
 
+    A signature may also be a mapping from port names to types, such as
+    in_sig={"iq": numpy.complex64}. The order of the mapping is the
+    order of the ports. The names are valid Python identifiers, and
+    none may be an attribute of list (count, index, ...). Then
+    work receives lists that also find a buffer by the name of its
+    port (input_items.iq, input_items["iq"], besides input_items[0]),
+    and connect accepts the name in place of the port number:
+    tb.connect(src, (blk, "iq")). input_names() and output_names()
+    return the names.
+
     in_sig and out_sig may also be left out if work is decorated with
     gr.ports, which takes the ports from the signature of work; if they
     are given then, they must agree with it. decim is then passed by
@@ -2692,6 +2870,16 @@ class interp_block(gateway_block):
 
     For backward compatibility, a sequence of numpy type names is also
     accepted as an io signature. Use gr.vector for a vector port.
+
+    A signature may also be a mapping from port names to types, such as
+    in_sig={"iq": numpy.complex64}. The order of the mapping is the
+    order of the ports. The names are valid Python identifiers, and
+    none may be an attribute of list (count, index, ...). Then
+    work receives lists that also find a buffer by the name of its
+    port (input_items.iq, input_items["iq"], besides input_items[0]),
+    and connect accepts the name in place of the port number:
+    tb.connect(src, (blk, "iq")). input_names() and output_names()
+    return the names.
 
     in_sig and out_sig may also be left out if work is decorated with
     gr.ports, which takes the ports from the signature of work; if they
