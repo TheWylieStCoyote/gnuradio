@@ -33,6 +33,7 @@ if(ENABLE_TESTING)
     file(GLOB py_qa_test_files "qa_*.py")
     set(py_qa_test_files    qa_flowgraph.py
                             qa_function_blocks.py
+                            qa_per_item.py
                             qa_ports.py
                             qa_prefs.py
                             qa_python_logging.py

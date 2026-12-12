@@ -136,22 +136,31 @@ class _ports_info(object):
     in_place (bool): True if the function fills its output buffers
     (keyword-only parameters, or general_work), False if it returns
     its items.
-    """
-    __slots__ = ('_fn', '_spec')
 
-    def __init__(self, fn, spec=None):
+    per_item (bool): True if the function is called once per item
+    (``@gr.ports(per_item=True)``), False if it gets the whole batch.
+    """
+    __slots__ = ('_fn', '_spec', '_per_item')
+
+    def __init__(self, fn, spec=None, per_item=False):
         self._fn = fn
         self._spec = spec
+        self._per_item = per_item
+        if per_item and spec is not None:
+            _check_per_item(fn, spec)
 
     def _resolve(self):
         # Only does work when an annotation was a string that could not
         # be evaluated when the function was decorated.
         if self._spec is None:
             try:
-                self._spec = _parse_ports(self._fn)
+                spec = _parse_ports(self._fn)
             except NameError as e:
                 raise TypeError("gr.ports: cannot evaluate the annotations of {}(): {}".format(
                     self._fn.__qualname__, e)) from None
+            if self._per_item:
+                _check_per_item(self._fn, spec)
+            self._spec = spec
         return self._spec
 
     in_names = property(lambda self: self._resolve().in_names)
@@ -160,6 +169,7 @@ class _ports_info(object):
     size_param = property(lambda self: self._resolve().size_param)
     out_names = property(lambda self: self._resolve().out_names)
     in_place = property(lambda self: self._resolve().in_place)
+    per_item = property(lambda self: self._per_item)
 
     def __repr__(self):
         if self._spec is None:
@@ -171,7 +181,7 @@ class _ports_info(object):
         return '<gr.ports of {}: in ({}) out ({}){}>'.format(
             self._fn.__qualname__,
             ', '.join('{}: {}'.format(n, t) for n, t in zip(self.in_names, self.in_types)),
-            outputs, ' in place' if self.in_place else '')
+            outputs, ' in place' if self.in_place else ' per item' if self._per_item else '')
 
 
 def _eval_str_signature(fn):
@@ -517,9 +527,152 @@ def _in_place_work(fn, info, nin, out_names):
     return work
 
 
-def _ports_work(fn):
+_PY_SCALARS = (bool, int, float, complex)
+_PER_ITEM_BATCHED = "leave per_item out and write it in the batched form"
+
+
+def _check_per_item(fn, spec):
+    """Refuse what gr.ports(per_item=True) cannot call once per item."""
+    name = fn.__qualname__
+    if spec.general:
+        raise TypeError("gr.ports: {}(): per_item=True is not available for general_work, which must say "
+                        "what it consumed on each input; {}".format(name, _PER_ITEM_BATCHED))
+    if spec.in_place:
+        raise TypeError("gr.ports: {}(): per_item=True needs the returning form, but {}() has keyword-only "
+                        "parameters ({}), which are output buffers to fill. Return one item per call "
+                        "(declare the outputs as the return annotation instead), or {}".format(
+                            name, fn.__name__, ', '.join("'{}'".format(n) for n in spec.out_names),
+                            _PER_ITEM_BATCHED))
+    if not spec.in_names:
+        raise TypeError("gr.ports: {}(): per_item=True needs at least one input port, since every call "
+                        "gets one item of each input; for a source {}".format(name, _PER_ITEM_BATCHED))
+
+
+def _per_item_store(blk, spec, outs, index, result):
+    """
+    Store what one per-item call returned as item `index` of the output
+    buffers, checked; return True if it was gr.WORK_DONE instead.
+    """
+    if isinstance(result, gr.work_return_t) and result == gr.WORK_DONE:
+        return True
+    nout = len(outs)
+    if nout == 0:
+        raise TypeError("{}: work() has no output ports, so it must return None or gr.WORK_DONE, not {!r} "
+                        "(item {} of this call)".format(_block_desc(blk), result, index))
+    if result is None:
+        raise TypeError("{}: work() returned None for item {} of this call; with per_item=True it must "
+                        "return one item for its output port{} (or gr.WORK_DONE to finish)".format(
+                            _block_desc(blk), index, 's' if nout > 1 else ''))
+    if spec.out_tuple:
+        if not isinstance(result, (tuple, list)) or len(result) != nout:
+            raise TypeError("{}: work() must return a tuple of {} items, one per output port, not {} "
+                            "(item {} of this call)".format(
+                                _block_desc(blk), nout,
+                                "{} of them".format(len(result)) if isinstance(result, (tuple, list))
+                                else type(result).__name__, index))
+    else:
+        result = (result,)
+    for port in range(nout):
+        out = outs[port]
+        res = numpy.asarray(result[port])
+        if res.shape != out.shape[1:]:
+            if blk._interp != 1:
+                want = "each call must return {} items of shape {}, that is an array of shape {}".format(
+                    blk._interp, out.shape[2:], out.shape[1:])
+            else:
+                want = "one item of the port has shape {}".format(out.shape[1:])
+            raise ValueError("{}: output port {}: work() returned a value of shape {} for item {} of this "
+                             "call, but {} ({})".format(
+                                 _block_desc(blk), port, res.shape, index, want, spec.out_types[port]))
+        if res.dtype != out.dtype and not numpy.can_cast(res.dtype, out.dtype, 'same_kind'):
+            raise TypeError("{}: output port {}: work() returned a {} value for item {} of this call, "
+                            "which cannot be stored in a {} port without losing information; convert "
+                            "explicitly".format(_block_desc(blk), port, res.dtype, index, out.dtype))
+        out[index] = res
+    return False
+
+
+def _per_item_work(fn, info):
+    """The classic (input_items, output_items) method that calls fn once per item."""
+    ndarray = numpy.ndarray
+
+    @functools.wraps(fn)
+    def work(self, input_items, output_items):
+        spec = info._spec or info._resolve()
+        nout = len(spec.out_types)
+        if self.__dict__.pop('_per_item_done', False):
+            # The call before this one kept its items and ended early.
+            return -1
+        if len(input_items) != len(spec.in_names):
+            raise ValueError("{}: work() got {} input buffers for its {} input ports".format(
+                _block_desc(self), len(input_items), len(spec.in_names)))
+        if len(output_items) != nout:
+            raise ValueError("{}: work() got {} output buffers for its {} output ports".format(
+                _block_desc(self), len(output_items), nout))
+        if self.history() != 1:
+            raise ValueError("{}: gr.ports(per_item=True) does not support a block with history ({}); "
+                             "{}".format(_block_desc(self), self.history(), _PER_ITEM_BATCHED))
+        interp, decim = self._interp, self._decim
+        calls = len(output_items[0]) // interp if nout else len(input_items[0]) // decim
+        # One row per call: an item, or the decim items of a decimator,
+        # or the interp items an interpolator returns.
+        if decim == 1:
+            ins = [x[:calls] for x in input_items]
+        else:
+            ins = [x[:calls * decim].reshape((calls, decim) + x.shape[1:]) for x in input_items]
+        if interp == 1:
+            outs = output_items
+        else:
+            outs = [out[:calls * interp].reshape((calls, interp) + out.shape[1:]) for out in output_items]
+
+        n = 0
+        if nout == 1 and not spec.out_tuple:
+            out = outs[0]
+            shape = out.shape[1:]
+            # What was found to fit is stored without the checks from
+            # then on: the types of scalars (a numeric stream port),
+            # and the dtypes of arrays of the right shape.
+            scalars = numpy.dtype(spec.out_types[0]).kind in 'biufc' and not shape
+            fits = {out.dtype.type} if scalars else set()
+            dtypes = {out.dtype}
+            for args in zip(*ins):
+                result = fn(self, *args)
+                kind = type(result)
+                if kind in fits or (kind is ndarray and result.shape == shape and result.dtype in dtypes):
+                    out[n] = result
+                elif _per_item_store(self, spec, outs, n, result):
+                    break
+                elif kind is ndarray:
+                    dtypes.add(result.dtype)
+                elif scalars and (kind in _PY_SCALARS or isinstance(result, numpy.generic)):
+                    fits.add(kind)
+                n += 1
+            else:
+                return n * interp
+        else:
+            for args in zip(*ins):
+                result = fn(self, *args)
+                if (nout or result is not None) and _per_item_store(self, spec, outs, n, result):
+                    break
+                n += 1
+            else:
+                return n * interp
+        # gr.WORK_DONE: the items of the calls before it are kept, and
+        # the next call of work ends the block.
+        if n == 0:
+            return -1
+        self.__dict__['_per_item_done'] = True
+        return n * interp
+
+    work.__gr_ports__ = info
+    return work
+
+
+def _ports_work(fn, per_item=False):
     if not inspect.isfunction(fn):
         raise TypeError("gr.ports must decorate the work method of a block, not {!r}".format(fn))
+    if type(per_item) is not bool:
+        raise TypeError("gr.ports: per_item must be True or False, not {!r}".format(per_item))
     spec = None
     positional, keyword_only = _port_parameters(fn, inspect.signature(fn))
     try:
@@ -528,7 +681,13 @@ def _ports_work(fn):
         # A string annotation names something that is not defined yet:
         # try again when the first block is made.
         pass
-    info = _ports_info(fn, spec)
+    info = _ports_info(fn, spec, per_item)
+    if per_item:
+        if spec is None and (keyword_only or fn.__name__ == 'general_work'):
+            # Known without the annotations: no need to wait for them.
+            _check_per_item(fn, _ports_spec((), (), (), False, None, tuple(p.name for p in keyword_only),
+                                            True, fn.__name__ == 'general_work'))
+        return _per_item_work(fn, info)
     if keyword_only or fn.__name__ == 'general_work':
         return _in_place_work(fn, info, len(positional), tuple(p.name for p in keyword_only))
 
@@ -669,8 +828,58 @@ def ports(*args, **kwargs):
     stays the block's own method. A general_work without keyword-only
     parameters is a block without output ports.
 
-    Not supported yet: arguments to the decorator (reserved). Message
-    ports are declared as before.
+    One item per call: by default work gets the whole batch, so for a
+    port of vectors a 2-D array with one row per vector, and code
+    written for one vector (``x.max()``, ``np.fft.fft(x)``, ``x[1:3]``)
+    may act on the wrong axis. ``@gr.ports(per_item=True)`` calls work
+    once per item instead::
+
+        class normalise(gr.sync_block):
+            def __init__(self):
+                gr.sync_block.__init__(self, "normalise")
+
+            @gr.ports(per_item=True)
+            def work(self, x: (np.complex64, 64)) -> (np.complex64, 64):
+                return x / np.abs(x).max()      # x.shape == (64,)
+
+    Every call gets one item of each input port: for a port of vectors
+    a view of the input buffer of the item's shape, (64,) here; for a
+    stream port a numpy scalar. It returns one item for the output
+    port: an array of the item's shape (or what numpy.asarray() turns
+    into one), or a scalar for a stream port; a tuple of such items for
+    ``-> tuple[A, B]``; None for a block without outputs. The wrapper
+    stores each result in the output buffer, with the 'same_kind' rule
+    above. A result of another shape (a scalar for a vector port
+    included: nothing is broadcast), of a type that does not cast, or
+    None is an error that names the item's index within the call of
+    the classic work. In a gr.decim_block work is called once per
+    output item, and each input is the array of the next decim input
+    items, of shape (decim,) + item shape. In a gr.interp_block work is
+    called once per input item and returns interp items for each
+    output, as an array of shape (interp,) + item shape. Returning
+    gr.WORK_DONE from one call finishes: the items of the calls before
+    it are produced, the item of that call is not, and the block ends
+    when the scheduler calls it next. Only gr.WORK_DONE itself means
+    that here, not -1, which may be an item. Not available with
+    per_item: the in-place form (keyword-only parameters), sources
+    (every call needs an item of some input), general_work, and blocks
+    with history; these are TypeErrors when the class is made, the
+    last a ValueError in work.
+
+    per_item is the simple and slow form: Python runs once per item
+    instead of once per batch. The wrapper itself adds about 0.5 us per
+    item, and work then runs numpy on one item at a time. With vectors
+    of 1024, 16 of them per call, that measured 7 times slower than the
+    batched form for ``x * 2`` (19 us against 3 us per call) and 1.7
+    times for an FFT. On a stream port every sample is one call of
+    work and numpy arithmetic on single numbers is slow: about 1 us
+    per sample, 2000 times slower than the batched form for ``x * 2``
+    with 4096 samples per call. That is allowed, and fine for trying
+    things out at low rates, but it is not for signals at a rate that
+    matters: use per_item for ports of vectors.
+
+    Not supported: other arguments to the decorator (reserved).
+    Message ports are declared as before.
 
     Cost: the returning form makes one copy per output port and call;
     the in-place form makes none and costs about as much as the
@@ -682,14 +891,17 @@ def ports(*args, **kwargs):
     ``type(blk).work.__gr_ports__`` (provisional).
     gr.basic_block takes its signatures from general_work in the same way.
     """
+    per_item = kwargs.pop('per_item', False)
     if kwargs:
         raise TypeError("gr.ports: arguments ({}) are not supported yet; use a bare @gr.ports".format(
             ', '.join(sorted(kwargs))))
     if not args:
-        return _ports_work
+        if type(per_item) is not bool:
+            raise TypeError("gr.ports: per_item must be True or False, not {!r}".format(per_item))
+        return functools.partial(_ports_work, per_item=per_item) if per_item else _ports_work
     if len(args) != 1:
         raise TypeError("gr.ports: arguments are not supported yet; use a bare @gr.ports")
-    return _ports_work(args[0])
+    return _ports_work(args[0], per_item)
 
 
 def _missing_arguments(blk_class, names):
