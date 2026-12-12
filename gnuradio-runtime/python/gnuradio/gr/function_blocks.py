@@ -556,6 +556,21 @@ def message_function(in_port, out_port=None):
     publishes nothing, unless the type has None in it. gr.message_ports()
     shows the types and msg_connect() compares them. A side without
     annotation, or annotated with pmt.pmt_base, is as described above.
+
+        >>> from gnuradio import gr, gr_unittest
+        >>> @gr.message_function("in", "out")
+        ... def double(freq: float) -> float:
+        ...     return 2 * freq
+        >>> blk = double()
+        >>> gr.message_ports(blk).inputs["in"].type, gr.message_ports(blk).outputs["out"].type
+        (<class 'float'>, <class 'float'>)
+        >>> gr_unittest.run_block(blk, messages={"in": [1.5, 4]}).messages
+        {'out': [3, 8]}
+        >>> try:
+        ...     gr_unittest.run_block(double(), messages={"in": ["fast"]})
+        ... except gr.MessageTypeError as error:
+        ...     print(error.expected, '/', error.received)
+        float / str ('fast')
     """
     decorator = 'gr.message_function'
     usage = "as in '@gr.message_function(\"in\", \"out\")' above a def"

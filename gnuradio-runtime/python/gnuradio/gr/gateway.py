@@ -45,6 +45,13 @@ and tags() and add_tag() for the stream tags of the items work() is
 called with; its methods for messages and tags take Python values where
 they took PMTs, see block_methods.
 
+Message ports can have types: the annotation of a handler is the type of
+its port, and a mapping in msg_outputs gives types to output ports, see
+msg_handler, publish() and gr.message_ports. The key of a tag can be a
+gr.tag_key, which says the type of the value, and a block can declare the
+tags it needs and adds with in_tags and out_tags, see gr.tag_keys and
+gr.declared_tags.
+
 The examples assume
 
     >>> import numpy
@@ -1171,6 +1178,19 @@ def stream_ports(block):
     port, including those past the end of such a list.
 
     Message ports are not included: see gr.message_ports().
+
+        >>> class power(gr.sync_block):
+        ...     def __init__(self):
+        ...         gr.sync_block.__init__(self, in_sig={"iq": gr.vector(numpy.complex64, 4)},
+        ...                                out_sig={"power": numpy.float32})
+        ...     def work(self, input_items, output_items):
+        ...         return -1
+        >>> ports = gr.stream_ports(power())
+        >>> inputs, outputs = ports
+        >>> ports.inputs["iq"]
+        <gr.stream_port input 0 'iq' of power 'power': complex64 x 4>
+        >>> ports.outputs.names(), outputs[0].dtype, outputs.max_streams
+        (('power',), dtype('float32'), 1)
     """
     return _stream_ports((_make_stream_ports(block, 'input'), _make_stream_ports(block, 'output')))
 

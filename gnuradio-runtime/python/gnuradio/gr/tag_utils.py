@@ -22,6 +22,15 @@ Python values, and two of them are equal if all their parts are:
 In the work function of a block written in Python, self.tags() gives the
 tags of the input as gr.WorkTag, which has the Python values and the index
 of the tagged item, and self.add_tag() puts a tag on an output item.
+
+The key of a tag may be a gr.tag_key, which also says of what type the
+value is, see gr.tag_keys: the value is then checked, and self.tags() with
+such a key gives gr.TypedWorkTag, whose values are of that type.
+
+    >>> gr.tag_t(10, gr.tag_keys.RX_FREQ, 915e6) == tag
+    False
+    >>> gr.tag_t(10, gr.tag_key("freq", float), 915e6) == tag
+    True
 """
 
 import typing as _typing
@@ -215,11 +224,32 @@ class TypedWorkTag(WorkTag, _typing.Generic[_T]):
     The rest is as it is for a gr.WorkTag: key is a str, the name of the
     key. For a type checker, the tags for a gr.tag_key[int] are
     gr.TypedWorkTag[int], with an int as value.
+
+    A block gets them from self.tags(port, key=a_tag_key); made by hand
+    for a tag 'rx_time', whose value is a tuple that the key
+    gr.tag_keys.RX_TIME reads as a gr.time_tag:
+
+        >>> RX_TIME = gr.tag_keys.RX_TIME
+        >>> tag = gr.tag_t(1000, RX_TIME, gr.time_tag(5, 0.25))
+        >>> typed = gr.TypedWorkTag(3, tag, RX_TIME.to_python(tag.value))
+        >>> typed.value
+        time_tag(full_secs=5, frac_secs=0.25)
+        >>> typed.index, typed.offset, typed.key, typed.pmt_value
+        (3, 1000, 'rx_time', {5 0.25})
+        >>> gr.WorkTag(3, tag).value
+        (5, 0.25)
+        >>> isinstance(typed, gr.WorkTag)
+        True
     """
 
     __slots__ = ('_value',)
 
     def __init__(self, index, tag, value: _T) -> None:
+        """
+        index: where the tagged item is in the array of input items.
+        tag: the gr.tag_t. value: its value, as the gr.tag_key converted
+        it. self.tags() of a block makes these.
+        """
         self._index = index
         self._tag = tag
         self._value = value

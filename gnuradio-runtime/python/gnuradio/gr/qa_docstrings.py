@@ -23,7 +23,7 @@ from gnuradio import gr, gr_unittest
 # name, so the modules are looked up by their full names.
 MODULE_NAMES = ('exceptions', 'top_block', 'hier_block2', 'gateway', 'tag_utils', 'packet_utils', 'pubsub',
                 'adapters', 'block_methods', 'connect_syntax', 'function_blocks', '_deprecation', '_logging_handler',
-                '_test_helpers', '_timer', '_version')
+                '_test_helpers', '_timer', '_version', '_msg_types', 'tag_keys', 'declared_tags')
 MODULES = (gr,) + tuple(importlib.import_module('gnuradio.gr.' + name) for name in MODULE_NAMES)
 
 # Functions and methods that are allowed to have no docstring. Besides

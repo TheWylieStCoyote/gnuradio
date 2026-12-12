@@ -64,7 +64,12 @@ of a function), gr.vector, gr.stream_ports, gr.to_vector and gr.to_stream
 connect), gr.chain (a hier block from blocks in series), gr.msg_handler
 and gr.pdu_handler (message handlers by decorator), gr.block_methods
 (Python values where blocks took PMTs), gr.WorkTag (the tags of
-self.tags() in work), gr.timer,
+self.tags() in work), gr.message_ports, gr.message_class, gr.PDU and
+gr.Array (types for message ports, declared by the annotation of a
+handler and by msg_outputs; a gr.MessageTypeError for a message of
+another type), gr.tag_key and gr.tag_keys (keys of stream tags that say
+the type of the value), gr.declared_tags, gr.tag_info and gr.check_tags
+(the tags a block declares with in_tags and out_tags), gr.timer,
 gr.logging_handler, gr.deprecated, gr.version_info, and
 gnuradio.gr_unittest.run_block for testing one block.
 """

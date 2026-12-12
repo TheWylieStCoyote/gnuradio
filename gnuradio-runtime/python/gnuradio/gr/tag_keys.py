@@ -31,6 +31,19 @@ type of the value, are defined here:
 A key can be given wherever the key of a tag is given as a str: to tags()
 and add_tag(), to add_item_tag(), get_tags_in_range() and
 get_tags_in_window() of a block, and to gr.tag_t().
+
+    >>> from gnuradio import gr
+    >>> PACKET_LEN = gr.tag_key('packet_len', int)
+    >>> PACKET_LEN == gr.tag_keys.PACKET_LEN
+    True
+    >>> gr.tag_t(0, PACKET_LEN, 64)
+    <gr.tag_t offset=0 key=packet_len value=64 srcid=#f>
+    >>> gr.tag_t(0, PACKET_LEN, '64')
+    Traceback (most recent call last):
+        ...
+    TypeError: tag_t(): the value of a tag 'packet_len' is int, not str '64'
+    >>> gr.tag_keys.RX_TIME, gr.tag_keys.RX_FREQ, gr.tag_keys.SQUELCH_SOB
+    (gr.tag_key('rx_time', gr.time_tag), gr.tag_key('rx_freq', float), gr.tag_key('squelch_sob', None))
 """
 
 import typing as _typing
@@ -97,6 +110,36 @@ class tag_key(_typing.Generic[_T]):
     For a type checker, tag_key is generic in the type of the value:
     gr.tag_key('packet_len', int) is a gr.tag_key[int], and the value of a
     tag that tags(0, key=PACKET_LEN) gives is an int.
+
+    This block adds the lengths of the packets it is told of, and marks
+    the long ones; gr_unittest.run_block() runs it:
+
+        >>> import numpy
+        >>> from gnuradio import gr_unittest
+        >>> PACKET_LEN = gr.tag_key('packet_len', int)
+        >>> LONG = gr.tag_key('long', bool)
+        >>> class lengths(gr.sync_block):
+        ...     def __init__(self):
+        ...         gr.sync_block.__init__(self, "lengths", [numpy.uint8], [numpy.uint8])
+        ...         self.total = 0
+        ...     def work(self, input_items, output_items):
+        ...         for tag in self.tags(0, key=PACKET_LEN):
+        ...             self.total += tag.value
+        ...             if tag.value > 2:
+        ...                 self.add_tag(0, tag.index, LONG, True)
+        ...         output_items[0][:] = input_items[0]
+        ...         return len(output_items[0])
+        >>> blk = lengths()
+        >>> result = gr_unittest.run_block(blk, numpy.arange(5, dtype=numpy.uint8),
+        ...                                in_tags=[(0, PACKET_LEN, 2), (2, PACKET_LEN, 3)], tags=True)
+        >>> blk.total
+        5
+        >>> [(tag.offset, tag.key, tag.value) for tag in result.tags if LONG.name == str(tag.key)]
+        [(2, long, #t)]
+        >>> PACKET_LEN.name, PACKET_LEN.type, PACKET_LEN.symbol
+        ('packet_len', <class 'int'>, packet_len)
+        >>> PACKET_LEN == gr.tag_key('packet_len', int), PACKET_LEN == 'packet_len'
+        (True, False)
     """
 
     __slots__ = ('_name', '_type', '_codec', '_symbol', '_hash')
@@ -119,6 +162,19 @@ class tag_key(_typing.Generic[_T]):
         ...
 
     def __init__(self, name, type=_typing.Any):
+        """
+        name: the key, a str. type: the type of the value, see the class;
+        a TypeError for what is none of these types.
+
+            >>> gr.tag_key('frame_len', int)
+            gr.tag_key('frame_len', int)
+            >>> gr.tag_key('note')
+            gr.tag_key('note', Any)
+            >>> gr.tag_key('frame_len', set)        # doctest: +ELLIPSIS
+            Traceback (most recent call last):
+                ...
+            TypeError: gr.tag_key('frame_len'): ...
+        """
         if not isinstance(name, str):
             raise TypeError("gr.tag_key(): the name of a key is a str, not %r" % (name,))
         try:
@@ -161,8 +217,13 @@ class tag_key(_typing.Generic[_T]):
         key is converted to.
 
             >>> key = gr.tag_key('rx_freq', float)
+            >>> tag = gr.tag_t(0, 'rx_freq', 915e6)
             >>> key.to_python(tag.value)
             915000000.0
+            >>> key.to_python(pmt.intern('high'))
+            Traceback (most recent call last):
+                ...
+            TypeError: the value of a tag 'rx_freq' is float, not the symbol PMT high
         """
         try:
             return self._codec.decode(value)
@@ -175,13 +236,15 @@ class tag_key(_typing.Generic[_T]):
             self._name, self._codec.name, _tag_types.describe(value))
 
     def __pmt__(self):
-        # what pmt.to_pmt(key) is, and so the key of gr.tag_t(key=key)
+        """ What pmt.to_pmt(key) gives: the symbol, as the key of a tag is. """
         return self._symbol
 
     def __str__(self):
+        """ The name of the key. """
         return self._name
 
     def __repr__(self):
+        """ As the key is written: gr.tag_key('packet_len', int). """
         tp = self._type
         if tp is None or isinstance(tp, type) and tp is not _pmt.pmt_base:
             # int, numpy.uint64, gr.time_tag
@@ -191,25 +254,31 @@ class tag_key(_typing.Generic[_T]):
         return "gr.tag_key(%r, %s)" % (self._name, written)
 
     def __eq__(self, other):
+        """ Keys are equal if their names and their types are; a key is not equal to a str. """
         if isinstance(other, tag_key):
             return self._name == other._name and self._codec is other._codec
         return NotImplemented
 
     def __ne__(self, other):
+        """ The opposite of ==. """
         if isinstance(other, tag_key):
             return not (self._name == other._name and self._codec is other._codec)
         return NotImplemented
 
     def __hash__(self):
+        """ By name and type, as ==: keys can be keys of a dict. """
         return self._hash
 
     def __setattr__(self, name, value):
+        """ An AttributeError: a key can't be changed. """
         raise AttributeError("a gr.tag_key can't be changed")
 
     def __delattr__(self, name):
+        """ An AttributeError: a key can't be changed. """
         raise AttributeError("a gr.tag_key can't be changed")
 
     def __reduce__(self):
+        """ For pickle and copy: the key is made anew from its name and type. """
         return (tag_key, (self._name, self._type))
 
 
@@ -241,6 +310,7 @@ class time_tag(_typing.NamedTuple):
     frac_secs: float = 0.0
 
     def __float__(self):
+        """ The seconds as one float, which holds them less exactly. """
         return self.full_secs + self.frac_secs
 
     def after(self, seconds):

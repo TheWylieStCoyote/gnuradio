@@ -64,6 +64,29 @@ with the exceptions the table names.
 A type that is unknown is compatible with every other type and nothing is
 checked for it. That is the state of every port without a declaration, and
 of every port of a block written in C++.
+
+What is public of it is in gr: gr.MessageTypeError, gr.Array, gr.PDU,
+gr.message_class, gr.message_port and gr.message_ports. A block with a
+typed input and a typed output, run by gr_unittest.run_block():
+
+    >>> from gnuradio import gr, gr_unittest
+    >>> class doubler(gr.msg_block):
+    ...     msg_outputs = {"out": float}
+    ...     @gr.msg_handler("in")
+    ...     def handle(self, value: float):
+    ...         self.publish("out", 2 * value)
+    >>> blk = doubler()
+    >>> gr.message_ports(blk).inputs["in"]
+    <gr.message_port input 'in' of doubler 'doubler': float>
+    >>> gr.message_ports(blk).outputs["out"]
+    <gr.message_port output 'out' of doubler 'doubler': float>
+    >>> gr_unittest.run_block(blk, messages={"in": [1, 2.5]}).messages
+    {'out': [2, 5]}
+    >>> gr_unittest.run_block(doubler(), messages={"in": ["high"]})     # doctest: +ELLIPSIS +NORMALIZE_WHITESPACE
+    Traceback (most recent call last):
+        ...
+    gnuradio.gr._msg_types.MessageTypeError: doubler(...): message port 'in', handler handle:
+    expected float, received str ('high')
 """
 
 import collections
@@ -128,12 +151,28 @@ class MessageTypeError(TypeError):
     where: the place in a nested message, as 'Tune.freq' or '[2]', else ''.
 
     It is a TypeError.
+
+        >>> class status(gr.msg_block):
+        ...     msg_outputs = {"status": str}
+        >>> blk = status()
+        >>> try:
+        ...     blk.publish("status", 3)
+        ... except gr.MessageTypeError as error:
+        ...     print(error)
+        ...     print(error.expected, '/', error.received, '/', isinstance(error, TypeError))
+        publish(): status, message port 'status': expected str, received int (3)
+        str / int (3) / True
     """
 
     #: the name of the message class that where starts with, if it does
     prefixed = None
 
     def __init__(self, expected, received, where='', context='', problem=None):
+        """
+        expected, received, where: see the class. context: what the text
+        of the error starts with, the block and the port. problem: the
+        text in place of 'expected ..., received ...'.
+        """
         self.expected = expected
         self.received = received
         self.where = where
@@ -205,13 +244,31 @@ class Array(object):
     It is a name for declarations only and has no instances; the values
     are numpy arrays. numpy.typing.NDArray[numpy.float32], which needs
     numpy 1.20, and numpy.ndarray say the same.
+
+        >>> from gnuradio import gr_unittest
+        >>> class scale(gr.msg_block):
+        ...     msg_outputs = {"out": gr.Array[numpy.float32]}
+        ...     @gr.msg_handler("in")
+        ...     def handle(self, taps: gr.Array[numpy.float32]):
+        ...         self.publish("out", 2 * taps)
+        >>> gr.message_ports(scale()).inputs["in"]
+        <gr.message_port input 'in' of scale 'scale': array of float32>
+        >>> gr_unittest.run_block(scale(), messages={"in": [numpy.array([1, 2], dtype=numpy.float32)]}).messages
+        {'out': [#[2.000000 4.000000]]}
+        >>> try:
+        ...     gr_unittest.run_block(scale(), messages={"in": [numpy.array([1, 2], dtype=numpy.int16)]})
+        ... except gr.MessageTypeError as error:
+        ...     print(error.expected, '/', error.received)
+        array of float32 / a numpy array of int16
     """
 
     def __new__(cls, *args, **kwargs):
+        """ A TypeError: gr.Array has no instances. """
         raise TypeError("gr.Array is a type for declarations (gr.Array[numpy.float32]); "
                         "the values are numpy arrays")
 
     def __class_getitem__(cls, dtype):
+        """ gr.Array[dtype]: the type of an array of that dtype. """
         return _array_alias(_as_dtype('gr.Array', dtype))
 
 
@@ -263,10 +320,29 @@ class PDU(collections.namedtuple('PDU', ('meta', 'data'))):
         self.publish("pdus", gr.PDU({"seq": 1}, np.zeros(4, np.uint8)))
 
     meta defaults to an empty dict and data to an empty array of uint8.
+
+        >>> from gnuradio import gr_unittest
+        >>> class count_bytes(gr.msg_block):
+        ...     msg_outputs = {"out": gr.PDU[numpy.uint8]}
+        ...     @gr.msg_handler("pdus")
+        ...     def on_pdu(self, pdu: gr.PDU[numpy.uint8]):
+        ...         meta, data = pdu
+        ...         self.publish("out", gr.PDU({"seq": meta["seq"], "len": len(data)}, data[:1]))
+        >>> gr.message_ports(count_bytes()).inputs["pdus"]
+        <gr.message_port input 'pdus' of count_bytes 'count_bytes': PDU[uint8]>
+        >>> pdu = gr.PDU({"seq": 1}, numpy.array([7, 8, 9], dtype=numpy.uint8))
+        >>> pdu.meta, pdu.data
+        ({'seq': 1}, array([7, 8, 9], dtype=uint8))
+        >>> result = gr_unittest.run_block(count_bytes(), messages={"pdus": [pdu]})
+        >>> pmt.to_python(result.messages["out"][0])
+        ({'len': 3, 'seq': 1}, array([7], dtype=uint8))
+        >>> gr.PDU()
+        PDU(meta={}, data=array([], dtype=uint8))
     """
     __slots__ = ()
 
     def __new__(cls, meta=None, data=None):
+        """ meta: the metadata, a dict; data: a numpy array. """
         if meta is None:
             meta = {}
         if data is None:
@@ -274,6 +350,7 @@ class PDU(collections.namedtuple('PDU', ('meta', 'data'))):
         return super().__new__(cls, meta, data)
 
     def __class_getitem__(cls, params):
+        """ gr.PDU[dtype] and gr.PDU[dtype, Meta]: the type of such a PDU. """
         if not isinstance(params, tuple):
             params = (params,)
         if not 1 <= len(params) <= 2:
@@ -282,6 +359,7 @@ class PDU(collections.namedtuple('PDU', ('meta', 'data'))):
         return _pdu_alias(_as_dtype('gr.PDU', params[0]), params[1] if len(params) == 2 else EMPTY)
 
     def __pmt__(self):
+        """ What pmt.to_pmt(pdu) gives: the PDU as pmt.make_pdu() makes it. """
         meta = self.meta
         if not isinstance(meta, (dict, _pmt_base)) and meta is not None:
             meta = pmt.to_pmt(meta)     # a message class
@@ -862,7 +940,7 @@ def message_class(cls=None, *, forbid_extra=False, **options):
             def retune(self, cmd: Tune):
                 self.freq, self.gain = cmd.freq, cmd.gain
 
-    The message travels as the dict PMT ((freq . 9.15e+08) (gain . 0)):
+    The message travels as the dict PMT ((gain . 0) (freq . 9.15e+08)):
     a block written in C++, and a handler that takes the PMT, sees an
     ordinary dict. The handler annotated with the class gets an instance,
     made from whatever dict arrives, also one from a C++ block.
@@ -903,6 +981,40 @@ def message_class(cls=None, *, forbid_extra=False, **options):
       handler gets the dict, checked against the keys.
     - A subclass of a message class is a message class with the same
       options; decorate it if it adds fields.
+
+    A controller and a radio as above, connected and run:
+
+        >>> @gr.message_class
+        ... class Tune:
+        ...     freq: float
+        ...     gain: float = 0.0
+        >>> Tune(915e6).to_pmt()
+        ((gain . 0) (freq . 9.15e+08))
+        >>> Tune.from_pmt(pmt.to_pmt({"freq": 100e6, "gain": 3}))
+        Tune(freq=100000000.0, gain=3)
+        >>> class controller(gr.msg_block):
+        ...     msg_outputs = {"cmd": Tune}
+        >>> class radio(gr.msg_block):
+        ...     tuned = None
+        ...     @gr.msg_handler("cmd")
+        ...     def retune(self, cmd: Tune):
+        ...         self.tuned = cmd
+        >>> ctl, rx = controller(), radio()
+        >>> tb = gr.top_block()
+        >>> tb.msg_connect(ctl, "cmd", rx, "cmd")
+        >>> tb.start()
+        >>> ctl.publish("cmd", Tune(freq=915e6))
+        >>> while rx.tuned is None:
+        ...     time.sleep(0.01)
+        >>> tb.stop()
+        >>> tb.wait()
+        >>> rx.tuned
+        Tune(freq=915000000.0, gain=0.0)
+        >>> ctl.publish("cmd", Tune(freq="fast"))       # doctest: +NORMALIZE_WHITESPACE
+        Traceback (most recent call last):
+            ...
+        gnuradio.gr._msg_types.MessageTypeError: publish(): controller, message port 'cmd':
+        Tune.freq: expected float, received str ('fast')
     """
     def decorate(cls):
         if not isinstance(cls, type):
@@ -1356,10 +1468,27 @@ class message_port(object):
     and for every port of a C++ block.
 
     Two ports are equal if they are the same port of the same block.
+
+        >>> class tuner(gr.msg_block):
+        ...     msg_outputs = {"status": str}
+        ...     @gr.msg_handler("freq")
+        ...     def set_freq(self, freq: float):
+        ...         pass
+        >>> blk = tuner()
+        >>> port = gr.message_ports(blk).inputs["freq"]
+        >>> port
+        <gr.message_port input 'freq' of tuner 'tuner': float>
+        >>> port.block is blk, port.direction, port.name, port.type
+        (True, 'input', 'freq', <class 'float'>)
+        >>> port == gr.message_ports(blk)[0][0], port == gr.message_ports(blk).outputs["status"]
+        (True, False)
+        >>> gr.message_ports(blk).inputs["system"].type is None
+        True
     """
     __slots__ = ('_block', '_direction', '_name', '_spec')
 
     def __init__(self, block, direction, name, spec=None):
+        """ Made by gr.message_ports(), not by user code. """
         self._block = block
         self._direction = direction
         self._name = name
@@ -1379,19 +1508,23 @@ class message_port(object):
         return "%s '%s' of %s" % (self._direction, self._name, _block_text(self._block))
 
     def __repr__(self):
+        """ The direction, the name, the block and the type; 'unknown' for no type. """
         return '<gr.message_port %s: %s>' % (self._port_text(), self._type_text())
 
     def __eq__(self, other):
+        """ Equal if it is the same port of the same block. """
         if not isinstance(other, message_port):
             return NotImplemented
         return (self._block is other._block and self._direction == other._direction and
                 self._name == other._name)
 
     def __ne__(self, other):
+        """ The opposite of ==. """
         result = self.__eq__(other)
         return result if result is NotImplemented else not result
 
     def __hash__(self):
+        """ By block, direction and name, as ==. """
         return hash((id(self._block), self._direction, self._name))
 
 
@@ -1464,6 +1597,30 @@ def message_ports(block):
 
     Stream ports are not included: see gr.stream_ports(). Raises TypeError
     for what is no block.
+
+        >>> class detector(gr.msg_block):
+        ...     msg_outputs = {"detections": dict, "status": str}
+        ...     @gr.msg_handler("threshold")
+        ...     def set_threshold(self, threshold: float):
+        ...         pass
+        >>> det = detector()
+        >>> inputs, outputs = gr.message_ports(det)
+        >>> inputs.names(), outputs.names()
+        (('system', 'threshold'), ('detections', 'status'))
+        >>> outputs[0]
+        <gr.message_port output 'detections' of detector 'detector': dict>
+        >>> gr.message_ports(det).inputs["threshold"].type
+        <class 'float'>
+        >>> class tuner(gr.msg_block):
+        ...     @gr.msg_handler("freq")
+        ...     def set_freq(self, freq: float):
+        ...         pass
+        >>> tb = gr.top_block()
+        >>> tb.msg_connect(det, "status", tuner(), "freq")       # doctest: +NORMALIZE_WHITESPACE
+        Traceback (most recent call last):
+            ...
+        gnuradio.gr._msg_types.MessageTypeError: msg_connect: the message port 'status' of
+        detector 'detector' sends str, and the message port 'freq' of tuner 'tuner' takes float
     """
     return _message_ports((_make_message_ports(block, 'input'), _make_message_ports(block, 'output')))
 

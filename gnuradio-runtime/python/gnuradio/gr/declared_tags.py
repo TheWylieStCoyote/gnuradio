@@ -39,6 +39,45 @@ read, but does not need, are gr.optional_tag(key).
 
 A block that was given neither, and so every block of the C++ library, is
 not known to emit or need anything, and nothing about it is checked.
+
+A source that says it emits no tags, a block that needs the tag
+'packet_len' and marks the long packets, and what gr.check_tags() makes of
+the two:
+
+    >>> import numpy
+    >>> from gnuradio import gr, gr_unittest
+    >>> class zeros(gr.sync_block):
+    ...     def __init__(self):
+    ...         gr.sync_block.__init__(self, "zeros", None, [numpy.uint8], out_tags=[])
+    ...     def work(self, input_items, output_items):
+    ...         return -1
+    >>> class mark_long(gr.sync_block):
+    ...     def __init__(self):
+    ...         gr.sync_block.__init__(self, "mark_long", [numpy.uint8], [numpy.uint8],
+    ...                                in_tags={'packet_len': int}, out_tags={'long': bool})
+    ...     def work(self, input_items, output_items):
+    ...         for tag in self.tags(0, key='packet_len'):      # the values are ints
+    ...             if tag.value > 2:
+    ...                 self.add_tag(0, tag.index, 'long', True)
+    ...         output_items[0][:] = input_items[0]
+    ...         return len(output_items[0])
+    >>> src, blk = zeros(), mark_long()
+    >>> gr.tag_info(blk)
+    <gr.tag_info of 'mark_long': needs [packet_len: int], emits [long: bool]>
+    >>> tb = gr.top_block()
+    >>> tb.connect(src, blk)
+    >>> gr.check_tags(tb)       # doctest: +NORMALIZE_WHITESPACE
+    [<gr.check_tags(): block 'mark_long' needs a tag 'packet_len' (int) at input 0,
+    and no block upstream emits it>]
+    >>> result = gr_unittest.run_block(mark_long(), numpy.arange(5, dtype=numpy.uint8),
+    ...                                in_tags=[(0, 'packet_len', 2), (2, 'packet_len', 3)], tags=True)
+    >>> sorted((tag.offset, str(tag.key), str(tag.value)) for tag in result.tags)
+    [(0, 'packet_len', '2'), (2, 'long', '#t'), (2, 'packet_len', '3')]
+    >>> blk.add_item_tag(0, 0, 'other', 1)      # doctest: +NORMALIZE_WHITESPACE
+    Traceback (most recent call last):
+        ...
+    ValueError: add_item_tag(): block 'mark_long', output 0: a tag 'other' is not
+    among the tags that the block declared for this output with out_tags: 'long'
 """
 
 import re as _re
@@ -67,11 +106,26 @@ class optional_tag(object):
     Args:
         key: a gr.tag_key, or the name of a key
         type: the type of the value, if key is a name
+
+        >>> class demo(gr.sync_block):
+        ...     def work(self, input_items, output_items):
+        ...         return -1
+        >>> gr.optional_tag('rx_freq', float)
+        gr.optional_tag(gr.tag_key('rx_freq', float))
+        >>> gr.optional_tag(gr.tag_keys.RX_TIME).key
+        gr.tag_key('rx_time', gr.time_tag)
+        >>> blk = demo("demo", [numpy.float32], None, in_tags=[gr.optional_tag('rx_freq', float)])
+        >>> gr.tag_info(blk).needs
+        (<tag 'rx_freq' at all inputs: float, optional>,)
     """
 
     __slots__ = ('key',)
 
     def __init__(self, key, type=None):
+        """
+        key: a gr.tag_key, or the name of a key with its type. A TypeError
+        for what is neither, and for a gr.tag_key given another type.
+        """
         if isinstance(key, _tag_key):
             if type is not None and type is not key.type:
                 raise TypeError("gr.optional_tag(): %r has its type" % (key,))
@@ -82,6 +136,7 @@ class optional_tag(object):
         self.key = key
 
     def __repr__(self):
+        """ As it is written: gr.optional_tag(gr.tag_key('rx_freq', float)). """
         return "gr.optional_tag(%r)" % (self.key,)
 
 
@@ -95,11 +150,29 @@ class declared_tag(object):
       port      --> the number of the output, or input; None for all of them
       direction --> 'out' for a tag the block emits, 'in' for one it needs
       required  --> for a tag it needs: False if it was a gr.optional_tag
+
+    They can't be changed, and two are equal if all of these are.
+
+        >>> class demo(gr.sync_block):
+        ...     def work(self, input_items, output_items):
+        ...         return -1
+        >>> blk = demo("demo", None, [numpy.float32, numpy.float32], out_tags={1: {'peak': float}})
+        >>> tag = gr.tag_info(blk).emits[0]
+        >>> tag
+        <tag 'peak' on output 1: float>
+        >>> tag.key, tag.name, tag.type, tag.port, tag.direction, tag.required
+        (gr.tag_key('peak', float), 'peak', <class 'float'>, 1, 'out', True)
+        >>> tag == gr.tag_info(blk).emits_on(1)['peak']
+        True
     """
 
     __slots__ = ('_key', '_port', '_direction', '_required')
 
     def __init__(self, key, port, direction, required=True):
+        """
+        Made by the constructor of a block from its in_tags and out_tags,
+        not by user code.
+        """
         set_field = object.__setattr__
         set_field(self, '_key', key)
         set_field(self, '_port', port)
@@ -114,20 +187,24 @@ class declared_tag(object):
     required = property(lambda self: self._required, doc="False for a gr.optional_tag.")
 
     def __setattr__(self, name, value):
+        """ An AttributeError: a declared tag can't be changed. """
         raise AttributeError("a declared tag can't be changed")
 
     def __eq__(self, other):
+        """ Equal if key, port, direction and required are. """
         if isinstance(other, declared_tag):
             return self._fields() == other._fields()
         return NotImplemented
 
     def __hash__(self):
+        """ By key, port, direction and required, as ==. """
         return hash(self._fields())
 
     def _fields(self):
         return (self._key, self._port, self._direction, self._required)
 
     def __repr__(self):
+        """ The name, the port and the type: <tag 'peak' on output 1: float>. """
         return "<tag %r %s %s: %s%s>" % (
             self._key.name, 'on' if self._direction == 'out' else 'at',
             ('all %sputs' if self._port is None else '%sput %d') % (
@@ -332,11 +409,26 @@ class block_tag_info(object):
 
     A declared tag has key, name, type, port (None: all ports), direction
     and required.
+
+        >>> class demo(gr.sync_block):
+        ...     def work(self, input_items, output_items):
+        ...         return -1
+        >>> blk = demo("demo", [numpy.float32], [numpy.float32], out_tags={'peak': float})
+        >>> info = gr.tag_info(blk)
+        >>> info
+        <gr.tag_info of 'demo': needs unknown, emits [peak: float]>
+        >>> info.declared, bool(info), info.needs, info.emits
+        (True, True, None, (<tag 'peak' on all outputs: float>,))
+        >>> info.emits_on(0), info.needs_on(0)
+        ({'peak': <tag 'peak' on all outputs: float>}, None)
+        >>> bool(gr.tag_info(gr.top_block()))
+        False
     """
 
     __slots__ = ('_block', '_emits', '_needs')
 
     def __init__(self, block, needs, emits):
+        """ Made by gr.tag_info(), not by user code. """
         set_field = object.__setattr__
         set_field(self, '_block', block)
         set_field(self, '_needs', needs)
@@ -358,12 +450,15 @@ class block_tag_info(object):
         return None if self._needs is None else dict(self._needs.on(port))
 
     def __setattr__(self, name, value):
+        """ An AttributeError: it can't be changed. """
         raise AttributeError("gr.tag_info() of a block can't be changed")
 
     def __bool__(self):
+        """ Whether the block declared anything: declared. """
         return self.declared
 
     def __repr__(self):
+        """ The block, what it needs and what it emits; 'unknown' for what it did not say. """
         def written(decls):
             return 'unknown' if decls is None else '[%s]' % ', '.join(
                 '%s%s: %s%s' % (
@@ -384,6 +479,11 @@ def tag_info(block):
     """
     The stream tags that a block declared with in_tags and out_tags.
 
+        >>> class demo(gr.sync_block):
+        ...     def work(self, input_items, output_items):
+        ...         return -1
+        >>> blk = demo("burst", [numpy.complex64], [numpy.complex64],
+        ...             in_tags={'packet_len': int}, out_tags={'burst_start': bool})
         >>> info = gr.tag_info(blk)
         >>> info
         <gr.tag_info of 'burst': needs [packet_len: int], emits [burst_start: bool]>
@@ -398,6 +498,14 @@ def tag_info(block):
     what it emits or needs. That is so for every block of the C++ library
     and for hierarchical blocks. An empty tuple is a block that said it
     emits, or needs, nothing.
+
+        >>> gr.tag_info(demo("plain", [numpy.float32], None))
+        <gr.tag_info of 'plain': needs unknown, emits unknown>
+        >>> gr.tag_info(demo("quiet", None, [numpy.float32], out_tags=[])).emits
+        ()
+
+    A gr.tagged_stream_block that declares tags also declares its length
+    tag, see there.
     """
     needs = emits = None
     if hasattr(type(block), '_in_tags') and hasattr(type(block), '_out_tags'):
@@ -423,11 +531,25 @@ class tag_finding(object):
                   --> for 'type': the block that emits the tag, its output
                       and the gr.tag_key it emits
       message     --> all of that in words; also str() of the finding
+
+        >>> class demo(gr.sync_block):
+        ...     def work(self, input_items, output_items):
+        ...         return -1
+        >>> src = demo("src", None, [numpy.float32], out_tags={'peak': str})
+        >>> snk = demo("snk", [numpy.float32], None, in_tags={'peak': float})
+        >>> finding, = gr.check_tags(connections=[(src, snk)])
+        >>> finding.kind, finding.block is snk, finding.port, finding.key
+        ('type', True, 0, gr.tag_key('peak', float))
+        >>> finding.source is src, finding.source_port, finding.source_key
+        (True, 0, gr.tag_key('peak', str))
+        >>> print(finding)
+        block 'snk' needs a tag 'peak' to be float at input 0, and block 'src' emits it as str on output 0
     """
 
     __slots__ = ('kind', 'block', 'port', 'key', 'source', 'source_port', 'source_key', 'message')
 
     def __init__(self, kind, block, port, key, source=None, source_port=None, source_key=None):
+        """ Made by gr.check_tags(), not by user code. """
         self.kind = kind
         self.block = block
         self.port = port
@@ -446,9 +568,11 @@ class tag_finding(object):
                                _name_of(source), source_key._codec.name, source_port))
 
     def __str__(self):
+        """ The finding in words: message. """
         return self.message
 
     def __repr__(self):
+        """ <gr.check_tags(): the finding in words>. """
         return "<gr.check_tags(): %s>" % self.message
 
 
@@ -591,9 +715,24 @@ def check_tags(tb=None, connections=None, raise_errors=False):
     Look for the tags that the blocks of a flowgraph need and that no block
     gives them. Nothing is checked unless this is called.
 
-        >>> gr.check_tags(tb)
+        >>> class demo(gr.sync_block):
+        ...     def work(self, input_items, output_items):
+        ...         return -1
+        >>> src = demo("src", None, [numpy.complex64], out_tags=[])
+        >>> blk = demo("burst", [numpy.complex64], None, in_tags={'packet_len': int})
+        >>> tb = gr.top_block()
+        >>> tb.connect(src, blk)
+        >>> gr.check_tags(tb)       # doctest: +NORMALIZE_WHITESPACE
         [<gr.check_tags(): block 'burst' needs a tag 'packet_len' (int) at input 0, and no
         block upstream emits it>]
+        >>> [str(finding) for finding in gr.check_tags(connections=[(src, (blk, 0))])] == [
+        ...     str(finding) for finding in gr.check_tags(tb)]
+        True
+        >>> gr.check_tags(tb, raise_errors=True)        # doctest: +NORMALIZE_WHITESPACE
+        Traceback (most recent call last):
+            ...
+        ValueError: gr.check_tags(): block 'burst' needs a tag 'packet_len' (int) at
+        input 0, and no block upstream emits it
 
     Args:
         tb: a top block; it need not have been started
