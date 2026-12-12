@@ -139,7 +139,10 @@ class test_connections(gr_unittest.TestCase):
         # no container protocol was added: an empty top block is still truthy
         self.assertTrue(self.tb)
         self.assertFalse(hasattr(self.tb, "__len__"))
-        self.assertFalse(hasattr(self.tb, "__iter__"))
+        # block[port] sets __iter__ to None, which is how Python spells "not iterable"
+        self.assertIsNone(getattr(self.tb, "__iter__", None))
+        with self.assertRaises(TypeError):
+            iter(self.tb)
 
     def test_001_chain(self):
         self.assertIsNone(self.tb.connect(self.src, self.mul, self.snk))

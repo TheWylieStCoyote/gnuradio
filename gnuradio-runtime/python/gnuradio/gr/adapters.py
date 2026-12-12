@@ -20,6 +20,8 @@ import importlib as _importlib
 
 import numpy as _numpy
 
+from . import connect_syntax as _connect_syntax
+
 
 def _index(value):
     """value as an int if it is an integer number, else None."""
@@ -110,6 +112,11 @@ class _adapter(object):
             raise AttributeError("'{}' object has no attribute '{}': {}".format(
                 type(self).__name__, name, self._not_yet()))
         return getattr(block, name)
+
+    # An adapter can be written in a chain made with >>, as in
+    # tb.connect(src >> gr.to_vector(1024) >> fft); see connect_syntax.py.
+    __rshift__ = _connect_syntax._rshift
+    __rrshift__ = _connect_syntax._rrshift
 
     def __repr__(self):
         if self._block is None:

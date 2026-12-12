@@ -31,6 +31,7 @@ from .gateway import _to_py_io_signature
 from .gateway import _UNSET
 from .adapters import _adapter
 from .adapters import _index
+from . import connect_syntax as _connect_syntax
 
 import pmt
 
@@ -462,6 +463,22 @@ def _connect_warning(hier, src_block, src_port, dst_block, dst_port):
         return None
 
 
+def _chain_endpoints(func_name, points):
+    """
+    The endpoints of a connect or disconnect call: those of the chain made with >>, if one was given, in
+    place of the chain. This comes before everything else that looks at the endpoints, so that what is in
+    a chain (ports by name, adapters, typed hier blocks) is treated as if it had been given one by one.
+    """
+    if any(type(p) is _connect_syntax.port_chain for p in points):
+        # a >> b >> c stands for the endpoints a, b, c
+        if len(points) != 1:
+            raise ValueError(
+                "{0}: a chain made with >> must be the only argument: write {0}(a >> b >> c) or {0}(a, b, c), "
+                "and call {0} once for each chain".format(func_name))
+        points = points[0].endpoints
+    return points
+
+
 def _multiple_endpoints(func):
     # connect, and not disconnect, explains an item size mismatch and
     # warns about items of the same size but another type
@@ -486,7 +503,7 @@ def _multiple_endpoints(func):
 
         if not points:
             raise ValueError("At least one block required for " + func.__name__)
-        elif len(points) == 1:
+        if len(points) == 1:
             try:
                 block = points[0].to_basic_block()
             except AttributeError:
@@ -589,7 +606,15 @@ def _optional_endpoints(func):
             try:
                 (src, srcport), (dst, dstport) = src, srcport
             except (ValueError, TypeError) as err:
-                raise ValueError("Unable to coerce endpoints: " + str(err))
+                reason = str(err)
+                for point in (src, srcport):
+                    # A block is no more iterable than it was, but since it has block[port] Python words
+                    # the failure differently. Keep the message.
+                    if (getattr(type(point), '__iter__', False) is None and
+                            reason.startswith("'") and reason.endswith("' object is not iterable")):
+                        reason = "cannot unpack non-iterable {} object".format(reason[1:].rsplit("'", 1)[0])
+                        break
+                raise ValueError("Unable to coerce endpoints: " + reason)
         func(self, src.to_basic_block(), srcport, dst.to_basic_block(), dstport)
         _remember_python_blocks(self, (src, dst))
 
@@ -738,6 +763,18 @@ class hier_block2(object):
                     found.append(block)
         return found
 
+    # block[port] and >> for connect(), see connect_syntax.py. A block is not iterable.
+    __getitem__ = _connect_syntax._getitem
+    __iter__ = None
+    __rshift__ = _connect_syntax._rshift
+    __rrshift__ = _connect_syntax._rrshift
+
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        # A container listed after this class, as in class app(gr.top_block, pubsub), keeps its own
+        # self[key], iteration and >>.
+        _connect_syntax._keep_mixin_methods(cls)
+
     def __repr__(self):
         """
         Return a representation of the block useful for debugging
@@ -803,6 +840,23 @@ class hier_block2(object):
         (all C++ blocks), raises ValueError before anything is connected. Message ports are
         connected with msg_connect.
 
+        block[port] is a shorter way to write the tuple (block, port), and a >> b >> c a
+        way to write the endpoints a, b, c:
+
+            tb.connect(src >> filt >> sink)
+            tb.connect(src[1] >> (adder, 1))
+            tb.connect(src["iq"] >> det["samples"] >> snk)
+            self.connect(self["iq"] >> blk >> self)       # inside a hier block
+
+        >> DOES NOT CONNECT ANYTHING: it only makes the list (a gr.port_chain) that is given
+        here. A line `src >> sink` on its own does nothing. A chain must be the only
+        argument. This works for Python blocks, hier blocks and C++ blocks, except for a
+        class that also derives from a container which has its own self[key] or >> (such as
+        a hier block that is also a pubsub): use the tuple form for those. The endpoints of
+        a chain are treated as if they had been given one by one, so an adapter can be one
+        of them (`src >> gr.to_vector(1024) >> fft`). A list of endpoints (fan, see below)
+        is not accepted by >>: give it to connect as an argument.
+
         The two ends of a connection must have items of the same size in bytes. If they
         do not, the ValueError says what each side is and, where one would fit, which
         gr-blocks conversion to insert:
@@ -866,6 +920,7 @@ class hier_block2(object):
         unchanged; the connections made before it, of a chain or of a fan, stay in
         place.
         """
+        points = _chain_endpoints('connect', points)
         self._call_with_passed_blocks(self._connect_and_log, points, points)
 
     def disconnect(self, *points):
@@ -877,12 +932,14 @@ class hier_block2(object):
 
         If more than two arguments are provided, they are disconnected successively.
 
-        As in connect, the port of a (block, port) tuple may be the name of a stream port.
+        As in connect, the port of a (block, port) tuple may be the name of a stream port,
+        and block[port] and a chain made with >> are accepted: tb.disconnect(src >> filt).
         An adapter (gr.to_vector, gr.to_stream) that was used in connect stands for its block.
 
         A list of endpoints is a fan, with the same rules as in connect: the arguments
         that were given to connect, given to disconnect, undo what that call connected.
         """
+        points = _chain_endpoints('disconnect', points)
         self._call_with_passed_blocks(self._disconnect_and_log, points, points)
 
     def msg_connect(self, src, srcport, dst=None, dstport=None):
