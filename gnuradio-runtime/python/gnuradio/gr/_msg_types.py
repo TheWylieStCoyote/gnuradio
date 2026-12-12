@@ -47,6 +47,9 @@ numpy.typing.NDArray[T],        named (a uniform vector)
 gr.Array[T]
 gr.PDU, gr.PDU[T],              a PDU: metadata and a uniform vector, of
 gr.PDU[T, Meta]                 that dtype and metadata type if named
+a class made with               an instance of the class; travels as a
+gr.message_class                dict PMT with the fields as keys
+a typing.TypedDict              a dict with the keys of the TypedDict
 typing.Union, Optional          what any member accepts
 typing.Literal                  exactly the values listed
 typing.Any, object              anything: the type is unknown
@@ -64,6 +67,9 @@ of every port of a block written in C++.
 """
 
 import collections
+import dataclasses
+import sys
+import threading
 import types
 import typing
 
@@ -123,6 +129,9 @@ class MessageTypeError(TypeError):
 
     It is a TypeError.
     """
+
+    #: the name of the message class that where starts with, if it does
+    prefixed = None
 
     def __init__(self, expected, received, where='', context='', problem=None):
         self.expected = expected
@@ -273,7 +282,10 @@ class PDU(collections.namedtuple('PDU', ('meta', 'data'))):
         return _pdu_alias(_as_dtype('gr.PDU', params[0]), params[1] if len(params) == 2 else EMPTY)
 
     def __pmt__(self):
-        return pmt.make_pdu(self.meta, self.data)
+        meta = self.meta
+        if not isinstance(meta, (dict, _pmt_base)) and meta is not None:
+            meta = pmt.to_pmt(meta)     # a message class
+        return pmt.make_pdu(meta, self.data)
 
 
 ########################################################################
@@ -446,7 +458,7 @@ def _decode_items(spec, values, method):
         try:
             result.append(convert(value))
         except MessageTypeError as error:
-            raise error.within('[%d]' % i) from None
+            raise error.within('[%d]' % i) from error.__cause__
     return result
 
 
@@ -492,7 +504,7 @@ class _tuple_spec(_spec):
             try:
                 result.append(getattr(spec, method)(item))
             except MessageTypeError as error:
-                raise error.within('[%d]' % i) from None
+                raise error.within('[%d]' % i) from error.__cause__
         return tuple(result)
 
     def decode(self, value):
@@ -526,7 +538,7 @@ class _dict_spec(_spec):
                 if self.value is not None:
                     item = getattr(self.value, method)(item)
             except MessageTypeError as error:
-                raise error.within('[%r]' % (key,)) from None
+                raise error.within('[%r]' % (key,)) from error.__cause__
             result[key] = item
         return value if unchanged else result
 
@@ -545,11 +557,16 @@ class _union_spec(_spec):
         self.identity = all(member.identity for member in members)
 
     def _convert(self, value, method):
+        inside = []
         for member in self.members:
             try:
                 return getattr(member, method)(value)
-            except MessageTypeError:
-                pass
+            except MessageTypeError as error:
+                if error.where or error.problem:
+                    inside.append(error)
+        if len(inside) == 1:
+            # the one member that value is of, but for something inside of it
+            raise inside[0]
         raise self.mismatch(value)
 
     def decode(self, value):
@@ -594,7 +611,7 @@ class _pdu_spec(_spec):
             try:
                 meta = getattr(self.meta, method)(meta)
             except MessageTypeError as error:
-                raise error.within('metadata') from None
+                raise error.within('metadata') from error.__cause__
         elif not isinstance(meta, dict):
             raise self.mismatch(whole)
         return meta, data
@@ -628,6 +645,290 @@ class _pdu_spec(_spec):
 
 
 ########################################################################
+# Message classes and TypedDicts
+########################################################################
+
+#: the attribute of a message class that holds its spec
+_MESSAGE_ATTRIBUTE = '__gr_message__'
+#: held while the fields of a class are looked at for the first time
+_fields_lock = threading.RLock()
+
+
+def _field_type(cls, name, annotation):
+    """ The spec of the field name of cls, None if unknown; its annotation may be a str """
+    module = sys.modules.get(cls.__module__)
+    names = _class_names(cls)
+    names.setdefault(cls.__name__, cls)
+    names_met = getattr(_context, 'names_met', 0)
+    try:
+        return _compile_in(annotation, vars(module) if module is not None else {}, names, _inner)
+    except TypeError as error:
+        raise TypeError("%s.%s: %s" % (_type_name(cls), name, error)) from None
+    finally:
+        # the names in the fields of a class mean the same wherever the class is used
+        _context.names_met = names_met
+
+
+class _fields_spec(_spec):
+    """ What a message class and a TypedDict have in common: a dict PMT with known keys """
+    __slots__ = ('cls', 'forbid_extra', '_fields', '_busy')
+    identity = False
+
+    def __init__(self, cls, forbid_extra=False):
+        self.cls = cls
+        self.forbid_extra = forbid_extra
+        self._fields = None
+        self._busy = False
+
+    @property
+    def fields(self):
+        """ (name, spec or None for any type, whether it has to be there) of each field """
+        if self._fields is None:
+            with _fields_lock:
+                if self._fields is None:
+                    if self._busy:      # a class that refers to itself, while its fields are looked at
+                        return ()
+                    self._busy = True
+                    try:
+                        self._fields = tuple(self._make_fields())
+                    finally:
+                        self._busy = False
+        return self._fields
+
+    def problem(self, value, text):
+        return MessageTypeError(self.text, describe_value(value), problem=text)
+
+    def items(self, value, method, get):
+        """
+        The fields that value has, through decode() or encode() of their
+        specs: a list of (name, value). get(value, name, default) reads one.
+        """
+        found = []
+        for name, spec, required in self.fields:
+            item = get(value, name, EMPTY)
+            if item is EMPTY:
+                if required:
+                    raise self.problem(value, "the field '%s' is missing in %s" % (name, describe_value(value)))
+                continue
+            if spec is not None:
+                try:
+                    if isinstance(spec, _fields_spec):
+                        item = getattr(spec, '_' + method)(item)
+                    else:
+                        item = getattr(spec, method)(item)
+                except MessageTypeError as error:
+                    inner = error.prefixed
+                    if inner and (error.where == inner or error.where.startswith(inner + '.')):
+                        # Tune.freq inside of Burst.tune is Burst.tune.freq
+                        error = MessageTypeError(error.expected, error.received, error.where[len(inner) + 1:],
+                                                 error.context, error.problem)
+                    raise error.within(name) from error.__cause__
+            found.append((name, item))
+        return found
+
+    def _named_error(self, error):
+        """ An error of _decode() or _encode() with the name of the class in front """
+        if not error.where and not error.problem:
+            return error    # the value is nothing of the kind: there is no place in it to name
+        named = error.within(self.text)
+        named.prefixed = self.text
+        return named
+
+    def decode(self, value):
+        try:
+            return self._decode(value)
+        except MessageTypeError as error:
+            raise self._named_error(error) from error.__cause__
+
+    def encode(self, value):
+        try:
+            return self._encode(value)
+        except MessageTypeError as error:
+            raise self._named_error(error) from error.__cause__
+
+
+class _message_spec(_fields_spec):
+    __slots__ = ()
+
+    def _make_fields(self):
+        for field in dataclasses.fields(self.cls):
+            if not field.init:
+                continue    # not given to the class when it is made: not part of the message
+            required = field.default is dataclasses.MISSING and field.default_factory is dataclasses.MISSING
+            yield field.name, _field_type(self.cls, field.name, field.type), required
+
+    def _decode(self, value):
+        if isinstance(value, self.cls):
+            return value
+        if value is None:
+            value = {}      # the empty dict PMT is the null PMT
+        if not isinstance(value, dict):
+            raise MessageTypeError(self.text, describe_value(value))
+        fields = dict(self.items(value, 'decode', dict.get))
+        if self.forbid_extra and len(fields) != len(value):
+            names = set(name for name, _, _ in self.fields)
+            raise self.problem(value, "%s not a field of %s: %s" % (
+                "these are" if len(value) - len(fields) > 1 else "this is", self.text,
+                ', '.join(repr(key) for key in value if key not in names)))
+        try:
+            return self.cls(**fields)
+        except Exception as error:
+            raise self.problem(value, "%s: %s" % (type(error).__name__, error)) from error
+
+    def _encode(self, value):
+        if isinstance(value, dict):
+            value = self._decode(value)
+        elif not isinstance(value, self.cls):
+            raise MessageTypeError(self.text, describe_value(value))
+        if type(value) is not self.cls:
+            # an instance of a subclass is sent as what it is
+            spec = compile_type(type(value))
+            if spec is not self and isinstance(spec, _message_spec):
+                return spec._encode(value)
+        return dict(self.items(value, 'encode', getattr))
+
+
+class _typeddict_spec(_fields_spec):
+    __slots__ = ()
+
+    def _make_fields(self):
+        required = getattr(self.cls, '__required_keys__', None)
+        if required is None:
+            required = self.cls.__annotations__ if getattr(self.cls, '__total__', True) else ()
+        for name, annotation in self.cls.__annotations__.items():
+            yield name, _field_type(self.cls, name, annotation), name in required
+
+    def _convert(self, value, method):
+        if value is None and method == 'decode':
+            value = {}
+        if not isinstance(value, dict):
+            raise MessageTypeError(self.text, describe_value(value))
+        result = dict(value)
+        result.update(self.items(value, method, dict.get))
+        return result
+
+    def _decode(self, value):
+        return self._convert(value, 'decode')
+
+    def _encode(self, value):
+        return self._convert(value, 'encode')
+
+
+_FIELD_SPECS = (_fields_spec,)
+
+
+def _message_to_pmt(self):
+    """
+    This message as a PMT: a dict with the names of the fields as keys,
+    which is what a block gets that is sent the message. Raises
+    gr.MessageTypeError if a field holds a value that is not of its type.
+    """
+    return pmt.to_pmt(compile_type(type(self)).encode(self))
+
+
+def _message_pmt_hook(self):
+    """ What pmt.to_pmt() converts in place of this object: a dict of its fields """
+    return compile_type(type(self)).encode(self)
+
+
+def _message_from_pmt(cls, msg):
+    """
+    The message that a PMT holds, as an instance of this class: the dict
+    PMT that to_pmt() makes, or one that another block made with the same
+    keys. A Python dict is taken as well. Raises gr.MessageTypeError if a
+    field is missing or of another type.
+    """
+    spec = compile_type(cls)
+    return spec.decode(msg) if not isinstance(msg, _pmt_base) else spec.from_pmt(msg)
+
+
+def message_class(cls=None, *, forbid_extra=False, **options):
+    """
+    Make a class a message: a dataclass whose instances are sent and
+    received as dict PMTs, and which is a type for message ports.
+
+        @gr.message_class
+        class Tune:
+            freq: float
+            gain: float = 0.0
+
+        class controller(gr.basic_block):
+            msg_outputs = {"cmd": Tune}
+            ...
+                self.publish("cmd", Tune(freq=915e6))
+
+        class radio(gr.basic_block):
+            @gr.msg_handler("cmd")
+            def retune(self, cmd: Tune):
+                self.freq, self.gain = cmd.freq, cmd.gain
+
+    The message travels as the dict PMT ((freq . 9.15e+08) (gain . 0)):
+    a block written in C++, and a handler that takes the PMT, sees an
+    ordinary dict. The handler annotated with the class gets an instance,
+    made from whatever dict arrives, also one from a C++ block.
+
+    The decorator applies dataclasses.dataclass, with the options given
+    (frozen=True, order=True, ...), unless the class is a dataclass
+    already. It adds:
+
+        tune.to_pmt()           the dict PMT
+        Tune.from_pmt(msg)      the instance for a dict PMT, or a dict
+        pmt.to_pmt(tune)        the same as tune.to_pmt(), also nested in
+                                other values, through __pmt__()
+
+    and nothing else: the instances are those of the dataclass.
+
+    - The fields have the types that ports have, see gr.msg_handler():
+      float, int, str, bool, complex, bytes, lists, tuples, dicts, numpy
+      arrays and scalars, Optional, Union, Literal, typing.Any, and other
+      message classes, which nest as dicts. Values are checked when the
+      message is sent and when it is received, not when an instance is
+      made.
+    - Receiving: a key that is missing takes the default of its field, and
+      is an error if the field has none. A field of the wrong type is an
+      error. Keys that are no fields are ignored, or, with
+      forbid_extra=True, an error. The errors are gr.MessageTypeError
+      (a TypeError) and say where: "Tune.freq: expected float, received
+      str ('fast')". An error that the class raises when the instance is
+      made (__post_init__) is reported as one, too.
+    - The keys of the dict PMT are symbols, the names of the fields.
+    - A field with the value None (Optional[float] = None) is sent as the
+      null PMT. Fields made with field(init=False) are not part of the
+      message.
+    - In msg_connect(), a message class is compatible with dict, and with
+      another message class or TypedDict if that finds its required
+      fields, with compatible types.
+    - A plain dataclasses.dataclass is no message type: a TypeError says
+      to add this decorator. A typing.TypedDict is one without it: the
+      handler gets the dict, checked against the keys.
+    - A subclass of a message class is a message class with the same
+      options; decorate it if it adds fields.
+    """
+    def decorate(cls):
+        if not isinstance(cls, type):
+            raise TypeError("gr.message_class decorates a class, not %s" % type(cls).__name__)
+        if '__dataclass_fields__' in vars(cls):
+            if options:
+                raise TypeError("%s is a dataclass already: give %s to dataclasses.dataclass()" % (
+                    cls.__name__, ', '.join(sorted(options))))
+        else:
+            cls = dataclasses.dataclass(**options)(cls)
+        setattr(cls, _MESSAGE_ATTRIBUTE, _named(_message_spec(cls, forbid_extra), cls, _type_name(cls)))
+        for name, method in (('to_pmt', _message_to_pmt), ('__pmt__', _message_pmt_hook),
+                             ('from_pmt', classmethod(_message_from_pmt))):
+            if getattr(cls, name, None) is None:
+                setattr(cls, name, method)
+        return cls
+
+    if not isinstance(forbid_extra, bool):
+        raise TypeError("gr.message_class: forbid_extra must be True or False, not %s" %
+                        type(forbid_extra).__name__)
+    if cls is None:
+        return decorate
+    return decorate(cls)
+
+
+########################################################################
 # From a declared type to its spec
 ########################################################################
 
@@ -650,7 +951,8 @@ def _type_name(tp):
 def _unsupported(tp, why=None):
     return TypeError("%s can't be the type of a message%s. The types are float, int, complex, bool, str, "
                      "bytes, None, dict, list, tuple, numpy scalar types, numpy.ndarray, gr.Array[dtype], "
-                     "gr.PDU[dtype], typing.Union, Optional and Literal of these, and typing.Any or "
+                     "gr.PDU[dtype], classes made with gr.message_class, typing.TypedDict, typing.Union, "
+                     "Optional and Literal of these, and typing.Any or "
                      "pmt.pmt_base for any message" % (
                          tp if isinstance(tp, str) else _type_name(tp), ': ' + why if why else ''))
 
@@ -677,7 +979,21 @@ def _inner_text(spec):
 
 
 def _compile_class(tp):
-    """ The spec of a class, or None; see _compile() """
+    """ The spec of a message class or of a TypedDict, None for other classes """
+    if getattr(tp, _MESSAGE_ATTRIBUTE, None) is not None:
+        spec = vars(tp).get(_MESSAGE_ATTRIBUTE)
+        if spec is None:
+            # a subclass that was not decorated: the same message, as that class
+            spec = _named(_message_spec(tp, getattr(tp, _MESSAGE_ATTRIBUTE).forbid_extra), tp, _type_name(tp))
+        spec.fields     # now, for the errors
+        return spec
+    if dict in getattr(tp, '__mro__', ()) and hasattr(tp, '__total__'):
+        spec = _named(_typeddict_spec(tp), tp, _type_name(tp))
+        spec.fields
+        return spec
+    if dataclasses.is_dataclass(tp):
+        raise TypeError("%s is a dataclass and no message class: decorate it with @gr.message_class, above "
+                        "@dataclasses.dataclass or in place of it" % _type_name(tp))
     return None
 
 
@@ -687,7 +1003,9 @@ def _compile(tp):
     if tp is typing.Any or tp is object:
         return _named(_any_spec(), tp, 'any')
     if isinstance(tp, str) or isinstance(tp, getattr(typing, 'ForwardRef', ())):
-        raise _unsupported(getattr(tp, '__forward_arg__', tp), "it is a name that was not resolved")
+        # what a name means depends on where it is written: see compile_type()
+        _context.names_met = getattr(_context, 'names_met', 0) + 1
+        return compile_type(_resolve_name(getattr(tp, '__forward_arg__', tp)))
     if isinstance(tp, _array_alias):
         return _named(_array_spec(tp.dtype), tp, 'array of %s' % _dtype_name(tp.dtype))
     if isinstance(tp, _pdu_alias):
@@ -701,6 +1019,8 @@ def _compile(tp):
         return compile_type(tp.__supertype__)   # typing.NewType
 
     origin = getattr(tp, '__origin__', None)
+    if origin is not None and origin in (getattr(typing, 'Required', EMPTY), getattr(typing, 'NotRequired', EMPTY)):
+        return compile_type(tp.__args__[0])     # of a key of a TypedDict
     if origin is typing.Union or (_UnionType is not None and isinstance(tp, _UnionType)):
         members = [compile_type(arg) for arg in tp.__args__]
         if any(member.raw for member in members):
@@ -765,6 +1085,9 @@ def _compile(tp):
         return _named(_array_spec(None), tp, 'array of any')
     if base is PDU:
         return _named(_pdu_spec(None, None), tp, 'PDU')
+    spec = _compile_class(base)
+    if spec is not None:
+        return spec
     if issubclass(base, _pmt_base):
         return _named(_raw_spec(), tp, 'any')
     if issubclass(base, numpy.generic):
@@ -774,11 +1097,43 @@ def _compile(tp):
                 if base is numpy_type and base is not numpy.bool_:
                     raise _unsupported(tp, "name a type with a size, as numpy.float32")
                 return _named(_numpy_scalar_spec(kind, base), tp, _type_name(base))
-        raise _unsupported(tp)
-    spec = _compile_class(base)
-    if spec is None:
-        raise _unsupported(tp)
-    return spec
+    raise _unsupported(tp)
+
+
+#: where the names in annotations are looked up, and how many were
+_context = threading.local()
+
+
+def _resolve_name(name):
+    """ What a name in an annotation means, in the namespaces of _compile_in() """
+    names = getattr(_context, 'names', None)
+    if names is None:
+        raise _unsupported(name, "it is a name that was not resolved")
+    try:
+        return eval(name, names[0], names[1])
+    except Exception as error:
+        raise TypeError(
+            "can't tell what the annotation %r means (%s: %s). An annotation written as a str, as all are "
+            "under `from __future__ import annotations`, has to name a type that is defined in the module, "
+            "not inside of a function" % (name, type(error).__name__, error)) from None
+
+
+def _class_names(cls):
+    """ The names defined in the body of cls and of its bases """
+    names = {}
+    for klass in reversed(getattr(cls, '__mro__', ())):
+        names.update(vars(klass))
+    return names
+
+
+def _compile_in(tp, global_names, local_names, compiler=None):
+    """ compile_type(), or compiler, for a type in which names are looked up in these namespaces """
+    previous = getattr(_context, 'names', None)
+    _context.names = (global_names, local_names)
+    try:
+        return (compiler or compile_type)(tp)
+    finally:
+        _context.names = previous
 
 
 def compile_type(tp):
@@ -789,10 +1144,15 @@ def compile_type(tp):
     try:
         return _cache[tp]
     except KeyError:
-        spec = _cache[tp] = _compile(tp)
-        return spec
+        pass
     except TypeError:   # not hashable
         return _compile(tp)
+    names_met = getattr(_context, 'names_met', 0)
+    spec = _compile(tp)
+    if getattr(_context, 'names_met', 0) == names_met:
+        # a type with a name in it is not kept: the name may mean something else elsewhere
+        _cache[tp] = spec
+    return spec
 
 
 def port_spec(tp):
@@ -871,13 +1231,40 @@ def _fits(src, dst):
 
 
 def _fits_dict(src, dst):
-    """ _fits() for a dict and what is no dict """
-    return False
+    """ _fits() for a dict and what is no dict: a message class or a TypedDict is one """
+    return isinstance(dst, _FIELD_SPECS)
 
 
 def _fits_class(src, dst):
-    """ _fits() for the specs of classes; see _compile_class() """
-    return False
+    """ _fits() for a message class or a TypedDict as the source """
+    if not isinstance(src, _FIELD_SPECS):
+        return False
+    if isinstance(dst, _dict_spec):
+        # the keys are the names of the fields, and what must be there must fit
+        return _both(_named(_scalar_spec('str'), str, 'str'), dst.key, compatible) and all(
+            _both(spec, dst.value, compatible) for _, spec, required in src.fields if required)
+    if not isinstance(dst, _FIELD_SPECS):
+        return False
+    # classes that refer to themselves come by here again: that pair is then taken to fit
+    comparing = _context.__dict__.setdefault('comparing', set())
+    pair = (id(src), id(dst))
+    if pair in comparing:
+        return True
+    comparing.add(pair)
+    try:
+        sent = {name: (spec, required) for name, spec, required in src.fields}
+        for name, spec, required in dst.fields:
+            if name not in sent:
+                if required:
+                    return False
+            elif not _both(sent[name][0], spec, compatible):
+                return False
+        if dst.forbid_extra:
+            taken = set(name for name, _, _ in dst.fields)
+            return all(name in taken for name, (_, required) in sent.items() if required)
+        return True
+    finally:
+        comparing.discard(pair)
 
 
 def compatible(source, destination):
@@ -894,6 +1281,8 @@ def compatible(source, destination):
     every type.
     """
     if source is None or destination is None or source.unknown or destination.unknown:
+        return True
+    if source is destination:
         return True
     if isinstance(source, _union_spec):
         return any(compatible(member, destination) for member in source.members)
@@ -1153,28 +1542,6 @@ def _function_name(function):
     return getattr(function, '__qualname__', None) or getattr(function, '__name__', repr(function))
 
 
-def resolve(annotation, function, cls=None):
-    """
-    The type that an annotation of function stands for: itself, or, for
-    one written as a str (as all are under ``from __future__ import
-    annotations``), what the name means in the module of the function and
-    in the body of cls and its bases. TypeError if it means nothing.
-    """
-    if not isinstance(annotation, str):
-        return annotation
-    names = {}
-    for klass in reversed(getattr(cls, '__mro__', ())):
-        names.update(vars(klass))
-    try:
-        return eval(annotation, getattr(function, '__globals__', {}), names)
-    except Exception as error:
-        raise TypeError(
-            "%s: can't tell what the annotation %r means (%s: %s). An annotation written as a str, as all are "
-            "under `from __future__ import annotations`, has to name a type that is defined in the module, "
-            "not inside of a function; or pass convert=False to get the PMT" % (
-                _function_name(function), annotation, type(error).__name__, error)) from None
-
-
 def handler_spec(function, cls=None, count=1):
     """
     The specs for the count parameters after self of a handler, from its
@@ -1187,14 +1554,12 @@ def handler_spec(function, cls=None, count=1):
             specs.append(None)
             continue
         try:
-            specs.append(compile_type(resolve(annotation, function, cls)))
+            specs.append(_compile_in(annotation, getattr(function, '__globals__', {}), _class_names(cls)))
         except TypeError as error:
-            if str(error).startswith(_function_name(function)):
-                raise
             raise TypeError("%s: %s" % (_function_name(function), error)) from None
     return tuple(specs)
 
 
 #: the specs that the data and the metadata of a PDU can be declared with
 ARRAY_SPECS = (_array_spec,)
-DICT_SPECS = (_dict_spec,)
+DICT_SPECS = (_dict_spec, _fields_spec)
