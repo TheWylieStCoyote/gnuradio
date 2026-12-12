@@ -50,6 +50,7 @@ import pmt
 
 from .gateway import basic_block, sync_block, stream_ports
 from .gr_python import tag_t, top_block_wait_unlocked
+from .tag_keys import tag_key as _tag_key
 from .top_block import top_block
 
 __all__ = ["array_source", "array_sink", "block_result", "run_block"]
@@ -110,6 +111,10 @@ def _as_tag(tag):
         raise TypeError("a tag is a gr.tag_t or (offset, key, value), got %r" % (tag,)) from None
     new = tag_t()
     new.offset = int(offset)
+    if isinstance(key, _tag_key):
+        # a key that says what the value is: a TypeError for another
+        value = key.to_pmt(value)
+        key = key.symbol
     new.key = pmt.intern(key) if isinstance(key, str) else key
     new.value = _as_pmt(value)
     return new
@@ -135,6 +140,7 @@ class array_source(sync_block):
             so pass it when data is a Python list.
         tags: tags to attach, each a gr.tag_t or (offset, key, value).
             key may be a str and value any Python value pmt.to_pmt takes.
+            With a gr.tag_key as key, the value has to be of its type.
 
     It is named for what it takes, a numpy array, and so that it is not
     mistaken for blocks.vector_source_*, which this is not a replacement
@@ -417,7 +423,8 @@ def run_block(block, data=None, *, in_types=None, out_types=None, outputs=None, 
             return exactly that many. Required for a source.
         in_tags: tags to put on the input: each a gr.tag_t or
             (offset, key, value) for input 0, or (port, offset, key,
-            value).
+            value). A key that is a gr.tag_key checks the value: one
+            of another type is a TypeError.
         tags: True to also return the output tags.
         messages: {port name: [message, ...]} to send to input message
             ports (a message that is not a pmt goes through
