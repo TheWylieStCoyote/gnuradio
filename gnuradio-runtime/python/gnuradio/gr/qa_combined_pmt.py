@@ -19,6 +19,10 @@ Then the types: message ports typed by the annotation of a handler and by
 msg_outputs, gr.message_ports, gr.message_class and the check in
 msg_connect(); gr.tag_key, in_tags and out_tags, gr.tag_info and
 gr.check_tags, with all of the above.
+
+And the shapes: sliding windows, gr.matrix, port shapes that depend on
+parameters and batched function blocks, beside tags() and add_tag(),
+declared tags, and message ports with types.
 """
 
 import faulthandler
@@ -462,6 +466,45 @@ class wrapped(gr.hier_block2):
         super().__init__("wrapped", gr.io_signature(1, 1, 4), gr.io_signature(1, 1, 4))
         self.inner = inner if depth == 1 else wrapped(inner, depth - 1)
         self.connect(self, self.inner, self)
+
+
+class window_of_matrices(gr.decim_block):
+    """
+    A window in a class, with all the rest: frames of three matrices, one every two; typed message
+    ports; declared tags, read and added in work.
+    """
+    msg_outputs = {"peaks": gr.Array[F32]}
+
+    def __init__(self):
+        gr.decim_block.__init__(self, in_tags={'mark': int}, out_tags=[gr.tag_key('frame', int)])
+        self.weights = np.ones(3, F32)
+        self.marks = []
+
+    @gr.msg_handler("weights")
+    def set_weights(self, weights: gr.Array[F32]):
+        self.weights = weights
+
+    @gr.ports(window=3, hop=2)
+    def work(self, x: gr.matrix(F32, 2, 2)) -> gr.matrix(F32, 2, 2):
+        for tag in self.tags(0, key='mark'):
+            # tag.index counts the items that work was given, of which frame j is those from 2 * j
+            # on: the tagged item is in every frame that holds it
+            held = [(j, tag.index - 2 * j) for j in range(len(x)) if 0 <= tag.index - 2 * j < 3]
+            self.marks.append((tag.offset, tag.value, [x[j, k].tolist() for j, k in held]))
+            self.add_tag(0, held[0][0], 'frame', tag.value)
+        out = np.einsum('fwij,w->fij', x, self.weights)
+        self.publish("peaks", out.max(axis=(1, 2)))
+        return out
+
+
+@gr.sync_function(window="w", hop="w")
+def blocks_of(x: F32, *, w=6) -> gr.vector(F32, "w"):
+    return x
+
+
+@gr.sync_function(batched=True)
+def gram(x: gr.matrix(F32, "m", "n"), *, m=2, n=3) -> gr.matrix(F32, "m", "m"):
+    return x @ np.swapaxes(x, -1, -2)
 
 
 def kinds(findings):
@@ -1609,6 +1652,85 @@ class test_combined_pmt(gr_unittest.TestCase):
             gr_unittest.array_source(np.arange(4, dtype=F32), tags=[(0, MARK, "x")])
         result = gr_unittest.run_block(methods(), np.arange(4, dtype=F32), in_tags=[(2, MARK, 5)], tags=True)
         self.assertEqual(sorted(plain(result.tags)), [(2, "mark", 5), (2, "seen", 2.0)])
+
+    # ------------------------------------------------------------------
+    # Windows, matrices, shapes of parameters and batches
+    # ------------------------------------------------------------------
+    def test_100_window_in_a_class_with_tags_and_messages(self):
+        blk = window_of_matrices()
+        streams, messages = gr.stream_ports(blk), gr.message_ports(blk)
+        self.assertEqual((streams.inputs["x"].shape, streams.outputs[0].shape), ((2, 2), (2, 2)))
+        self.assertEqual((messages.inputs["weights"].type, messages.outputs["peaks"].type),
+                         (gr.Array[F32], gr.Array[F32]))
+        self.assertEqual(gr.tag_info(blk).needs[0].name, 'mark')
+        data = np.arange(40, dtype=F32).reshape(10, 2, 2)
+        frames = np.concatenate([np.zeros((1, 2, 2), F32), data])[[[0, 1, 2], [2, 3, 4], [4, 5, 6], [6, 7, 8],
+                                                                   [8, 9, 10]]]
+        result = gr_unittest.run_block(blk, data, in_tags=[(3, 'mark', 7), (8, 'mark', 9)], tags=True,
+                                       messages={"weights": [np.array([0, 0, 1], F32)]}, timeout=TIMEOUT)
+        # the handler ran before work, as run_block has it: every output is the newest matrix of its frame
+        np.testing.assert_array_equal(result.data, frames[:, 2])
+        peaks = np.concatenate([pmt.to_python(msg) for msg in result.messages["peaks"]])
+        np.testing.assert_array_equal(peaks, frames[:, 2].max(axis=(1, 2)))
+        # tags(): the offset is that of the item in the stream; the item is in the frames that hold it
+        self.assertEqual(blk.marks, [(3, 7, [data[3].tolist()] * 2), (8, 9, [data[8].tolist()])])
+        # add_tag(): the index is that of the frame, which is the output item
+        self.assertEqual(sorted(plain(result.tags)), [(1, 'frame', 7), (2, 'mark', 7), (4, 'frame', 9),
+                                                      (4, 'mark', 9)])
+        # a tag and a message of another type are refused as in any block
+        with self.assertRaisesRegex(TypeError, "block 'window_of_matrices', input 0: the value of a tag 'mark' "
+                                               "is int, not"):
+            gr_unittest.run_block(window_of_matrices(), data, in_tags=[(3, 'mark', 'x')], timeout=TIMEOUT)
+        with self.assertRaisesRegex(gr.MessageTypeError, "handler set_weights: expected array of float32"):
+            gr_unittest.run_block(window_of_matrices(), data, messages={"weights": [np.zeros(3, np.complex64)]},
+                                  timeout=TIMEOUT)
+        # and an exception in work reaches the caller of a guarded flowgraph
+        blk = window_of_matrices()
+        blk.weights = np.ones(4, F32)
+        tb = gr.top_block(raise_block_errors=True)
+        src, snk = gr_unittest.array_source(data, gr.matrix(F32, 2, 2)), gr_unittest.array_sink(gr.matrix(F32, 2, 2))
+        tb.connect(src, blk, snk)
+        with self.assertRaises(ValueError) as raised:
+            tb.run()
+        self.assertIs(raised.exception.block, blk)
+        with self.assertRaisesRegex(RuntimeError, "only while work"):
+            blk.tags(0)
+
+    def test_101_stream_shapes_are_not_message_types(self):
+        # gr.Array is the array of a message, gr.vector, gr.matrix and gr.tensor are items of a stream
+        for item in (gr.vector(F32, 4), gr.matrix(F32, 2, 2), gr.tensor(F32, (2, 2, 2)), gr.matrix(F32, "m", "n")):
+            with self.assertRaisesRegex(TypeError, "can't be the type of a message"):
+                class handler(gr.msg_block):
+                    @gr.msg_handler("in")
+                    def handle(self, value: item):
+                        pass
+            with self.assertRaisesRegex(TypeError, "the type of the message port 'out': .* can't be the type of a "
+                                                   "message"):
+                class outputs(gr.msg_block):
+                    msg_outputs = {"out": item}
+                outputs()
+            with self.assertRaisesRegex(TypeError, "gr.message_function: .*can't be the type of a message"):
+                @gr.message_function("in", "out")
+                def function(value: gr.Array[F32]) -> item:
+                    return value
+
+    def test_102_declared_tags_around_shaped_function_blocks(self):
+        # function blocks declare no tags, whatever their window, shapes and batches: the check
+        # does not look through them, and the tags travel at the rate of the blocks (the scheduler
+        # rounds offset / hop, so the tag of item 3 is on output item 1 with a hop of 6)
+        for blk in (blocks_of(w=4), gram()):
+            info = gr.tag_info(blk)
+            self.assertEqual((info.needs, info.emits), (None, None))
+        tb = gr.top_block()
+        source, reader, sink = tag_source([3, 14, 31], nitems=60), declaring(), gr_unittest.array_sink(
+            gr.matrix(F32, 3, 3))
+        tb.connect(source >> reader >> blocks_of() >> gr.reshape((2, 3)) >> gr.transpose() >> gram(m=3, n=2) >> sink)
+        self.assertEqual(gr.check_tags(tb), [])
+        tb.run()
+        self.assertEqual(sink.data().shape, (10, 3, 3))
+        self.assertEqual(sorted((tag.offset, pmt.to_python(tag.value)) for tag in sink.tags()
+                                if pmt.symbol_to_string(tag.key) == 'mark'), [(1, 3), (2, 14), (5, 31)])
+        self.assertEqual([offset for _, offset, _ in reader.read], [3, 14, 31])
 
     # ------------------------------------------------------------------
     # The namespace
