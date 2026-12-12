@@ -11,6 +11,7 @@ include(GrPython)
 
 gr_python_install(
     FILES __init__.py
+          _test_helpers.py
           exceptions.py
           tag_utils.py
           packet_utils.py
@@ -35,6 +36,7 @@ if(ENABLE_TESTING)
                             qa_python_logging.py
                             qa_random.py
                             qa_realtime.py
+                            qa_run_block.py
                             qa_sys_paths.py
                             qa_tag_utils.py
                             # Sadly, this still results in a deadlock due to
