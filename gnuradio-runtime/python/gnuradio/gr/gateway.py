@@ -407,12 +407,23 @@ class _parameter_vector(object):
     a parameter of a function block, or a function of such parameters.
     It is not an item type: a function block turns it into a gr.vector
     with resolve() when the block is made.
-    """
-    __slots__ = ('element', 'length')
 
-    def __init__(self, dtype, length):
+    gr.matrix(dtype, "m", "n") and gr.tensor(dtype, ("c", "n")) return
+    one too, of the kind 'matrix' or 'tensor': it resolves to a
+    gr.matrix or a gr.tensor and reads as the call that made it.
+    """
+    __slots__ = ('element', 'length', 'kind')
+
+    def __init__(self, dtype, length, kind='vector'):
         self.element = _vector_element_type(dtype)
-        if isinstance(length, tuple):
+        self.kind = kind
+        if kind == 'matrix':
+            self.length = tuple(n if _is_parameter_size(n) else _vector_dimension(n, "gr.matrix: " + which)
+                                for which, n in zip(('rows', 'cols'), length))
+        elif kind == 'tensor':
+            self.length = tuple(n if _is_parameter_size(n) else
+                                _vector_dimension(n, "gr.tensor: every dimension of the shape") for n in length)
+        elif isinstance(length, tuple):
             self.length = tuple(n if _is_parameter_size(n) else _vector_dimension(n) for n in length)
         else:
             self.length = length
@@ -431,18 +442,24 @@ class _parameter_vector(object):
     def resolve(self, values, what):
         """The gr.vector for the given values of the parameters."""
         what = "{} ({!r})".format(what, self)
+        if self.kind == 'matrix':
+            return matrix(self.element, *[_resolve_size(n, values, what) for n in self.length])
+        if self.kind == 'tensor':
+            return tensor(self.element, tuple(_resolve_size(n, values, what) for n in self.length))
         if isinstance(self.length, tuple):
             return vector(self.element, tuple(_resolve_size(n, values, what) for n in self.length))
         return vector(self.element, _resolve_size(self.length, values, what))
 
     def __repr__(self):
-        if isinstance(self.length, tuple):
+        if self.kind == 'matrix':
+            length = ', '.join(_size_text(n) for n in self.length)
+        elif isinstance(self.length, tuple):
             length = '({}{})'.format(', '.join(_size_text(n) for n in self.length),
                                      ',' if len(self.length) == 1 else '')
         else:
             length = _size_text(self.length)
-        return "gr.vector({}, {})".format(
-            self.element.__name__ if isinstance(self.element, type) else repr(self.element), length)
+        return "gr.{}({}, {})".format(
+            self.kind, self.element.__name__ if isinstance(self.element, type) else repr(self.element), length)
 
 
 class vector(tuple):
@@ -522,8 +539,9 @@ class vector(tuple):
     Such a gr.vector(dtype, "n") or gr.vector(dtype, lambda n: n // 2 + 1)
     is not a gr.vector and not an item type yet, only a description
     that gr.sync_function and its relatives understand; an io
-    signature and gr.ports in a class refuse it. See
-    gnuradio.gr.function_blocks.
+    signature and gr.ports in a class refuse it. gr.matrix(dtype, "m",
+    "n") and gr.tensor(dtype, ("c", "n")) are such descriptions too,
+    of a gr.matrix and of a gr.tensor. See gnuradio.gr.function_blocks.
 
     Attributes (read-only):
 
@@ -640,6 +658,19 @@ class matrix(vector):
     rows and cols are its own. A matrix of one row or of one column is
     not the vector of that length for connect(): (1, 8) and (8, 1) are
     declared shapes of two dimensions.
+
+    In a function block rows and cols may each be the name of a
+    parameter of the block, or a function of parameters, as the length
+    of a gr.vector may; the block then has a port of gr.matrix with the
+    values the block was made with:
+
+        >>> gr.matrix(numpy.complex64, "m", "n")
+        gr.matrix(complex64, 'm', 'n')
+        >>> @gr.sync_function
+        ... def row_sums(x: gr.matrix(numpy.float32, "m", "n"), *, m=2, n=4) -> gr.vector(numpy.float32, "m"):
+        ...     return x.sum(axis=-1)
+        >>> gr.stream_ports(row_sums(m=3))[0]
+        (<gr.stream_port input 0 'x' of row_sums 'row_sums': float32 x (3, 4)>,)
     """
 
     __slots__ = ()
@@ -653,6 +684,9 @@ class matrix(vector):
                 ...
             ValueError: gr.matrix: rows must be at least 1, not 0
         """
+        if _is_parameter_size(rows) or _is_parameter_size(cols):
+            # The name of a parameter of a function block, or a function of them
+            return _parameter_vector(dtype, (rows, cols), 'matrix')
         element = _vector_element_type(dtype)
         shape = (_vector_dimension(rows, "gr.matrix: rows"), _vector_dimension(cols, "gr.matrix: cols"))
         return tuple.__new__(cls, (element, shape))
@@ -720,6 +754,14 @@ class tensor(vector):
     shape is always a tuple, so a tensor of one dimension is
     gr.vector(dtype, (n,)), which as a tuple differs from
     gr.vector(dtype, n) although both declare the same port.
+
+    In a function block a dimension may be the name of a parameter of
+    the block, or a function of parameters, as the length of a
+    gr.vector may; the block then has a port of gr.tensor with the
+    values the block was made with:
+
+        >>> gr.tensor(numpy.float32, ("c", 8, lambda n: 2 * n))
+        gr.tensor(float32, ('c', 8, <lambda>(n)))
     """
 
     __slots__ = ()
@@ -739,6 +781,9 @@ class tensor(vector):
                 shape))
         if not shape:
             raise ValueError("gr.tensor: the shape must have at least one dimension")
+        if any(_is_parameter_size(n) for n in shape):
+            # The name of a parameter of a function block, or a function of them
+            return _parameter_vector(dtype, tuple(shape), 'tensor')
         shape = tuple(_vector_dimension(n, "gr.tensor: every dimension of the shape") for n in shape)
         return tuple.__new__(cls, (element, shape))
 

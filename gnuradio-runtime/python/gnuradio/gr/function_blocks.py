@@ -157,6 +157,20 @@ and an error points at the user's own code):
     ValueError: half_spectrum(): parameter 'x' (gr.vector(float32, 'n')): n=0 is less than 1; it must be an \
 integer of at least 1
 
+The same for the dimensions of a matrix, here in a function that is
+written for one item and called with whole batches:
+
+    >>> @gr.sync_function(batched=True)
+    ... def solve_n(a: gr.matrix(numpy.complex64, "n", "n"), b: gr.vector(numpy.complex64, "n"), *, n=4
+    ...             ) -> gr.vector(numpy.complex64, "n"):
+    ...     return numpy.linalg.solve(a, b[..., None])[..., 0]
+    >>> gr.stream_ports(solve_n(n=2))[0]
+    (<gr.stream_port input 0 'a' of solve_n 'solve_n': complex64 x (2, 2)>, <gr.stream_port input 1 'b' of \
+solve_n 'solve_n': complex64 x 2>)
+    >>> a = numpy.array([2 * numpy.eye(2), 4 * numpy.eye(2), 8 * numpy.eye(2)], dtype=numpy.complex64)
+    >>> gr_unittest.run_block(solve_n(n=2), [a, numpy.ones((3, 2), dtype=numpy.complex64)]).real.tolist()
+    [[0.5, 0.5], [0.25, 0.25], [0.125, 0.125]]
+
 The rules:
 
 - A name is a keyword-only parameter of the function with a default
@@ -168,6 +182,9 @@ The rules:
   cols``; parameters of it that have a default value are left alone.
 - A shape may mix numbers, names and functions: gr.vector(numpy.float32,
   ("rows", 4)).
+- gr.matrix(dtype, "m", "n") and gr.tensor(dtype, ("c", "n")) take names
+  and functions for their dimensions in the same way; the port of the
+  block is a gr.matrix or a gr.tensor then.
 - The value must be an int of at least 1 when the block is made:
   TypeError for another type, ValueError for a smaller number, both
   naming the port and the parameter.
