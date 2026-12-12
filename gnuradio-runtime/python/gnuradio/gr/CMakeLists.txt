@@ -14,6 +14,7 @@ gr_python_install(
           _version.py
           _timer.py
           _logging_handler.py
+          _test_helpers.py
           exceptions.py
           tag_utils.py
           packet_utils.py
@@ -57,6 +58,7 @@ if(ENABLE_TESTING)
                             qa_random.py
                             qa_realtime.py
                             qa_repr.py
+                            qa_run_block.py
                             qa_sys_paths.py
                             qa_tag_utils.py
                             qa_timer.py
