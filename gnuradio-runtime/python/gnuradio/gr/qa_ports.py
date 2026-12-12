@@ -683,9 +683,10 @@ class test_ports(gr_unittest.TestCase):
             gr.ports(np.float32)
 
     def test_028_decorator_arguments_reserved(self):
-        with self.assertRaisesWith(TypeError, 'per_item', 'not supported yet'):
+        # per_item is an argument now (qa_per_item.py); others are not.
+        with self.assertRaisesWith(TypeError, 'per_vector', 'not supported yet'):
             class blk(gr.sync_block):
-                @gr.ports(per_item=True)
+                @gr.ports(per_vector=True)
                 def work(self, a: F32) -> F32:
                     return a
         with self.assertRaisesWith(TypeError, 'not supported yet'):

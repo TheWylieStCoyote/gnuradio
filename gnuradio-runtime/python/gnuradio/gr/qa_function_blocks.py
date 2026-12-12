@@ -573,7 +573,10 @@ class test_function_blocks(gr_unittest.TestCase):
         with self.assertRaises(TypeError):
             gr.sync_function(lambda x: x, [F32], [F32])
         with self.assertRaises(TypeError):
-            gr.sync_function(per_item=True)
+            gr.sync_function(per_vector=True)
+        # per_item is an option now (qa_per_item.py), but not of a source.
+        with self.assertRaises(TypeError):
+            gr.source_function(per_item=True)
 
     def test_048_lambda(self):
         double = gr.sync_function(lambda x: 2 * x, in_sig=[F32], out_sig=[F32])

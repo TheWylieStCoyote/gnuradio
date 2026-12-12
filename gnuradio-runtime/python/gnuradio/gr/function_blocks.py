@@ -33,6 +33,19 @@ output port and receives the buffer, and the function returns the
 number of items produced (None for all). See gr.ports for the details
 and the errors, which are the same here.
 
+One item per call: with ``per_item=True`` the function is called once
+per item instead of once per batch, so for a port of vectors it gets
+one vector, not a 2-D array of them, and returns one item::
+
+    @gr.sync_function(per_item=True)
+    def peak_bin(x: (np.float32, 1024)) -> np.int32:
+        return np.argmax(x)         # x.shape == (1024,)
+
+This is the simple and slow form; on a stream port it means one call
+of the function per sample. gr.sync_function, gr.decim_function,
+gr.interp_function and gr.sink_function take it; see gr.ports for what
+each call gets and returns.
+
 Explicit signatures: ``in_sig=[...]`` and ``out_sig=[...]`` given to
 the decorator are used in place of the annotations of the inputs and
 of the outputs, so the function needs none.
@@ -231,7 +244,7 @@ def _ports_signature(decorator, fn, in_sig, out_sig, source):
             tuple(p.name for p in outputs), params)
 
 
-def _work_method(decorator, fn, in_sig, out_sig, source=False):
+def _work_method(decorator, fn, in_sig, out_sig, source=False, per_item=False):
     """
     The work method of the block class for fn: fn behind a method that
     drops self and adds the block parameters, decorated with gr.ports.
@@ -258,7 +271,7 @@ def _work_method(decorator, fn, in_sig, out_sig, source=False):
     work.__module__ = fn.__module__
     work.__doc__ = fn.__doc__
     try:
-        method = _gateway.ports(work)
+        method = _gateway.ports(work, per_item=per_item)
     except TypeError as e:
         message = str(e)
         if message.startswith('gr.ports: '):
@@ -321,9 +334,9 @@ def _rate(decorator, which, value):
     return int(value)
 
 
-def _sync_class(decorator, fn, in_sig, out_sig, check=None):
+def _sync_class(decorator, fn, in_sig, out_sig, check=None, per_item=False):
     _plain_function(decorator, fn, "as in '@{}' above a def".format(decorator))
-    work, params = _work_method(decorator, fn, in_sig, out_sig, source=check == 'source')
+    work, params = _work_method(decorator, fn, in_sig, out_sig, source=check == 'source', per_item=per_item)
     info = work.__gr_ports__
     if check == 'source' and info.in_names:
         raise TypeError("{}: {}() has input ports ({}), which a source cannot have; use "
@@ -339,7 +352,7 @@ def _sync_class(decorator, fn, in_sig, out_sig, check=None):
                         lambda self, name: _gateway.sync_block.__init__(self, name), {'work': work})
 
 
-def sync_function(function=None, *, in_sig=_UNSET, out_sig=_UNSET):
+def sync_function(function=None, *, in_sig=_UNSET, out_sig=_UNSET, per_item=False):
     """
     Make a gr.sync_block class from a function: one output item for
     each input item.
@@ -363,11 +376,26 @@ def sync_function(function=None, *, in_sig=_UNSET, out_sig=_UNSET):
     keyword-only parameters without one are output buffers to fill.
     The block takes ``name=``; the function is ``mag_squared.function``.
 
+    per_item=True calls the function once per item instead of once per
+    batch: it gets one item of each input (one vector of a vector port,
+    a numpy scalar of a stream port) and returns one item::
+
+        @gr.sync_function(per_item=True)
+        def peak_bin(x: (np.float32, 1024)) -> np.int32:
+            return np.argmax(x)         # x.shape == (1024,)
+
+    That is simpler to write for vectors and slower, since Python runs
+    for every item: several times slower for cheap operations on
+    vectors of 1024, and on a stream port, where it is one call per
+    sample, about 1 us per sample or 2000 times slower. The function
+    must return its items then (no output buffers to fill). See
+    gr.ports.
+
     Not available in the function: self, and with it tags, messages and
     state. See the module gnuradio.gr.function_blocks and gr.ports.
     """
     return _decorator(lambda fn, **options: _sync_class('gr.sync_function', fn, **options),
-                      function, dict(in_sig=in_sig, out_sig=out_sig))
+                      function, dict(in_sig=in_sig, out_sig=out_sig, per_item=per_item))
 
 
 def source_function(function=None, *, out_sig=_UNSET):
@@ -384,14 +412,15 @@ def source_function(function=None, *, out_sig=_UNSET):
     annotation (or out_sig) gives the output ports. The in-place form
     has no n: ``def ones(*, out: np.float32)`` fills out, of the length
     wanted. Returning no items makes the scheduler call again after a
-    pause. Otherwise as gr.sync_function.
+    pause. Otherwise as gr.sync_function, except that there is no
+    per_item: a source has no input items to be called for.
     """
     return _decorator(lambda fn, **options: _sync_class('gr.source_function', fn, _UNSET, check='source',
                                                         **options),
                       function, dict(out_sig=out_sig))
 
 
-def sink_function(function=None, *, in_sig=_UNSET):
+def sink_function(function=None, *, in_sig=_UNSET, per_item=False):
     """
     Make a sink block class (a gr.sync_block without outputs) from a
     function.
@@ -402,15 +431,16 @@ def sink_function(function=None, *, in_sig=_UNSET):
 
     The function returns None, which consumes all the items it was
     given, or gr.WORK_DONE. The arrays it gets are views of the input
-    buffers: copy what is kept after the call. Otherwise as
-    gr.sync_function.
+    buffers: copy what is kept after the call. With per_item=True the
+    function is called once per item, with one item of each input, and
+    returns None each time. Otherwise as gr.sync_function.
     """
     return _decorator(lambda fn, **options: _sync_class('gr.sink_function', fn, out_sig=_UNSET, check='sink',
                                                         **options),
-                      function, dict(in_sig=in_sig))
+                      function, dict(in_sig=in_sig, per_item=per_item))
 
 
-def decim_function(function=None, *, decim=_UNSET, in_sig=_UNSET, out_sig=_UNSET):
+def decim_function(function=None, *, decim=_UNSET, in_sig=_UNSET, out_sig=_UNSET, per_item=False):
     """
     Make a gr.decim_block class from a function: one output item for
     every decim input items.
@@ -420,20 +450,22 @@ def decim_function(function=None, *, decim=_UNSET, in_sig=_UNSET, out_sig=_UNSET
             return x[::4]
 
     The function is given k * decim items and returns at most k.
-    Otherwise as gr.sync_function.
+    With per_item=True it is called once per output item: every input
+    is the array of the next decim input items, of shape (decim,) +
+    item shape, and it returns one item. Otherwise as gr.sync_function.
     """
-    def make(fn, decim, in_sig, out_sig):
+    def make(fn, decim, in_sig, out_sig, per_item):
         decim = _rate('gr.decim_function', 'decim', decim)
         _plain_function('gr.decim_function', fn, "as in '@gr.decim_function(decim=4)' above a def")
-        work, params = _work_method('gr.decim_function', fn, in_sig, out_sig)
+        work, params = _work_method('gr.decim_function', fn, in_sig, out_sig, per_item=per_item)
         return _block_class('gr.decim_function', fn, _gateway.decim_block, params,
                             lambda self, name: _gateway.decim_block.__init__(self, name, decim=decim),
                             {'work': work})
 
-    return _decorator(make, function, dict(decim=decim, in_sig=in_sig, out_sig=out_sig))
+    return _decorator(make, function, dict(decim=decim, in_sig=in_sig, out_sig=out_sig, per_item=per_item))
 
 
-def interp_function(function=None, *, interp=_UNSET, in_sig=_UNSET, out_sig=_UNSET):
+def interp_function(function=None, *, interp=_UNSET, in_sig=_UNSET, out_sig=_UNSET, per_item=False):
     """
     Make a gr.interp_block class from a function: interp output items
     for each input item.
@@ -443,17 +475,20 @@ def interp_function(function=None, *, interp=_UNSET, in_sig=_UNSET, out_sig=_UNS
             return np.repeat(x, 2)
 
     The function is given k items and returns at most k * interp, a
-    multiple of interp. Otherwise as gr.sync_function.
+    multiple of interp. With per_item=True it is called once per input
+    item, gets that item, and returns interp items for each output, as
+    an array of shape (interp,) + item shape. Otherwise as
+    gr.sync_function.
     """
-    def make(fn, interp, in_sig, out_sig):
+    def make(fn, interp, in_sig, out_sig, per_item):
         interp = _rate('gr.interp_function', 'interp', interp)
         _plain_function('gr.interp_function', fn, "as in '@gr.interp_function(interp=2)' above a def")
-        work, params = _work_method('gr.interp_function', fn, in_sig, out_sig)
+        work, params = _work_method('gr.interp_function', fn, in_sig, out_sig, per_item=per_item)
         return _block_class('gr.interp_function', fn, _gateway.interp_block, params,
                             lambda self, name: _gateway.interp_block.__init__(self, name, interp=interp),
                             {'work': work})
 
-    return _decorator(make, function, dict(interp=interp, in_sig=in_sig, out_sig=out_sig))
+    return _decorator(make, function, dict(interp=interp, in_sig=in_sig, out_sig=out_sig, per_item=per_item))
 
 
 def message_function(in_port, out_port=None):
