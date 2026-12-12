@@ -23,6 +23,7 @@
 
 namespace py = pybind11;
 
+#include "path_arg.h"
 #include <gnuradio/prefs.h>
 // pydoc.h is automatically generated in the build directory
 #include <prefs_pydoc.h>
@@ -38,10 +39,22 @@ void bind_prefs(py::module& m)
         .def(py::init<>(), D(prefs, prefs))
 
 
-        .def("add_config_file",
-             &prefs::add_config_file,
-             py::arg("configfile"),
-             D(prefs, add_config_file))
+        .def(
+            "add_config_file",
+            [](prefs& self, const gr::python::path_arg& configfile) {
+                self.add_config_file(configfile.str);
+            },
+            py::arg("configfile"),
+            R"doc(Read a configuration file and add its options to this object.
+
+The file has the standard form of sections with key-value pairs. Options
+that are already set are overwritten by the ones in the file. A file
+that cannot be opened is skipped with a warning on stderr.
+
+Args:
+    configfile (str or os.PathLike): name of the configuration file,
+        for example a pathlib.Path
+)doc")
 
 
         .def("to_string", &prefs::to_string, D(prefs, to_string))
