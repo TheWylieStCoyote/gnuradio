@@ -183,6 +183,292 @@ def _split_signature(sig, what):
 
 
 ########################################################################
+# Stream port objects: what is known about each stream port of a block
+########################################################################
+
+
+class PortTypeWarning(UserWarning):
+    """
+    Issued by connect() when an output and an input of two Python blocks
+    have items of the same size in bytes but of a different type, as in
+    4 x complex64 into 8 x float32, or float32 into int32. The connection
+    is made, as it always was; the items are read as the other type. If
+    that is intended, silence it with
+    ``warnings.filterwarnings('ignore', category=gr.PortTypeWarning)``.
+
+    No warning for the same element type in another arrangement (an item
+    of shape (4, 8) into a vector of 32) nor between int8 and uint8, the
+    two spellings of a byte. Connections that involve a C++ block or a
+    hier block are not checked: only the item size is known there.
+    """
+
+
+def _block_text(block):
+    try:
+        return "{} '{}'".format(type(block).__name__, block.name())
+    except Exception:
+        return type(block).__name__
+
+
+class stream_port(object):
+    """
+    One stream port of a block: what is known about the items it carries.
+    Read-only; obtained from gr.stream_ports(block), gr.stream_port_of(
+    endpoint, direction), or the inputs / outputs attributes of a Python
+    block. Message ports are a different thing and are not described.
+
+    Attributes:
+
+    block: the block, as it was given.
+
+    direction: 'input' or 'output'.
+
+    index: the port number, as used by connect().
+
+    name: the name of the port (str), or None if it has none.
+
+    itemsize: the size of one item in bytes. Always known.
+
+    dtype: the numpy.dtype of one sample, e.g. dtype('complex64'). None
+    if only the item size is known, which is the case for C++ blocks and
+    hier blocks.
+
+    shape: the shape of one item: () for a plain stream, (1024,) for a
+    vector of 1024, (4, 8) for a two-dimensional item. None if dtype is.
+
+    vlen: the number of samples in one item: 1 for a plain stream, 1024
+    for a vector of 1024, 32 for shape (4, 8). None if dtype is None.
+
+    Two ports are equal if they are the same port of the same block.
+    """
+    __slots__ = ('_block', '_direction', '_index', '_name', '_itemsize', '_dtype', '_shape')
+
+    def __init__(self, block, direction, index, name, itemsize, dtype=None):
+        if dtype is not None:
+            dtype = numpy.dtype(dtype)
+            self._shape = tuple(int(n) for n in dtype.shape)
+            self._dtype = dtype.base
+        else:
+            self._shape = None
+            self._dtype = None
+        self._block = block
+        self._direction = direction
+        self._index = index
+        self._name = name
+        self._itemsize = int(itemsize)
+
+    block = property(lambda self: self._block, doc="The block of this port.")
+    direction = property(lambda self: self._direction, doc="'input' or 'output'.")
+    index = property(lambda self: self._index, doc="The port number.")
+    name = property(lambda self: self._name, doc="The name of the port, or None.")
+    itemsize = property(lambda self: self._itemsize, doc="The size of one item in bytes.")
+    dtype = property(lambda self: self._dtype, doc="The numpy.dtype of one sample, or None if unknown.")
+    shape = property(lambda self: self._shape, doc="The shape of one item, () for a stream; None if unknown.")
+
+    @property
+    def vlen(self):
+        """The number of samples in one item, 1 for a stream; None if unknown."""
+        if self._shape is None:
+            return None
+        vlen = 1
+        for n in self._shape:
+            vlen *= n
+        return vlen
+
+    def _type_text(self, stream_note=False, with_bytes=False):
+        # 'complex64', 'complex64 x 1024', 'complex64 x (4, 8)' or, if
+        # the type is unknown, '8192 bytes per item'
+        if self._dtype is None:
+            return '{} bytes per item'.format(self._itemsize)
+        text = self._dtype.name if self._dtype.names is None else str(self._dtype)
+        if len(self._shape) == 1:
+            text += ' x {}'.format(self._shape[0])
+        elif self._shape:
+            text += ' x {}'.format(self._shape)
+        elif stream_note:
+            text += ' (a stream)'
+        if with_bytes:
+            text += ' ({} bytes per item)'.format(self._itemsize)
+        return text
+
+    def _port_text(self):
+        # "output 0 'power' of power 'power'"
+        return '{} {}{} of {}'.format(self._direction, self._index,
+                                      '' if self._name is None else " '{}'".format(self._name),
+                                      _block_text(self._block))
+
+    def __repr__(self):
+        return '<gr.stream_port {}: {}>'.format(self._port_text(), self._type_text())
+
+    def __eq__(self, other):
+        if not isinstance(other, stream_port):
+            return NotImplemented
+        return (self._block is other._block and self._direction == other._direction and
+                self._index == other._index)
+
+    def __ne__(self, other):
+        result = self.__eq__(other)
+        return result if result is NotImplemented else not result
+
+    def __hash__(self):
+        return hash((id(self._block), self._direction, self._index))
+
+
+class _stream_port_tuple(tuple):
+    """
+    The stream ports of one side of a block: a tuple of gr.stream_port
+    with two more attributes, min_streams and max_streams, the least and
+    the greatest number of ports that may be connected, as in the
+    io_signature of the block (max_streams is -1 for no limit).
+    """
+
+    def __new__(cls, ports, min_streams, max_streams):
+        self = tuple.__new__(cls, ports)
+        self.min_streams = min_streams
+        self.max_streams = max_streams
+        return self
+
+
+def _port_signature(block, direction):
+    try:
+        signature = block.input_signature() if direction == 'input' else block.output_signature()
+        return signature, signature.min_streams(), signature.max_streams()
+    except AttributeError:
+        raise TypeError("{!r} is not a block: it has no stream signature".format(block)) from None
+
+
+def _port_names(block, direction):
+    names = getattr(block, '_gr_port_names', None)
+    if type(names) is not tuple or len(names) != 2:
+        return ()
+    return names[0 if direction == 'input' else 1] or ()
+
+
+def _make_stream_ports(block, direction, only=None):
+    """
+    The declared ports of one side of block as a _stream_port_tuple; or,
+    with only, just the port of that number (IndexError if the block
+    cannot have it).
+    """
+    signature, min_streams, max_streams = _port_signature(block, direction)
+    if only is None:
+        indices = range(max_streams if max_streams >= 0 else max(min_streams, 1))
+    else:
+        if only < 0 or (max_streams >= 0 and only >= max_streams):
+            raise IndexError("{} has no {} port {} (number of {} ports: {})".format(
+                _block_text(block), direction, only, direction,
+                max_streams if min_streams == max_streams else
+                '{} or more'.format(min_streams) if max_streams < 0 else
+                '{} to {}'.format(min_streams, max_streams)))
+        indices = (only,)
+
+    if indices and isinstance(block, gateway_block):
+        py_signature = block.in_sig() if direction == 'input' else block.out_sig()
+        types = py_signature.port_types(indices[-1] + 1)
+    else:
+        types = ()
+    names = _port_names(block, direction)
+    ports = [stream_port(block, direction, i,
+                         names[i] if i < len(names) else None,
+                         signature.sizeof_stream_item(i),
+                         types[i] if i < len(types) else None)
+             for i in indices]
+    if only is not None:
+        return ports[0]
+    return _stream_port_tuple(ports, min_streams, max_streams)
+
+
+def stream_ports(block):
+    """
+    The stream ports of any block as a pair (inputs, outputs). Each is a
+    tuple of gr.stream_port objects, one per declared port:
+
+        inputs, outputs = gr.stream_ports(blk)
+        outputs[0].itemsize     # 8192
+        outputs[0].dtype        # dtype('complex64'), or None
+        outputs[0].vlen         # 1024, or None
+
+    A Python block (gr.sync_block and the like) knows the numpy type of
+    its items, so dtype, shape and vlen are set. For a C++ block and for
+    a hier block only itemsize is known and dtype, shape and vlen are
+    None. Names are those of input_names() / output_names() of Python
+    blocks and Python hier blocks; None elsewhere.
+
+    A block that takes a variable number of streams has, in addition to
+    the ports listed, inputs.min_streams and inputs.max_streams (and the
+    same for outputs): the least and the greatest number of ports that
+    may be connected, max_streams being -1 for no limit. Listed are all
+    the ports up to max_streams; without a limit, the ports that must be
+    connected, and at least one. gr.stream_port_of gives any single
+    port, including those past the end of such a list.
+
+    Message ports are not included (see message_ports_in()).
+    """
+    return _make_stream_ports(block, 'input'), _make_stream_ports(block, 'output')
+
+
+def stream_port_of(endpoint, direction):
+    """
+    The gr.stream_port of an endpoint as connect() takes it: a block
+    (its port 0) or a (block, port) pair, where port is a number or,
+    for a block with port names, a name. direction is 'output' for an
+    endpoint used as a source and 'input' for one used as a destination:
+
+        port = gr.stream_port_of((fft, 0), 'output')
+        port.itemsize, port.dtype, port.vlen
+
+    Works for every block; see gr.stream_ports for what is known of
+    each kind. The block is described as seen from outside: inside a
+    hier block, a source that is the hier block itself is one of its
+    'input' ports.
+
+    Raises IndexError for a port number the block cannot have, ValueError
+    for an unknown name or direction, TypeError for anything that is not
+    an endpoint.
+    """
+    if direction not in ('input', 'output'):
+        raise ValueError("direction must be 'input' or 'output', not {!r}".format(direction))
+    if hasattr(endpoint, 'to_basic_block'):
+        block, port = endpoint, 0
+    else:
+        try:
+            block, port = endpoint
+        except (TypeError, ValueError):
+            raise TypeError("an endpoint is a block or a (block, port) pair, not {!r}".format(endpoint)) from None
+    if isinstance(port, str):
+        _port_signature(block, direction)
+        names = _port_names(block, direction)
+        if port not in names:
+            raise ValueError("{} has no {} port named '{}'{}".format(
+                _block_text(block), direction, port,
+                '; its {} ports are: {}'.format(direction, ', '.join(
+                    str(i) if name is None else name for i, name in enumerate(names))) if any(names) else ''))
+        port = names.index(port)
+    elif isinstance(port, bool) or not hasattr(port, '__index__'):
+        raise TypeError("a port is a number or a name, not {!r}".format(port))
+    return _make_stream_ports(block, direction, int(port))
+
+
+class _stream_ports_attribute(object):
+    # The inputs / outputs attributes of Python blocks. Deliberately not
+    # a property: without __set__ an instance attribute of the same name
+    # takes precedence, so a block that keeps its own self.inputs or
+    # self.outputs works as it did.
+    def __init__(self, direction):
+        self._direction = direction
+        self.__doc__ = (
+            "The {0} stream ports of this block: a tuple of gr.stream_port, one per port, each with dtype, "
+            "vlen, shape, itemsize, name, index, direction and block; see gr.stream_ports. Message ports are "
+            "not included. A block may use the name `{0}s` for an attribute of its own, which then replaces "
+            "this one; gr.stream_ports(block) works regardless.".format(direction))
+
+    def __get__(self, obj, objtype=None):
+        if obj is None:
+            return self
+        return _make_stream_ports(obj, self._direction)
+
+
+########################################################################
 # gr.ports: the ports of a block, taken from the signature of work()
 ########################################################################
 
@@ -1034,6 +1320,10 @@ class gateway_block(object):
         The names of the output stream ports; see input_names.
         """
         return self._gr_port_names[1]
+
+    # blk.inputs[0].dtype, blk.outputs[0].vlen: the stream ports
+    inputs = _stream_ports_attribute('input')
+    outputs = _stream_ports_attribute('output')
 
     def set_msg_handler(self, which_port, handler_function):
         self.gateway.set_msg_handler_pybind(

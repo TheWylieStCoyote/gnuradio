@@ -34,6 +34,7 @@ from .top_block import *
 from .hier_block2 import *
 from .tag_utils import *
 from .gateway import basic_block, sync_block, decim_block, interp_block, py_io_signature, ports
+from .gateway import stream_port, stream_ports, stream_port_of, PortTypeWarning
 
 log = gr.logger("log")
 log.set_level(prefs().get_string("LOG", "log_level", "notset"))
