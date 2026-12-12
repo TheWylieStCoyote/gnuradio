@@ -553,6 +553,10 @@ def _definition_mistakes(cls):
     for method, params in calls.items():
         if method not in vars(cls):
             continue
+        if getattr(vars(cls)[method], '__gr_ports__', None) is not None:
+            # Made by gr.ports: it takes (input_items, output_items), whatever
+            # signature it shows (a function block sets __signature__).
+            continue
         found = _signature(vars(cls)[method], cls)
         if found is None:
             continue

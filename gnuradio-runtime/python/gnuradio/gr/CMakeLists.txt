@@ -18,6 +18,7 @@ gr_python_install(
           exceptions.py
           tag_utils.py
           packet_utils.py
+          function_blocks.py
           gateway.py
           hier_block2.py
           top_block.py
@@ -45,6 +46,7 @@ if(ENABLE_TESTING)
                             qa_enums.py
                             qa_exception_classes.py
                             qa_flowgraph.py
+                            qa_function_blocks.py
                             qa_logger.py
                             qa_logging_handler.py
                             qa_msg_block.py
