@@ -10,9 +10,9 @@
 """
 The ways of writing and connecting Python blocks, used together: blocks
 from functions, per_item, named ports, gr.vector, stream port objects,
-adapters, fans, gr.chain, raise_block_errors, run_block and the checks
-made when a block class is defined. Each has its own QA file; here they
-meet.
+adapters, fans, gr.chain, raise_block_errors, run_block, the checks
+made when a block class is defined and hier blocks declared with numpy
+types. Each has its own QA file; here they meet.
 """
 
 import contextlib
@@ -171,6 +171,51 @@ class vector_to_stream(gr.interp_block):
         n = len(output_items[0]) // self._interp
         output_items[0][:n * self._interp] = input_items[0][:n].reshape(n * self._interp, -1)
         return n * self._interp
+
+
+# ----------------------------------------------------------------------
+# Hier blocks declared with numpy types
+# ----------------------------------------------------------------------
+class typed_pair(gr.hier_block2):
+    """A function block and a gr.ports block behind named, typed ports."""
+
+    def __init__(self):
+        gr.hier_block2.__init__(self, "typed_pair", in_sig={"samples": F32},
+                                out_sig={"scaled": F32, "doubled": F32})
+        self.scale, self.in_place = scale(gain=3.0), in_place()
+        self.connect((self, "samples"), [(self.scale, "x"), self.in_place])
+        self.connect(self.scale, (self, "scaled"))
+        self.connect((self.in_place, "doubled"), (self, "doubled"))
+
+
+class typed_rows(gr.hier_block2):
+    """Vectors of 4 in, their reversed sums out; signatures as given."""
+
+    def __init__(self, in_sig, out_sig):
+        gr.hier_block2.__init__(self, "typed_rows", in_sig=in_sig, out_sig=out_sig)
+        self.reverse, self.row_sum = reverse(), row_sum()
+        self.connect(self, self.reverse, self.row_sum, self)
+
+
+class reversed_rows(gr.hier_block2):
+    """Vectors of 4 in and out, declared with numpy types or with sizes."""
+
+    def __init__(self, typed=True):
+        if typed:
+            gr.hier_block2.__init__(self, "reversed_rows", in_sig=[VEC4], out_sig=[VEC4])
+        else:
+            gr.hier_block2.__init__(self, "reversed_rows", gr.io_signature(1, 1, 16), gr.io_signature(1, 1, 16))
+        self.reverse = reverse()
+        self.connect(self, self.reverse, self)
+
+
+class typed_limit(gr.hier_block2):
+    """Fails inside, at the fourth item."""
+
+    def __init__(self):
+        gr.hier_block2.__init__(self, "typed_limit", in_sig=[F32], out_sig={"limited": F32})
+        self.limit = limit()
+        self.connect(self, self.limit, (self, "limited"))
 
 
 @contextlib.contextmanager
@@ -685,6 +730,214 @@ class test_combined_blocks(gr_unittest.TestCase):
         self.tb.connect((blk, "halved"), (snk, "inp"))
         self.tb.run()
         self.assertEqual(snk.items, [[0.0, 0.5, 1.0, 1.5]] * 4)
+
+    # ------------------------------------------------------------------
+    # Hier blocks declared with numpy types
+    # ------------------------------------------------------------------
+    def test_060_typed_hier_around_function_and_ports_blocks(self):
+        with recorded_warnings(Warning) as found:
+            hier = typed_pair()
+            src, one, two, three = ramp(8), keep(), keep(), keep()
+            self.tb.connect((src, "out"), (hier, "samples"))
+            # fan-out from a named output of the hier block, and its other output
+            self.tb.connect((hier, "scaled"), [one, (two, "inp")])
+            self.tb.connect((hier, "doubled"), three)
+        self.assertEqual([str(w.message) for w in found], [])
+        inputs, outputs = gr.stream_ports(hier)
+        self.assertEqual([(p.name, p.dtype, p.vlen) for p in inputs + outputs],
+                         [("samples", F32, 1), ("scaled", F32, 1), ("doubled", F32, 1)])
+        # what was passed is what is listed, outside and inside
+        self.assertEqual(self.tb.blocks(), [src, hier, one, two, three])
+        self.assertEqual([(c.src, c.src_port, c.dst, c.dst_port) for c in self.tb.connections()],
+                         [(src, 0, hier, 0), (hier, 0, one, 0), (hier, 0, two, 0), (hier, 1, three, 0)])
+        self.assertEqual(hier.blocks(), [hier.scale, hier.in_place])
+        self.assertEqual([(c.src, c.src_port, c.dst, c.dst_port) for c in hier.connections()],
+                         [(hier, 0, hier.scale, 0), (hier, 0, hier.in_place, 0),
+                          (hier.scale, 0, hier, 0), (hier.in_place, 0, hier, 1)])
+        with self.tb:
+            self.tb.wait()
+        self.assertEqual(one.items, [3.0 * i for i in range(8)])
+        self.assertEqual(two.items, one.items)
+        self.assertEqual(three.items, [2.0 * i for i in range(8)])
+        # the arguments of connect undo it, names included
+        self.tb.disconnect((hier, "scaled"), [one, (two, "inp")])
+        self.assertEqual(ports_of(self.tb.connections()), [(0, 0), (1, 0)])
+        with self.assertRaisesRegex(ValueError, "typed_pair 'typed_pair' has no output port named 'samples'"):
+            self.tb.connect((hier, "samples"), one)
+
+    def test_061_vector_in_hier_signature(self):
+        for in_sig, out_sig, names in (([VEC4], [F32], (None, None)),
+                                       ({"rows": VEC4}, {"sums": F32}, ("rows", "sums"))):
+            hier = typed_rows(in_sig, out_sig)
+            (inp,), (out,) = gr.stream_ports(hier)
+            self.assertEqual((inp.name, inp.dtype, inp.shape, inp.vlen, inp.itemsize), (names[0], F32, (4,), 4, 16))
+            self.assertEqual((out.name, out.dtype, out.shape, out.vlen, out.itemsize), (names[1], F32, (), 1, 4))
+            src, snk = ramp(4, VEC4), keep()
+            tb = gr.top_block()
+            with recorded_warnings(gr.PortTypeWarning) as found:
+                tb.connect(src, hier, snk)
+            self.assertEqual(found, [])
+            tb.run()
+            self.assertEqual(snk.items, [6.0] * 4)
+            # a stream into the vectors: the error says what the hier block takes
+            with self.assertRaisesRegex(gr.ItemsizeMismatchError,
+                                        r"is float32 \(a stream\), input 0 .*of typed_rows 'typed_rows' expects "
+                                        r"float32 x 4. Insert a stream-to-vector conversion"):
+                gr.top_block().connect(ramp(), typed_rows(in_sig, out_sig))
+
+    def test_062_chain_does_not_know_types(self):
+        # A chain is made from the io signatures of its ends: it has their item sizes, and neither
+        # the types nor the names of a typed hier block at an end.
+        first, last = typed_rows({"rows": VEC4}, {"sums": F32}), typed_pair()
+        both = gr.chain("both", first, last)
+        inputs, outputs = gr.stream_ports(both)
+        self.assertEqual([(p.name, p.dtype, p.itemsize) for p in inputs], [(None, None, 16)])
+        self.assertEqual([(p.name, p.dtype, p.itemsize) for p in outputs], [(None, None, 4)] * 2)
+        self.assertEqual((both.input_names(), both.output_names()), ((None,), (None, None)))
+        with self.assertRaisesRegex(ValueError, "the ports of hier_block2 'both' have no names"):
+            self.tb.connect((both, "scaled"), keep())
+        scaled, doubled, as_ints = keep(), keep(), keep(np.int32)
+        with recorded_warnings(gr.PortTypeWarning) as found:
+            self.tb.connect(ramp(4, VEC4), both, scaled)
+            self.tb.connect((both, 1), doubled)
+            # nor is there a warning for another type of the same size
+            self.tb.connect((both, 1), as_ints)
+        self.assertEqual(found, [])
+        self.tb.run()
+        self.assertEqual((scaled.items, doubled.items), ([18.0] * 4, [12.0] * 4))
+        # and run_block needs its types
+        with self.assertRaisesRegex(TypeError, "the item type is not known: give out_types"):
+            gr_unittest.run_block(gr.chain("again", typed_pair()), np.zeros(2, F32))
+
+    def test_063_run_block_knows_the_types_of_a_typed_hier(self):
+        scaled, doubled = gr_unittest.run_block(typed_pair(), [1, 2, 3])
+        self.assertEqual((scaled.dtype, scaled.tolist()), (F32, [3.0, 6.0, 9.0]))
+        self.assertEqual((doubled.dtype, doubled.tolist()), (F32, [2.0, 4.0, 6.0]))
+        for in_sig, out_sig in (([VEC4], [F32]), ({"rows": VEC4}, {"sums": F32})):
+            out = gr_unittest.run_block(typed_rows(in_sig, out_sig), [[0, 1, 2, 3], [4, 5, 6, 7]])
+            self.assertEqual(out.tolist(), [6.0, 22.0])
+        out = gr_unittest.run_block(reversed_rows(), list(range(8)))
+        self.assertEqual((out.dtype, out.tolist()), (F32, [[3.0, 2.0, 1.0, 0.0], [7.0, 6.0, 5.0, 4.0]]))
+        # types that are given are used, and compared with the declared ones as for a Python block
+        with recorded_warnings(gr.PortTypeWarning) as found:
+            out = gr_unittest.run_block(reversed_rows(), list(range(8)), in_types=F32, out_types=np.int32)
+        self.assertEqual((out.dtype, out.shape), (np.int32, (2, 4)))
+        self.assertEqual(len(found), 1)
+        self.assertIn("output 0 of reversed_rows 'reversed_rows' is float32 x 4 and", str(found[0].message))
+        # each side for itself; without types it is as it was
+        half = typed_rows([VEC4], gr.io_signature(1, 1, 4))
+        with self.assertRaisesRegex(TypeError, "output 0: the item type is not known: give out_types"):
+            gr_unittest.run_block(half, [[0, 1, 2, 3]])
+        self.assertEqual(gr_unittest.run_block(half, [[0, 1, 2, 3]], out_types=F32).tolist(), [6.0])
+        with self.assertRaisesRegex(TypeError, "input 0: the item type is not known: give in_types"):
+            gr_unittest.run_block(reversed_rows(typed=False), list(range(8)), out_types=F32)
+
+    def test_064_typed_hier_in_fans(self):
+        this_file = __file__
+
+        class wrong_inside(gr.hier_block2):
+            def __init__(self):
+                gr.hier_block2.__init__(self, "wrong_inside", in_sig=[F32], out_sig=[F32, F32])
+                self.sinks, self.sources = [keep(C64), keep(C64)], [ramp(4, C64), ramp(4, C64)]
+                self.lines = []
+                self.lines.append(sys._getframe().f_lineno + 1)
+                self.connect(self, self.sinks)
+                self.lines.append(sys._getframe().f_lineno + 1)
+                self.connect(self.sources, self)
+
+        # inside: the C++ connect takes these, so each edge of a fan gets the warning, at the caller
+        with recorded_warnings(Warning) as found:
+            hier = wrong_inside()
+        self.assertEqual([w.category for w in found], [gr.PortTypeWarning] * 4)
+        self.assertEqual([(w.filename, w.lineno) for w in found],
+                         [(this_file, hier.lines[0])] * 2 + [(this_file, hier.lines[1])] * 2)
+        texts = [str(w.message) for w in found]
+        self.assertTrue(all(text.startswith("connect: inside wrong_inside 'wrong_inside', ") and
+                            "the item sizes differ" in text for text in texts), texts)
+        self.assertIn("input 0 of wrong_inside 'wrong_inside' is float32 (a stream) and is connected to "
+                      "input 0 'inp' of keep 'keep', which expects complex64 (a stream)", texts[0])
+        self.assertIn("is connected to output 0 of wrong_inside", texts[2])
+        self.assertIn("is connected to output 1 of wrong_inside", texts[3])
+        self.assertEqual(len(hier.connections()), 4)
+
+        # outside: the same size and another type is a warning for that element of the fan only
+        pair, as_ints = typed_pair(), keep(np.int32)
+        self.lines = [sys._getframe().f_lineno + 2]
+        with recorded_warnings(Warning) as found:
+            self.tb.connect((pair, "doubled"), [keep(), (as_ints, "inp"), keep()])
+        self.assertEqual([(w.category, w.filename, w.lineno) for w in found],
+                         [(gr.PortTypeWarning, this_file, self.lines[0])])
+        self.assertIn("output 1 'doubled' of typed_pair 'typed_pair' is float32 (a stream) and input 0 'inp' of "
+                      "keep 'keep' expects int32 (a stream): both are 4 bytes per item", str(found[0].message))
+        # and another size is the explained error of its class, with the elements before it connected
+        with self.assertRaises(gr.ItemsizeMismatchError) as caught:
+            self.tb.connect([ramp(), ramp(4, C64)], gr.hier_block2("two", in_sig=[F32, F32], out_sig=None))
+        self.assertIn("is complex64 (a stream), input 1 of hier_block2 'two' expects float32 (a stream)",
+                      str(caught.exception))
+        self.assertEqual(ports_of(self.tb.connections()), [(1, 0)] * 3 + [(0, 0)])
+
+    def test_065_adapters_next_to_typed_hier(self):
+        with conversion_blocks():
+            # The element of gr.to_stream() is the sample type of the output before it, where that
+            # is known. A hier block made with sizes does not know it, so the input after it decides.
+            adapter = gr.to_stream()
+            gr.top_block().connect(reversed_rows(typed=False), adapter, keep(C64))
+            self.assertEqual(adapter._made, (8, 2))
+            adapter = gr.to_stream()
+            with self.assertRaisesRegex(ValueError, r"gr.to_stream\(\) after output 0 of reversed_rows "
+                                                    r"'reversed_rows', which is float32 x 4 .*makes items of 4 "
+                                                    r"bytes \(one float32\)"):
+                gr.top_block().connect(reversed_rows(), adapter, keep(C64))
+            self.assertFalse(adapter.resolved)
+
+            src, hier, snk = ramp(8), reversed_rows(), keep()
+            to_vector, to_stream = gr.to_vector(4), gr.to_stream()
+            self.tb.connect((src, "out"), to_vector, hier, to_stream, (snk, "inp"))
+            self.assertEqual((to_vector._made, to_stream._made), ((4, 4), (4, 4)))
+            self.assertEqual(self.tb.blocks(), [src, to_vector, hier, to_stream, snk])
+
+            # inside, next to the hier block's own typed ports
+            class in_streams(gr.hier_block2):
+                def __init__(self):
+                    gr.hier_block2.__init__(self, "in_streams", in_sig={"x": F32}, out_sig={"y": F32})
+                    self.to_vector, self.to_stream, self.reverse = gr.to_vector(4), gr.to_stream(), reverse()
+                    self.connect((self, "x"), self.to_vector, self.reverse, self.to_stream, (self, "y"))
+
+            inner = in_streams()
+            self.assertEqual((inner.to_vector._made, inner.to_stream._made), ((4, 4), (4, 4)))
+            self.assertEqual(inner.blocks(), [inner.to_vector, inner.reverse, inner.to_stream])
+            out = gr_unittest.run_block(inner, list(range(8)))
+        self.tb.run()
+        self.assertEqual(snk.items, [3.0, 2.0, 1.0, 0.0, 7.0, 6.0, 5.0, 4.0])
+        self.assertEqual(out.tolist(), snk.items)
+
+    def test_066_raise_block_errors_inside_typed_hier(self):
+        hier = typed_limit()
+        with self.assertRaisesRegex(RuntimeError, "3 is too much") as caught:
+            self.run_guarded(hier)
+        self.assertIs(caught.exception.block, hier.limit)
+        # by name, in a fan, and without an error
+        tb = gr.top_block(raise_block_errors=True)
+        src, hier, one, two = ramp(3), typed_limit(), keep(), keep()
+        tb.connect(src, hier)
+        tb.connect((hier, "limited"), [one, two])
+        tb.run()
+        self.assertEqual((one.items, two.items), ([0.0, 1.0, 2.0], [0.0, 1.0, 2.0]))
+
+    def test_067_no_definition_warning_for_typed_hier(self):
+        with recorded_warnings(gr.BlockDefinitionWarning) as found:
+            class around(gr.hier_block2):
+                def __init__(self):
+                    gr.hier_block2.__init__(self, "around", in_sig={"iq": gr.vector(C64, 4)}, out_sig=[F32, F32])
+                    self.power, self.item_limit, self.add_one = power(), item_limit(), add_one()
+                    self.connect((self, "iq"), (self.power, "iq"))
+                    self.connect((self.power, "power"), [self.item_limit, self.add_one])
+                    self.connect([self.item_limit, self.add_one], self)
+
+            around(), typed_pair(), typed_rows({"rows": VEC4}, [F32]), reversed_rows(), typed_limit()
+            gr.chain("both", typed_pair(), scale())
+            gr.hier_block2("empty", in_sig=None, out_sig=[])
+        self.assertEqual([str(w.message) for w in found], [])
 
 
 if __name__ == '__main__':
