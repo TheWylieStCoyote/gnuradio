@@ -102,6 +102,7 @@ import numpy as _numpy
 import pmt as _pmt
 
 from . import gateway as _gateway
+from . import _msg_types
 
 _EMPTY = _inspect.Parameter.empty
 _UNSET = _gateway._UNSET
@@ -504,6 +505,23 @@ def interp_function(function=None, *, interp=_UNSET, in_sig=_UNSET, out_sig=_UNS
     return _decorator(make, function, dict(interp=interp, in_sig=in_sig, out_sig=out_sig, per_item=per_item))
 
 
+def _message_spec(decorator, fn, name):
+    """
+    The spec of _msg_types for the annotation of the parameter name of a
+    message function ('return': of what it returns). None if there is no
+    annotation, or one that says nothing of the message: typing.Any, or
+    pmt.pmt_base for the PMT as it is.
+    """
+    annotation = getattr(fn, '__annotations__', {}).get(name, _msg_types.EMPTY)
+    if annotation is _msg_types.EMPTY:
+        return None
+    try:
+        spec = _msg_types._compile_in(annotation, getattr(fn, '__globals__', {}), {})
+    except TypeError as error:
+        raise TypeError("{}: {}(): {}".format(decorator, fn.__qualname__, error)) from None
+    return None if spec.unknown else spec
+
+
 def message_function(in_port, out_port=None):
     """
     Make a message block class (a gr.basic_block without stream ports)
@@ -522,6 +540,22 @@ def message_function(in_port, out_port=None):
     and the function must return None. Keyword-only parameters with a
     default value are parameters of the block, and the block takes
     ``name=``, as with gr.sync_function.
+
+    Annotations give the message ports types, as they do for
+    gr.msg_handler() and msg_outputs:
+
+        @gr.message_function("in", "out")
+        def double(freq: float) -> float:
+            return 2 * freq
+
+    The annotation of the parameter is the type of in_port: the message
+    is converted to a Python value and checked, and one of another type
+    is a gr.MessageTypeError. The annotation of what is returned is the
+    type of out_port: the function then returns a Python value, or a
+    PMT, of that type, which is checked as publish() does; None still
+    publishes nothing, unless the type has None in it. gr.message_ports()
+    shows the types and msg_connect() compares them. A side without
+    annotation, or annotated with pmt.pmt_base, is as described above.
     """
     decorator = 'gr.message_function'
     usage = "as in '@gr.message_function(\"in\", \"out\")' above a def"
@@ -539,9 +573,32 @@ def message_function(in_port, out_port=None):
                             "parameter must be keyword-only with a default value (a parameter of the "
                             "block)".format(decorator, fn.__qualname__))
         names = tuple(p.name for p in params)
+        # What the annotations say of the messages: None where they say nothing
+        in_spec = _message_spec(decorator, fn, positional[0].name)
+        out_spec = None if out_pmt is None else _message_spec(decorator, fn, 'return')
+        takes_none = False
+        if out_spec is not None:
+            try:
+                out_spec.encode(None)
+                takes_none = True
+            except TypeError:
+                pass
 
         def handle_message(self, msg):
+            if in_spec is not None:
+                try:
+                    msg = in_spec.from_pmt(msg)
+                except _msg_types.MessageTypeError as error:
+                    raise error.with_context("{}: message port '{}': ".format(
+                        self.gateway.identifier(), in_port)) from error.__cause__
+                except ValueError as error:
+                    raise ValueError("{}: message port '{}': the message can't be converted to a Python "
+                                     "value: {}".format(self.gateway.identifier(), in_port, error)) from error
             result = fn(msg, **dict((name, getattr(self, name)) for name in names))
+            if out_spec is not None:
+                if result is not None or takes_none:
+                    self.publish(out_port, result)
+                return
             if result is None:
                 return
             if out_pmt is None:
@@ -555,8 +612,12 @@ def message_function(in_port, out_port=None):
         def init_block(self, name):
             _gateway.basic_block.__init__(self, name, None, None)
             self.message_port_register_in(in_pmt)
+            if in_spec is not None:
+                _msg_types.set_port_type(self, 'input', in_port, in_spec)
             if out_pmt is not None:
                 self.message_port_register_out(out_pmt)
+            if out_spec is not None:
+                _msg_types.set_port_type(self, 'output', out_port, out_spec)
             self.set_msg_handler(in_pmt, self.handle_message)
 
         return _block_class(decorator, fn, _gateway.basic_block, params, init_block,
