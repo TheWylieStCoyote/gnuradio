@@ -250,12 +250,13 @@ class test_matrix_types(gr_unittest.TestCase):
                          "gr.tensor: the shape must have at least one dimension")
         self.assertEqual(message(ValueError, gr.tensor, F32, (3, 0)),
                          "gr.tensor: every dimension of the shape must be at least 1, not 0")
-        self.assertEqual(message(TypeError, gr.tensor, F32, (3, 'a')),
-                         "gr.tensor: every dimension of the shape must be an integer, not 'a'")
+        # a str that is a name is a parameter of a function block (see qa_parameter_shapes); others are refused
+        self.assertEqual(message(TypeError, gr.tensor, F32, (3, '4')),
+                         "gr.tensor: every dimension of the shape must be an integer, not '4'")
         self.assertIn("is not a numpy data type", message(TypeError, gr.tensor, 'nope', (2, 2)))
         # those of gr.vector read as they did
         self.assertEqual(message(ValueError, gr.vector, F32, 0), "gr.vector: the length must be at least 1, not 0")
-        self.assertEqual(message(TypeError, gr.vector, F32, 'a'), "gr.vector: the length must be an integer, not 'a'")
+        self.assertEqual(message(TypeError, gr.vector, F32, '4'), "gr.vector: the length must be an integer, not '4'")
         self.assertEqual(message(ValueError, gr.vector, F32, (2, 0)),
                          "gr.vector: the length must be at least 1, not 0")
 
