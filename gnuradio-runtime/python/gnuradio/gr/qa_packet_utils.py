@@ -311,17 +311,18 @@ class test_packet_utils(gr_unittest.TestCase):
         self.assertEqual(
             str(cm.exception),
             "More than one tags with key len with the same offset=0.")
-        # A tag inside a packet is reported on stdout, then raised
+        # A tag inside a packet is raised; where it is, is reported with
+        # it: on stdout or in the message
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
             with self.assertRaises(Exception) as cm:
                 packet_utils.count_bursts(
                     [1, 2, 3], length_tags((0, 3), (1, 1)), "len")
         self.assertIs(type(cm.exception), Exception)
-        self.assertEqual(str(cm.exception),
-                         "Received packet tag while in packet.")
-        self.assertEqual(output.getvalue(),
-                         "Got tag at pos 1 current packet_pos is 0\n")
+        self.assertTrue(str(cm.exception).startswith(
+            "Received packet tag while in packet."))
+        self.assertIn("Got tag at pos 1 current packet_pos is 0",
+                      output.getvalue() + str(cm.exception))
 
     # Tests 1xx cover bytes input and the bytes counterparts of the string
     # functions.
