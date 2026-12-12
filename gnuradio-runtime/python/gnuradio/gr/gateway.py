@@ -66,7 +66,6 @@ import warnings
 import weakref
 
 import numpy
-import pmt
 
 import pmt
 
@@ -2632,6 +2631,31 @@ def _declared_msg_outputs(cls):
     return names
 
 
+def _declared_msg_output_types(cls):
+    """
+    The types that msg_outputs of cls and of its base classes give to
+    ports, where they are mappings: {name of the port: spec of _msg_types}.
+    A class says anew what its base classes said of a port.
+    """
+    types = {}
+    for klass in reversed(cls.__mro__):
+        declared = klass.__dict__.get('msg_outputs')
+        if not isinstance(declared, collections.abc.Mapping):
+            continue
+        for port, declared_type in declared.items():
+            name = _msg_port_name(port)
+            try:
+                spec = _msg_types.port_spec(declared_type)
+            except TypeError as error:
+                raise TypeError("%s.msg_outputs: the type of the message port '%s': %s" % (
+                    klass.__name__, name, error)) from None
+            if spec is None:
+                types.pop(name, None)
+            else:
+                types[name] = spec
+    return types
+
+
 ########################################################################
 # The guts that make this into a gr block
 ########################################################################
@@ -2817,6 +2841,17 @@ class gateway_block(object):
     #: They are registered when the block is constructed, in place of a call
     #: of message_port_register_out() for each in __init__(). A class has the
     #: ports of its base classes and its own. See publish().
+    #:
+    #: A mapping in place of the list gives the ports types:
+    #:
+    #:     class detector(gr.sync_block):
+    #:         msg_outputs = {"detections": dict, "status": str}
+    #:
+    #: publish() then checks what is sent, and msg_connect() what the port is
+    #: connected to. The types are those of gr.msg_handler(); typing.Any is
+    #: a port of unknown type, as the ports named in a list are. A class
+    #: that names a port of a base class in a mapping gives it a new type;
+    #: named in a list, the port keeps the type it has.
     msg_outputs = ()
 
     def __init__(self, name=None, in_sig=None, out_sig=None, block_type=None):
@@ -2942,6 +2977,8 @@ class gateway_block(object):
                 self.gateway.message_port_register_out(port)
             # those that __init__() of a derived class may register once more
             self._msg_outputs_declared = set(declared)
+            for port, spec in _declared_msg_output_types(type(self)).items():
+                _msg_types.set_port_type(self, 'output', port, spec)
 
     def __getattr__(self, name):
         """
@@ -3745,7 +3782,25 @@ class gateway_block(object):
         Registering it here as well, as blocks did before they declared their
         ports, is accepted once and does nothing; any other call is that of
         the C++ block.
+
+        With type, the port is given a type, as by a mapping in msg_outputs:
+
+            self.message_port_register_out("status", type=str)
+
+        publish() then checks what is sent. The types are those of
+        gr.msg_handler(); typing.Any is an unknown type, as without type,
+        and None is the type of the null PMT. A TypeError for what is no
+        such type is raised before the port is registered. For a port that
+        msg_outputs declares, this sets or replaces its type.
         """
+        if 'type' in kwargs:
+            kwargs = dict(kwargs)
+            spec = _msg_types.port_spec(kwargs.pop('type'))
+            name = _msg_port_name(args[0] if args else kwargs.get('port_id'))
+            result = self.message_port_register_out(*args, **kwargs)
+            if name is not None:
+                _msg_types.set_port_type(self, 'output', name, spec)
+            return result
         declared = self.__dict__.get('_msg_outputs_declared')
         if declared and len(args) + len(kwargs) == 1:
             port = args[0] if args else kwargs.get('port_id')
@@ -3780,6 +3835,26 @@ class gateway_block(object):
         RuntimeError that names the port and lists the registered ones for a
         port that is not registered.
 
+        If the port has a type, declared with a mapping in msg_outputs or
+        with message_port_register_out(port, type=...), the value is checked
+        before it is converted:
+
+            class detector(gr.sync_block):
+                msg_outputs = {"detections": dict, "status": str}
+                ...
+                    self.publish("status", 3)
+
+        raises a gr.MessageTypeError, a TypeError, and sends nothing:
+
+            publish(): detector, message port 'status': expected str,
+            received int (3)
+
+        A value that is a PMT already is checked as it will be where it
+        arrives, by converting it, which costs what the conversion costs;
+        message_port_pub() checks nothing. On a port that has the type None
+        or an Optional type, None is sent as the null PMT. A port without
+        type costs what it did.
+
         It is not related to gr.pubsub, which has a publish() of its own:
         in a block that is also a gr.pubsub, this is what blk.publish is,
         and pubsub.publish(blk, key, function) is the other.
@@ -3807,6 +3882,23 @@ class gateway_block(object):
         if name is None:
             raise TypeError("publish(): the port must be a str or a symbol PMT, not %s: %r" % (
                 type(port).__name__, port))
+        types = self.__dict__.get('_msg_output_types')
+        if types:
+            spec = types.get(name)
+            if spec is not None:
+                try:
+                    if isinstance(value, pmt.pmt_base):
+                        spec.from_pmt(value)
+                    else:
+                        value = spec.encode(value)
+                except _msg_types.MessageTypeError as error:
+                    raise error.with_context("publish(): %s, message port '%s': " % (
+                        self.gateway.name(), name)) from None
+                except ValueError:
+                    # a PMT without Python counterpart
+                    raise _msg_types.MessageTypeError(
+                        spec.text, _msg_types.describe_value(value),
+                        context="publish(): %s, message port '%s': " % (self.gateway.name(), name)) from None
         if not isinstance(value, pmt.pmt_base):
             if value is None:
                 raise TypeError("publish(): None is not a message; use pmt.PMT_NIL for the null PMT")

@@ -64,6 +64,7 @@ if(ENABLE_TESTING)
                             qa_msg_handler.py
                             qa_msg_handler_convert.py
                             qa_msg_handler_types.py
+                            qa_msg_output_types.py
                             qa_named_ports.py
                             qa_packet_utils.py
                             qa_pathlike.py
