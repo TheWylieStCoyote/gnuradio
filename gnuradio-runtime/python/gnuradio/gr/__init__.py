@@ -35,6 +35,7 @@ from .hier_block2 import *
 from .tag_utils import *
 from .gateway import basic_block, sync_block, decim_block, interp_block, msg_block, py_io_signature, BlockDefinitionWarning, vector, ports
 from .gateway import stream_port, stream_ports, stream_port_of, PortTypeWarning
+from .gateway import tagged_stream_block
 from .adapters import to_vector, to_stream
 from .function_blocks import (sync_function, decim_function, interp_function, source_function,
                               sink_function, message_function)

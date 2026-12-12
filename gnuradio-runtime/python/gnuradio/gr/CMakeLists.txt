@@ -71,6 +71,7 @@ if(ENABLE_TESTING)
                             qa_run_block.py
                             qa_sys_paths.py
                             qa_tag_utils.py
+                            qa_tagged_stream_block.py
                             qa_timer.py
                             qa_top_block_context.py
                             qa_top_block_wait.py
