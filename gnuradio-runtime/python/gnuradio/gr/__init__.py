@@ -61,7 +61,10 @@ Further help: gr.msg_block and gr.tagged_stream_block (blocks for messages
 and for packets), gr.ports and gr.sync_function (ports from the signature
 of a function), gr.vector, gr.stream_ports, gr.to_vector and gr.to_stream
 (vector ports), gr.block_port and gr.port_chain (block[port] and >> in
-connect), gr.chain (a hier block from blocks in series), gr.timer,
+connect), gr.chain (a hier block from blocks in series), gr.msg_handler
+and gr.pdu_handler (message handlers by decorator), gr.block_methods
+(Python values where blocks took PMTs), gr.WorkTag (the tags of
+self.tags() in work), gr.timer,
 gr.logging_handler, gr.deprecated, gr.version_info, and
 gnuradio.gr_unittest.run_block for testing one block.
 """

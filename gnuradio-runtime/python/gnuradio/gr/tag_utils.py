@@ -7,9 +7,21 @@ are PMTs, and the srcid, a PMT that tells who made the tag. The functions
 of this module are available as gr.tag_to_python and gr.python_to_tag.
 
     >>> tag = gr.python_to_tag((10, pmt.intern("freq"), pmt.from_double(915e6)))
+    >>> tag
+    <gr.tag_t offset=10 key=freq value=9.15e+08 srcid=#f>
     >>> ptag = gr.tag_to_python(tag)
     >>> ptag.offset, ptag.key, ptag.value
     (10, 'freq', 915000000.0)
+
+A gr.tag_t can also be made from its offset, key and value, which may be
+Python values, and two of them are equal if all their parts are:
+
+    >>> gr.tag_t(10, "freq", 915e6) == tag
+    True
+
+In the work function of a block written in Python, self.tags() gives the
+tags of the input as gr.WorkTag, which has the Python values and the index
+of the tagged item, and self.add_tag() puts a tag on an output item.
 """
 
 import numpy as _numpy
@@ -56,16 +68,33 @@ class PythonTag(object):
         self.srcid = False
 
     def __repr__(self):
+        """
+        The four attributes.
+
+            >>> gr.tag_to_python(gr.tag_t(10, "freq", 915e6))
+            <gr.PythonTag offset=10 key='freq' value=915000000.0 srcid=False>
+        """
         return "<gr.PythonTag offset=%r key=%r value=%r srcid=%r>" % (
             self.offset, self.key, self.value, self.srcid)
 
     def __eq__(self, other):
+        """
+        Equal if the offsets, keys, values and srcids are; values that are
+        or hold numpy arrays are compared element by element.
+
+            >>> tag = gr.tag_t(10, "taps", numpy.array([1.0, 2.0]))
+            >>> gr.tag_to_python(tag) == gr.tag_to_python(tag)
+            True
+            >>> gr.tag_to_python(tag) == gr.tag_to_python(gr.tag_t(11, "taps", numpy.array([1.0, 2.0])))
+            False
+        """
         if not isinstance(other, PythonTag):
             return NotImplemented
         return all(_python_values_equal(getattr(self, name), getattr(other, name))
                    for name in ('offset', 'key', 'value', 'srcid'))
 
     def __hash__(self):
+        """The hash of the offset, which equal tags have in common."""
         return hash(self.offset)
 
 
@@ -87,7 +116,8 @@ def tag_to_python(tag):
 
     The work function of a block gets the tags of its input from
     self.get_tags_in_window(which_input, 0, len(input_items[which_input])),
-    see gr.gateway.gateway_block.
+    see gr.gateway.gateway_block; self.tags(which_input) gives them with
+    Python values right away, as gr.WorkTag.
     """
     newtag = PythonTag()
     newtag.offset = tag.offset
@@ -112,11 +142,28 @@ class WorkTag(object):
     are made from are pmt_key, pmt_value and pmt_srcid: for a value that has
     no Python counterpart, which raises a ValueError when read, and to save
     the conversion. The gr.tag_t itself is tag.
+
+    A block gets them from self.tags(); made by hand for a tag at offset
+    1000 whose item is the fourth of the input items:
+
+        >>> tag = gr.WorkTag(3, gr.tag_t(1000, "rx_freq", 915e6))
+        >>> tag
+        <gr.WorkTag index=3 offset=1000 key='rx_freq' value=915000000.0 srcid=False>
+        >>> tag.index, tag.offset, tag.key, tag.value
+        (3, 1000, 'rx_freq', 915000000.0)
+        >>> tag.pmt_key, tag.pmt_value
+        (rx_freq, 9.15e+08)
+        >>> tag.tag
+        <gr.tag_t offset=1000 key=rx_freq value=9.15e+08 srcid=#f>
     """
 
     __slots__ = ('_index', '_tag')
 
     def __init__(self, index, tag):
+        """
+        index: where the tagged item is in the array of input items.
+        tag: the gr.tag_t. self.tags() of a block makes these.
+        """
         self._index = index
         self._tag = tag
 
@@ -136,6 +183,10 @@ class WorkTag(object):
     pmt_srcid = property(lambda self: self._tag.srcid, doc="The srcid of the tag: a PMT.")
 
     def __repr__(self):
+        """
+        The index, the offset and the Python values; a part that has no
+        Python counterpart as the PMT writes itself.
+        """
         fields = []
         for name in ('key', 'value', 'srcid'):
             p = getattr(self._tag, name)
@@ -180,7 +231,9 @@ def python_to_tag(tag_struct):
         (10, freq, 9.15e+08, me)
 
     The offset has to be an int, and key, value and srcid have to be PMTs:
-    Python values are not converted. An element of another type is not
+    Python values are not converted here (gr.tag_t(10, "freq", 915e6)
+    converts them, as do add_item_tag() and add_tag() of a block). An
+    element of another type is not
     used, and that field of the tag keeps its default, which is 0 for the
     offset, the null PMT for key and value and pmt.PMT_F for the srcid.
     None is returned if no element could be used, and for a list or tuple
@@ -194,7 +247,9 @@ def python_to_tag(tag_struct):
         >>> gr.python_to_tag((10, pmt.intern("freq"))) is None
         True
 
-    A block puts the tag on its output with self.add_item_tag(which_output, tag).
+    A block puts the tag on its output with self.add_item_tag(which_output, tag),
+    or without making a gr.tag_t with self.add_item_tag(which_output, offset,
+    "freq", 915e6) and, in work(), self.add_tag(which_output, index, "freq", 915e6).
     """
     good = False
     tag = gr.tag_t()

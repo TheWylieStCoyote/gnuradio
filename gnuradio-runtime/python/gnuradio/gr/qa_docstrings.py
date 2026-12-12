@@ -22,7 +22,7 @@ from gnuradio import gr, gr_unittest
 # gr.top_block and gr.hier_block2 are the classes, not the modules of that
 # name, so the modules are looked up by their full names.
 MODULE_NAMES = ('exceptions', 'top_block', 'hier_block2', 'gateway', 'tag_utils', 'packet_utils', 'pubsub',
-                'adapters', 'connect_syntax', 'function_blocks', '_deprecation', '_logging_handler',
+                'adapters', 'block_methods', 'connect_syntax', 'function_blocks', '_deprecation', '_logging_handler',
                 '_test_helpers', '_timer', '_version')
 MODULES = (gr,) + tuple(importlib.import_module('gnuradio.gr.' + name) for name in MODULE_NAMES)
 

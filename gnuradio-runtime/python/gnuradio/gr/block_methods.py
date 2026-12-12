@@ -33,6 +33,25 @@ did. Arguments that are no PMTs were rejected with a TypeError; those that
 can't be converted still are.
 
 None is not converted: write ``pmt.PMT_NIL`` for the null PMT.
+
+    >>> import pmt
+    >>> from gnuradio import gr
+    >>> blk = gr.msg_block("demo")
+    >>> blk.message_port_register_in("in")
+    >>> blk.message_port_register_out(pmt.intern("out"))        # as before
+    >>> blk.has_msg_port("in"), blk.has_msg_port("out"), blk.has_msg_port("other")
+    (True, True, False)
+    >>> blk.to_basic_block()._post("in", {"freq": 915e6})
+    >>> blk.nmsgs("in")
+    1
+    >>> blk.delete_head_nowait("in")
+    ((freq . 9.15e+08))
+    >>> blk.message_port_pub("out", None)
+    Traceback (most recent call last):
+        ...
+    TypeError: message_port_pub(): None is not a PMT; use pmt.PMT_NIL for the null PMT
+    >>> gr.block_methods.ACCEPTING_PYTHON["basic_block"]["message_port_pub"]
+    (('port_id', 'msg'), {'port_id': 'name', 'msg': 'value'})
 """
 
 import pmt

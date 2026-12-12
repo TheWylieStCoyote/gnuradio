@@ -31,12 +31,19 @@ at a time.
 The docstring of each has a complete example. See gateway_block, their
 common base class, for what a block can override and call.
 
-Also here, and available in gr under the same names: ports, the decorator
+Also here, and available in gr under the same names: msg_handler and
+pdu_handler, the decorators that make a method the handler of an input
+message port; ports, the decorator
 that takes the ports of a block from the signature of its work method;
 vector, a name for the item type of a vector port; py_io_signature;
 stream_port, stream_ports and stream_port_of, which tell what the ports
 of a block carry; and the warning classes BlockDefinitionWarning and
 PortTypeWarning. Blocks made from a function are in function_blocks.
+
+Every block has msg_outputs and publish() for its output message ports,
+and tags() and add_tag() for the stream tags of the items work() is
+called with; its methods for messages and tags take Python values where
+they took PMTs, see block_methods.
 
 The examples assume
 
@@ -2167,7 +2174,8 @@ def msg_handler(port, *, convert=False):
         self.set_msg_handler(pmt.intern("in"), self.handle)
 
     This works in every kind of Python block (gr.basic_block, gr.sync_block,
-    gr.decim_block, gr.interp_block). The port exists once the __init__ of
+    gr.decim_block, gr.interp_block, gr.msg_block, gr.tagged_stream_block).
+    The port exists once the __init__ of
     that base class has returned. The method is left as it is and can still
     be called directly.
 
@@ -2220,6 +2228,22 @@ def msg_handler(port, *, convert=False):
     Raises TypeError if port is not a str (as when the parentheses are left
     out: write @gr.msg_handler("in")), if convert is not a bool or if what
     is decorated is no function, and ValueError if the name is empty.
+
+    A block that doubles the numbers it is sent, run on two messages by
+    gr_unittest.run_block():
+
+        >>> from gnuradio import gr_unittest
+        >>> class doubler(gr.msg_block):
+        ...     msg_outputs = ["out"]
+        ...     @gr.msg_handler("in", convert=True)
+        ...     def handle(self, value):
+        ...         self.publish("out", 2 * value)
+        >>> blk = doubler()
+        >>> blk.message_ports_in(), blk.message_ports_out()
+        (#(system in), #(out))
+        >>> result = gr_unittest.run_block(blk, messages={"in": [1, 2.5]})
+        >>> result.messages
+        {'out': [2, 5]}
     """
     if not isinstance(convert, bool):
         # checked after the port, to keep the errors for a wrong port
@@ -2267,6 +2291,20 @@ def pdu_handler(port):
     Raises TypeError if port is not a str (as when the parentheses are left
     out: write @gr.pdu_handler("pdus")) or if what is decorated is no
     function, and ValueError if the name is empty.
+
+        >>> from gnuradio import gr_unittest
+        >>> class pdu_lengths(gr.msg_block):
+        ...     def __init__(self):
+        ...         super().__init__()
+        ...         self.seen = []
+        ...     @gr.pdu_handler("pdus")
+        ...     def handle(self, meta, data):
+        ...         self.seen.append((meta, data.dtype.name, data.tolist()))
+        >>> blk = pdu_lengths()
+        >>> pdu = pmt.cons(pmt.to_pmt({"id": 7}), pmt.init_u8vector(3, [1, 2, 3]))
+        >>> result = gr_unittest.run_block(blk, messages={"pdus": [pdu]})
+        >>> blk.seen
+        [({'id': 7}, 'uint8', [1, 2, 3])]
     """
     return _msg_handler_decorator("pdu_handler", port, _CONVERT_PDU)
 
@@ -3150,6 +3188,34 @@ class gateway_block(object):
 
         Raises a RuntimeError if called when work() is not running, as there
         are no input items then.
+
+        This block notes the tags and the items they are on, and puts a
+        tag of its own on each of these items in its output:
+
+            >>> from gnuradio import gr_unittest
+            >>> class echo_tags(gr.sync_block):
+            ...     def __init__(self):
+            ...         gr.sync_block.__init__(self, "echo_tags", [numpy.float32], [numpy.float32])
+            ...         self.seen = []
+            ...     def work(self, input_items, output_items):
+            ...         for tag in self.tags(0):
+            ...             item = float(input_items[0][tag.index])
+            ...             self.seen.append((tag.offset, tag.key, tag.value, item))
+            ...             self.add_tag(0, tag.index, "seen", item)
+            ...         output_items[0][:] = input_items[0]
+            ...         return len(output_items[0])
+            >>> blk = echo_tags()
+            >>> result = gr_unittest.run_block(blk, numpy.array([10, 20, 30, 40], dtype=numpy.float32),
+            ...                                in_tags=[(1, "freq", 915e6), (3, "gain", {"db": 3})], tags=True)
+            >>> blk.seen
+            [(1, 'freq', 915000000.0, 20.0), (3, 'gain', {'db': 3}, 40.0)]
+            >>> sorted((tag.offset, str(tag.key), str(tag.value)) for tag in result.tags)
+            [(1, 'freq', '9.15e+08'), (1, 'seen', '20'), (3, 'gain', '((db . 3))'), (3, 'seen', '40')]
+            >>> blk.tags(0)                 # doctest: +NORMALIZE_WHITESPACE
+            Traceback (most recent call last):
+                ...
+            RuntimeError: tags(): there are input items only while work() or
+            general_work() runs; use get_tags_in_range() elsewhere
         """
         items = self._work_items
         if items is None:
@@ -3202,6 +3268,8 @@ class gateway_block(object):
         Raises a RuntimeError if called when work() is not running, an
         IndexError if there is no such output, a ValueError if index is
         negative and a TypeError for what is no key, value or srcid.
+
+        See tags() for an example that runs.
         """
         items = self._work_items
         if items is None:
@@ -3468,6 +3536,11 @@ class gateway_block(object):
         another object. A RuntimeError is raised if the port is not
         registered.
 
+        Decorating the method with gr.msg_handler("in") registers the port
+        and sets the handler in one place, without these calls in
+        __init__(). The example does it by hand, once with PMTs and once
+        with the names as str:
+
             >>> class collector(gr.basic_block):
             ...     def __init__(self):
             ...         gr.basic_block.__init__(self, "collector", None, None)
@@ -3490,7 +3563,9 @@ class gateway_block(object):
             >>> tb.wait()
             >>> rx.messages
             [{'freq': 915000000.0}, 'done']
-            >>> rx.set_msg_handler(pmt.intern("other"), rx.handle_msg)
+            >>> rx.message_port_register_in("more")
+            >>> rx.set_msg_handler("more", rx.handle_msg)
+            >>> rx.set_msg_handler("other", rx.handle_msg)
             Traceback (most recent call last):
                 ...
             RuntimeError: attempt to set_msg_handler_pybind() on invalid input message port!
@@ -3547,7 +3622,28 @@ class gateway_block(object):
         RuntimeError that names the port and lists the registered ones for a
         port that is not registered.
 
-        It is not related to gr.pubsub, which has a publish() of its own.
+        It is not related to gr.pubsub, which has a publish() of its own:
+        in a block that is also a gr.pubsub, this is what blk.publish is,
+        and pubsub.publish(blk, key, function) is the other.
+
+            >>> class beacon(gr.msg_block):
+            ...     msg_outputs = ["out"]
+            >>> blk = beacon()
+            >>> blk.message_ports_out()
+            #(out)
+            >>> blk.publish("out", {"count": 3})        # nothing is connected: no one gets it
+            >>> blk.publish("status", "ok")             # doctest: +NORMALIZE_WHITESPACE
+            Traceback (most recent call last):
+                ...
+            RuntimeError: publish(): beacon has no output message port 'status';
+            registered output message ports: 'out'. Declare it in msg_outputs of
+            the class or call message_port_register_out()
+            >>> blk.publish("out", None)
+            Traceback (most recent call last):
+                ...
+            TypeError: publish(): None is not a message; use pmt.PMT_NIL for the null PMT
+
+        gr.msg_handler has an example that sends and receives.
         """
         name = _msg_port_name(port)
         if name is None:
