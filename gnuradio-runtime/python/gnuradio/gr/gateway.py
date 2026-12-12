@@ -4863,6 +4863,11 @@ class tagged_stream_block(gateway_block, metaclass=_tagged_stream_block_meta):
     set_min_output_buffer(), on the upstream block for the input and on
     this block for the output, before the flowgraph starts.
 
+    Declared tags: with in_tags or out_tags, see gr.declared_tags, the
+    length tag is declared as well, an int that the block needs at every
+    input and puts on every output, so that gr.check_tags() finds it. The
+    block itself writes the length tags, whatever out_tags says.
+
     Empty packets (a length tag of 0) behave as in C++: the block waits
     for one item on every input before it looks at the tags, and the last
     length tag on that item counts. An empty packet followed by another
@@ -4933,6 +4938,9 @@ class tagged_stream_block(gateway_block, metaclass=_tagged_stream_block_meta):
                                )
         self._length_tag_key_str = key_str
         self._length_tag_key = pmt.intern(key_str)
+        if key_str and (self._in_tags is not None or self._out_tags is not None):
+            # what every tagged stream block needs and emits
+            _declared_tags._declare_length_tag(self, key_str)
         # Length of the next packet on every input; 0: not known yet.
         self._n_input_items_reqd = []
         # Tags (without the length tags) on the first item of that packet.

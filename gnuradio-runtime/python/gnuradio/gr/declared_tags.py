@@ -266,6 +266,21 @@ def _declare_block(block, in_tags, out_tags):
         _declaring.add(block)
 
 
+def _declare_length_tag(block, name):
+    """
+    For a tagged stream block that declared tags: it needs the length tag
+    at its inputs and puts it on its outputs, whether it says so or not.
+    What the block itself declared for that key is kept.
+    """
+    key = _tag_key(name, int)
+    for tags in (block._in_tags, block._out_tags):
+        if tags is None:
+            continue
+        tags.default.setdefault(name, declared_tag(key, None, tags.direction))
+        for port, declared in tags.ports.items():
+            declared.setdefault(name, declared_tag(key, port, tags.direction))
+
+
 def _add_item_tag(block, *args, **kwargs):
     """ add_item_tag() of a block that was given out_tags """
     gateway = block.gateway
