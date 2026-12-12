@@ -185,10 +185,16 @@ class test_exception_classes(gr_unittest.TestCase):
 
     def test_020_itemsize_mismatch(self):
         src, snk = source(numpy.complex64), sink(numpy.float32)
-        self.assertRaisesExactly(
-            gr.ItemsizeMismatchError,
-            "itemsize mismatch: %s using 8, %s using 4" % (port(src), port(snk)),
-            self.tb.connect, src, snk)
+        message = "itemsize mismatch: %s using 8, %s using 4" % (port(src), port(snk))
+        # the error of the C++ library as it is
+        self.assertRaisesExactly(gr.ItemsizeMismatchError, message, self.tb.primitive_connect,
+                                 src.to_basic_block(), 0, snk.to_basic_block(), 0)
+        # connect() adds what each side is (see qa_port_info.py); class and start of the text stay
+        with self.assertRaises(gr.ItemsizeMismatchError) as ctx:
+            self.tb.connect(src, snk)
+        self.assertIs(type(ctx.exception), gr.ItemsizeMismatchError)
+        self.assertTrue(str(ctx.exception).startswith(message + "; "), str(ctx.exception))
+        self.assertEqual(ctx.exception.args, (str(ctx.exception),))
 
     # gr.AlreadyConnectedError
 

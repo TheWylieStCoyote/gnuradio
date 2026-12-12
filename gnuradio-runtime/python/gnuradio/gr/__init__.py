@@ -36,6 +36,7 @@ from .tag_utils import *
 from . import block_methods
 from .gateway import basic_block, sync_block, decim_block, interp_block, msg_block, py_io_signature, BlockDefinitionWarning, vector, ports
 from .gateway import msg_handler, pdu_handler
+from .gateway import stream_port, stream_ports, stream_port_of, PortTypeWarning
 from .function_blocks import (sync_function, decim_function, interp_function, source_function,
                               sink_function, message_function)
 from ._version import *

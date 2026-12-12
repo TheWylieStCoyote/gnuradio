@@ -59,6 +59,7 @@ if(ENABLE_TESTING)
                             qa_packet_utils.py
                             qa_per_item.py
                             qa_perf_counters.py
+                            qa_port_info.py
                             qa_ports.py
                             qa_prefs.py
                             qa_publish.py
