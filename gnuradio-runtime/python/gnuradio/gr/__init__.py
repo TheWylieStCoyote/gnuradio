@@ -33,6 +33,7 @@ from .exceptions import *
 from .top_block import *
 from .hier_block2 import *
 from .tag_utils import *
+from .connect_syntax import block_port, port_chain
 from .gateway import basic_block, sync_block, decim_block, interp_block, py_io_signature, ports
 
 log = gr.logger("log")

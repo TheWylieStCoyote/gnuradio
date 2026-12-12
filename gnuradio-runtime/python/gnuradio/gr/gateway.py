@@ -21,6 +21,7 @@ import numpy
 from . import gr_python as gr
 from .gr_python import io_signature  # , io_signaturev
 from .gr_python import block_gateway
+from . import connect_syntax as _connect_syntax
 
 
 ########################################################################
@@ -925,6 +926,18 @@ class gateway_block(object):
         Makes this block connectable by hier/top block python
         """
         return self.gateway.to_basic_block()
+
+    # block[port] and >> for connect(), see connect_syntax.py. These are looked up on the class, so
+    # __getattr__ above does not find those of the C++ block. A block is not iterable.
+    __getitem__ = _connect_syntax._getitem
+    __iter__ = None
+    __rshift__ = _connect_syntax._rshift
+    __rrshift__ = _connect_syntax._rrshift
+
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        # A container listed after the block class keeps its own self[key], iteration and >>.
+        _connect_syntax._keep_mixin_methods(cls)
 
     def fixed_rate_noutput_to_ninput(self, noutput_items):
         return int((noutput_items * self._decim / self._interp) + self.gateway.history() - 1)

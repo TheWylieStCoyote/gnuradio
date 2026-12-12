@@ -13,6 +13,7 @@ import functools
 from .gr_python import hier_block2_pb
 from .gr_python import logger
 from .gateway import _check_port_names
+from . import connect_syntax as _connect_syntax
 
 import pmt
 
@@ -80,7 +81,14 @@ def _multiple_endpoints(func):
     def wrapped(self, *points):
         if not points:
             raise ValueError("At least one block required for " + func.__name__)
-        elif len(points) == 1:
+        if any(type(p) is _connect_syntax.port_chain for p in points):
+            # a >> b >> c stands for the endpoints a, b, c
+            if len(points) != 1:
+                raise ValueError(
+                    "{0}: a chain made with >> must be the only argument: write {0}(a >> b >> c) or {0}(a, b, c), "
+                    "and call {0} once for each chain".format(func.__name__))
+            points = points[0].endpoints
+        if len(points) == 1:
             try:
                 block = points[0].to_basic_block()
             except AttributeError:
@@ -122,7 +130,15 @@ def _optional_endpoints(func):
             try:
                 (src, srcport), (dst, dstport) = src, srcport
             except (ValueError, TypeError) as err:
-                raise ValueError("Unable to coerce endpoints: " + str(err))
+                reason = str(err)
+                for point in (src, srcport):
+                    # A block is no more iterable than it was, but since it has block[port] Python words
+                    # the failure differently. Keep the message.
+                    if (getattr(type(point), '__iter__', False) is None and
+                            reason.startswith("'") and reason.endswith("' object is not iterable")):
+                        reason = "cannot unpack non-iterable {} object".format(reason[1:].rsplit("'", 1)[0])
+                        break
+                raise ValueError("Unable to coerce endpoints: " + reason)
         func(self, src.to_basic_block(), srcport, dst.to_basic_block(), dstport)
 
     return wrapped
@@ -175,6 +191,18 @@ class hier_block2(object):
             if member.startswith("_") or member in dir(self):
                 continue
             setattr(self, member, getattr(self._impl, member))
+
+    # block[port] and >> for connect(), see connect_syntax.py. A block is not iterable.
+    __getitem__ = _connect_syntax._getitem
+    __iter__ = None
+    __rshift__ = _connect_syntax._rshift
+    __rrshift__ = _connect_syntax._rrshift
+
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        # A container listed after this class, as in class app(gr.top_block, pubsub), keeps its own
+        # self[key], iteration and >>.
+        _connect_syntax._keep_mixin_methods(cls)
 
     def __repr__(self):
         """
@@ -240,6 +268,20 @@ class hier_block2(object):
         numbers can be mixed. An unknown name, or a name for a block whose ports have none
         (all C++ blocks), raises ValueError before anything is connected. Message ports are
         connected with msg_connect.
+
+        block[port] is a shorter way to write the tuple (block, port), and a >> b >> c a
+        way to write the endpoints a, b, c:
+
+            tb.connect(src >> filt >> sink)
+            tb.connect(src[1] >> (adder, 1))
+            tb.connect(src["iq"] >> det["samples"] >> snk)
+            self.connect(self["iq"] >> blk >> self)       # inside a hier block
+
+        >> DOES NOT CONNECT ANYTHING: it only makes the list (a gr.port_chain) that is given
+        here. A line `src >> sink` on its own does nothing. A chain must be the only
+        argument. This works for Python blocks, hier blocks and C++ blocks, except for a
+        class that also derives from a container which has its own self[key] or >> (such as
+        a hier block that is also a pubsub): use the tuple form for those.
         """
         self.primitive_connect(*args)
 
@@ -253,7 +295,8 @@ class hier_block2(object):
 
         If more than two arguments are provided, they are disconnected successively.
 
-        As in connect, the port of a (block, port) tuple may be the name of a stream port.
+        As in connect, the port of a (block, port) tuple may be the name of a stream port,
+        and block[port] and a chain made with >> are accepted: tb.disconnect(src >> filt).
         """
         self.primitive_disconnect(*args)
 
