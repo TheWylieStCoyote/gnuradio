@@ -23,7 +23,7 @@ import threading
 import numpy
 import pmt
 
-from .gateway import basic_block, sync_block
+from .gateway import basic_block, sync_block, stream_ports
 from .gr_python import tag_t, top_block_wait_unlocked
 from .top_block import top_block
 
@@ -261,7 +261,10 @@ def _shape(per_port):
 
 
 def _port_types(given, block, sig_name, count, name):
-    """Dtypes as given by the caller, else by a Python block, else None."""
+    """
+    Dtypes as given by the caller, else by a Python block, else by a
+    Python hier block declared with numpy types, else None.
+    """
     if given is not None:
         if not isinstance(given, list):
             given = [given] * count
@@ -271,7 +274,17 @@ def _port_types(given, block, sig_name, count, name):
     py_sig = getattr(block, sig_name, None)
     if callable(py_sig):
         return list(py_sig().port_types(count))
-    return [None] * count
+    types = [None] * count
+    try:
+        # What gr.stream_ports knows: the types of a Python hier block
+        # that was declared with them, nothing for a C++ block
+        ports = stream_ports(block)[0 if sig_name == "in_sig" else 1]
+        for port in ports[:count]:
+            if port.dtype is not None:
+                types[port.index] = numpy.dtype((port.dtype, port.shape)) if port.shape else port.dtype
+    except Exception:
+        return [None] * count
+    return types
 
 
 def _count_ports(signature, count, what):
@@ -360,8 +373,11 @@ def run_block(block, data=None, *, in_types=None, out_types=None, outputs=None, 
         in_types, out_types: numpy dtype of the items of each input and
             output: one dtype for all ports, or a list with one per
             port. A scalar dtype on a vector port means vectors of it.
-            Python blocks know their types, so these are for C++ and
-            hierarchical blocks, of which only the item sizes are known.
+            Python blocks know their types, and so do Python
+            hierarchical blocks declared with numpy types
+            (gr.hier_block2("name", in_sig=[numpy.float32], ...)), so
+            these are for C++ blocks and other hierarchical blocks, of
+            which only the item sizes are known.
             Without in_types the dtype of data is used if data is a
             numpy array (never if it is a list). out_types has no such
             fallback.
