@@ -428,9 +428,11 @@ def _item_type(hier, block, port, as_source):
 def _connect_warning(hier, src_block, src_port, dst_block, dst_port):
     """
     The text of the gr.PortTypeWarning for a connection made in hier,
-    or None. There are two: items of the same size but another type on
+    or None. There are three: items of the same size but another type on
     two ports whose types are known (Python blocks and Python hier
-    blocks declared with numpy types); and a port of hier itself,
+    blocks declared with numpy types); items of the same type on two
+    such ports that both declare a shape of more than one dimension, and
+    not the same one; and a port of hier itself,
     declared with a numpy type, connected inside to a port of any block
     with items of another size, which the C++ connect does not check.
     """
@@ -456,13 +458,21 @@ def _connect_warning(hier, src_block, src_port, dst_block, dst_port):
                         dst._type_text(known, not known and dst.dtype is not None)))
         if src_type is None or dst_type is None:
             return None
-        # The same samples in another arrangement, as (4, 8) and 32
-        if src_type.base == dst_type.base:
-            return None
-        # int8 and uint8 are both used for a byte
-        if src_type.base.kind in 'iu' and dst_type.base.kind in 'iu' and \
-                src_type.base.itemsize == dst_type.base.itemsize == 1:
-            return None
+        # The same samples, or bytes: int8 and uint8 are both used for a byte
+        if src_type.base == dst_type.base or (
+                src_type.base.kind in 'iu' and dst_type.base.kind in 'iu' and
+                src_type.base.itemsize == dst_type.base.itemsize == 1):
+            # In another arrangement. A vector does not say how its
+            # samples are arranged, so (4, 8) and 32 go together; two
+            # shapes of more than one dimension have to be the same.
+            if len(src_type.shape) < 2 or len(dst_type.shape) < 2 or src_type.shape == dst_type.shape:
+                return None
+            return ("connect: {} is {} and {} {} {}: both are {} bytes per item, so they are connected, but "
+                    "the items will be read with the other shape, sample by sample in the same order (the "
+                    "last axis varies fastest). If this is intended, ignore gr.PortTypeWarning with "
+                    "warnings.filterwarnings".format(src._port_text(), src._type_text(True), dst._port_text(),
+                                                     'is' if dst_block is hier else 'expects',
+                                                     dst._type_text(True), src.itemsize))
         return ("connect: {} is {} and {} {} {}: both are {} bytes per item, so they are connected, but "
                 "the items will be read as the other type. If this is intended, ignore gr.PortTypeWarning "
                 "with warnings.filterwarnings".format(src._port_text(), src._type_text(True), dst._port_text(),
@@ -1047,6 +1057,12 @@ class hier_block2(object):
         blocks that know their types, items of the same size but of another type
         (4 x complex64 into 8 x float32, float32 into int32) are connected as before, with
         a gr.PortTypeWarning.
+
+        The same goes for the shape of the items (gr.matrix, gr.tensor, gr.vector with a
+        shape): two ports of the same type that both declare a shape of more than one
+        dimension, and not the same one, as (4, 8) into (8, 4), are connected with a
+        gr.PortTypeWarning. A plain vector goes with any shape of as many samples (32 into
+        (4, 8) and back) without a warning. Nothing is known of the shapes of a C++ block.
 
         Inside a hier block, the item size of its own ports is not compared with that of
         the inner ports when they are connected, only when the flowgraph is started. If the
