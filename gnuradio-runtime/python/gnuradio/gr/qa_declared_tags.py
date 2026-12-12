@@ -485,8 +485,14 @@ class test_check_tags(gr_unittest.TestCase):
         self.assertEqual(gr.check_tags(connections=[(source(), snk)], raise_errors=True), [])
 
     def test_010_before_the_flowgraph_was_started(self):
+        # what connect() recorded is known before the start
         tb = gr.top_block()
-        tb.connect(source(out_tags=[]), sink(in_tags=[PACKET_LEN]))
+        src, snk = source(out_tags=[]), sink(in_tags=[PACKET_LEN])
+        tb.connect(src, snk)
+        self.assertEqual(self.kinds(gr.check_tags(tb)), [('missing', 'tags_sink', 0, 'packet_len')])
+        # what was connected past it is not
+        tb = gr.top_block()
+        tb.primitive_connect(src.to_basic_block(), 0, snk.to_basic_block(), 0)
         with self.assertRaisesRegex(RuntimeError, "known only after it was started"):
             gr.check_tags(tb)
         with self.assertRaises(TypeError):

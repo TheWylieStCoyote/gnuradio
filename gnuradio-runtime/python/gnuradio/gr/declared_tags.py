@@ -476,8 +476,9 @@ def _edges_of(tb):
     text = tb.edge_list()
     if not text:
         raise RuntimeError(
-            "gr.check_tags(): the connections of a flowgraph are known only after it was "
-            "started; before, give them: gr.check_tags(connections=[(src, dst), ...])")
+            "gr.check_tags(): the flowgraph has no stream connections made with connect(), and "
+            "others are known only after it was started; before, give them: "
+            "gr.check_tags(connections=[(src, dst), ...])")
     by_alias = {}
     for block in list(_declaring):
         try:
@@ -496,19 +497,91 @@ def _edges_of(tb):
     return edges
 
 
+def _recorded_edges(tb):
+    """
+    The stream connections of a flowgraph as its connect() recorded them,
+    and those of the hierarchical blocks written in Python that it is made
+    of, in place of these blocks. None if tb records none.
+
+    A hierarchical block that tells nothing of what is inside, or does not
+    tell where one of its ports leads, stays in the list as a block: one
+    that has not said what it emits.
+    """
+    try:
+        top = tb.connections()
+    except Exception:
+        return None
+    if not top:
+        return None
+    # every connection, with the hierarchical block that made it
+    raw = []
+    inside = {}
+
+    def collect(owner, connections):
+        for src, src_port, dst, dst_port in connections:
+            raw.append((owner, src, src_port, dst, dst_port))
+            for block in (src, dst):
+                if block is owner or id(block) in inside:
+                    continue
+                inside[id(block)] = None
+                try:
+                    inner = block.connections()
+                except Exception:
+                    continue    # no hierarchical block written in Python
+                if inner:
+                    inside[id(block)] = inner
+                    collect(block, inner)
+
+    inside[id(tb)] = top
+    collect(tb, top)
+
+    def opened(block):
+        return inside.get(id(block)) is not None
+
+    def sources(owner, src, src_port, seen):
+        """ The outputs of blocks that the output src_port of src, in owner, stands for """
+        key = (id(owner), id(src), src_port)
+        if key in seen:
+            return []
+        seen.add(key)
+        if src is owner:
+            # an input of the hierarchical block: what is connected to it outside
+            feeding = [edge for edge in raw
+                       if edge[0] is not owner and edge[3] is owner and edge[4] == src_port]
+        elif opened(src):
+            # an output of a hierarchical block: what is connected to it inside
+            feeding = [edge for edge in raw
+                       if edge[0] is src and edge[3] is src and edge[4] == src_port]
+        else:
+            return [(src, src_port)]
+        if not feeding:
+            # not known where it leads: the hierarchical block, which says nothing
+            return [(src, src_port)]
+        found = []
+        for edge in feeding:
+            found += sources(edge[0], edge[1], edge[2], seen)
+        return found
+
+    edges = []
+    for owner, src, src_port, dst, dst_port in raw:
+        if dst is owner or opened(dst):
+            continue    # leads on: followed from the blocks at the end
+        for block, port in sources(owner, src, src_port, set()):
+            edges.append((block, port, dst, dst_port))
+    return edges
+
+
 def check_tags(tb=None, connections=None, raise_errors=False):
     """
     Look for the tags that the blocks of a flowgraph need and that no block
     gives them. Nothing is checked unless this is called.
 
-        >>> tb.start()
         >>> gr.check_tags(tb)
         [<gr.check_tags(): block 'burst' needs a tag 'packet_len' (int) at input 0, and no
         block upstream emits it>]
 
     Args:
-        tb: a top block that was started, or has run: only then are its
-            connections known
+        tb: a top block; it need not have been started
         connections: instead, the stream connections: a list of
             (source, destination), each of them a block, for its port 0, or
             (block, port)
@@ -528,20 +601,32 @@ def check_tags(tb=None, connections=None, raise_errors=False):
     given in connections, may emit anything: then nothing is missing. Tags
     go through a block from its inputs as its tag propagation policy says:
     from all of them with TPP_ALL_TO_ALL, from the input of the same number
-    with TPP_ONE_TO_ONE, from none with TPP_DONT and TPP_CUSTOM, where the
+    with TPP_ONE_TO_ONE, from all of them in a tagged stream block
+    (TPP_TSB), from none with TPP_DONT and TPP_CUSTOM, where the
     block adds what it lets through itself, and declares it. Whether a tag
     is on the item where it is needed is not looked at. A gr.optional_tag is
     never missing.
 
-    The blocks of a top block are found by their alias in tb.edge_list(),
-    where hierarchical blocks are replaced by what they are made of. A
-    block is not found, and taken to be one that said nothing, if another
-    block that declares tags has the same alias.
+    The connections of a top block are those that tb.connections() lists,
+    which connect() recorded, so that the check can be made before the
+    flowgraph is started. A hierarchical block written in Python is
+    replaced by what it is made of, as its own connections() tells; any
+    other hierarchical block is a block that said nothing.
+
+    A top block that was connected in another way, with
+    primitive_connect(), lists no connections. The blocks are then found
+    by their alias in tb.edge_list(), which is there once the flowgraph
+    was started and has hierarchical blocks replaced by what they are made
+    of; before, this is a RuntimeError. A block is not found there, and
+    taken to be one that said nothing, if another block that declares tags
+    has the same alias.
     """
     if (tb is None) == (connections is None):
         raise TypeError("gr.check_tags(): give a top block or connections=[(src, dst), ...]")
     if connections is None:
-        edges = _edges_of(tb)
+        edges = _recorded_edges(tb)
+        if edges is None:
+            edges = _edges_of(tb)
     else:
         edges = []
         for connection in connections:
@@ -577,7 +662,8 @@ def check_tags(tb=None, connections=None, raise_errors=False):
             if declared is not None:
                 found.append((src, src_port, declared.key))
             policy = src.gateway.tag_propagation_policy()
-            if policy == _gr.TPP_ALL_TO_ALL:
+            if policy == _gr.TPP_ALL_TO_ALL or policy == _gr.TPP_TSB:
+                # a tagged stream block puts the tags of the packets on all outputs
                 through = inputs_of(src)
             elif policy == _gr.TPP_ONE_TO_ONE:
                 through = [p for p in inputs_of(src) if p == src_port]
