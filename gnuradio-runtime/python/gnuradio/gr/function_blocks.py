@@ -59,6 +59,16 @@ of the function per sample. gr.sync_function, gr.decim_function,
 gr.interp_function and gr.sink_function take it; see gr.ports for what
 each call gets and returns.
 
+Sliding windows: with ``window=64, hop=16`` the function gets frames
+of 64 input items, one every 16 items, and returns one item per frame;
+the block looks after the history, the rate and what is consumed::
+
+    @gr.sync_function(window=64, hop=16)
+    def frame_energy(x: np.complex64) -> np.float32:
+        return np.sum(np.abs(x) ** 2, axis=-1)      # x.shape == (frames, 64)
+
+gr.sync_function and gr.sink_function take it; see there and gr.ports.
+
 Explicit signatures: ``in_sig=[...]`` and ``out_sig=[...]`` given to
 the decorator are used in place of the annotations of the inputs and
 of the outputs, so the function needs none.
@@ -86,8 +96,10 @@ calling it directly, as in a test. The ports found are available as
 ``cls.work.__gr_ports__`` (provisional, see gr.ports).
 
 What a function block cannot do: it has no self, so stream tags,
-message ports next to stream ports, history and state kept between
-calls are not available. Write a class with gr.ports on work for
+message ports next to stream ports, history (other than window=) and
+state kept between calls are not available. Tags on the input are
+passed on to the outputs as for any block (at the block's rate), the
+function does not see them. Write a class with gr.ports on work for
 those. Blocks that are not of a fixed rate are written as a
 gr.basic_block with gr.ports on general_work. Only plain functions
 (def or lambda) are accepted, not generators or callable objects.
@@ -257,7 +269,7 @@ def _ports_signature(decorator, fn, in_sig, out_sig, source):
             tuple(p.name for p in outputs), params)
 
 
-def _work_method(decorator, fn, in_sig, out_sig, source=False, per_item=False):
+def _work_method(decorator, fn, in_sig, out_sig, source=False, per_item=False, window=None):
     """
     The work method of the block class for fn: fn behind a method that
     drops self and adds the block parameters, decorated with gr.ports.
@@ -284,12 +296,12 @@ def _work_method(decorator, fn, in_sig, out_sig, source=False, per_item=False):
     work.__module__ = fn.__module__
     work.__doc__ = fn.__doc__
     try:
-        method = _gateway.ports(work, per_item=per_item)
-    except TypeError as e:
+        method = _gateway.ports(work, per_item=per_item, **(window or {}))
+    except (TypeError, ValueError) as e:
         message = str(e)
         if message.startswith('gr.ports: '):
             message = decorator + message[len('gr.ports'):]
-        raise TypeError(message) from None
+        raise type(e)(message) from None
     work.__qualname__ = method.__qualname__ = fn.__qualname__ + '.work'
     return method, params
 
@@ -347,9 +359,23 @@ def _rate(decorator, which, value):
     return int(value)
 
 
-def _sync_class(decorator, fn, in_sig, out_sig, check=None, per_item=False):
+def _window_options(decorator, window, hop, skip_startup):
+    """The window arguments of a decorator as keyword arguments for gr.ports; None without window."""
+    if window is _UNSET:
+        if hop is not _UNSET or skip_startup is not False:
+            raise TypeError("{0}: {1} is only understood together with window=, as in "
+                            "@{0}(window=64, hop=16)".format(decorator, 'hop' if hop is not _UNSET
+                                                             else 'skip_startup'))
+        return None
+    return dict(window=window, hop=1 if hop is _UNSET else hop, skip_startup=skip_startup)
+
+
+def _sync_class(decorator, fn, in_sig, out_sig, check=None, per_item=False, window=_UNSET, hop=_UNSET,
+                skip_startup=False):
     _plain_function(decorator, fn, "as in '@{}' above a def".format(decorator))
-    work, params = _work_method(decorator, fn, in_sig, out_sig, source=check == 'source', per_item=per_item)
+    window = _window_options(decorator, window, hop, skip_startup)
+    work, params = _work_method(decorator, fn, in_sig, out_sig, source=check == 'source', per_item=per_item,
+                                window=window)
     info = work.__gr_ports__
     if check == 'source' and info.in_names:
         raise TypeError("{}: {}() has input ports ({}), which a source cannot have; use "
@@ -361,11 +387,17 @@ def _sync_class(decorator, fn, in_sig, out_sig, check=None, per_item=False):
         raise TypeError("{}: {}() has output ports ({}), which a sink cannot have; use "
                         "gr.sync_function".format(decorator, fn.__qualname__,
                                                   ', '.join(str(t) for t in info.out_types)))
+    if window is not None:
+        # One output item per hop input items: a decimator, whose
+        # decimation gr.ports takes from the hop.
+        return _block_class(decorator, fn, _gateway.decim_block, params,
+                            lambda self, name: _gateway.decim_block.__init__(self, name), {'work': work})
     return _block_class(decorator, fn, _gateway.sync_block, params,
                         lambda self, name: _gateway.sync_block.__init__(self, name), {'work': work})
 
 
-def sync_function(function=None, *, in_sig=_UNSET, out_sig=_UNSET, per_item=False):
+def sync_function(function=None, *, in_sig=_UNSET, out_sig=_UNSET, per_item=False, window=_UNSET, hop=_UNSET,
+                  skip_startup=False):
     """
     Make a gr.sync_block class from a function: one output item for
     each input item.
@@ -404,11 +436,47 @@ def sync_function(function=None, *, in_sig=_UNSET, out_sig=_UNSET, per_item=Fals
     must return its items then (no output buffers to fill). See
     gr.ports.
 
+    window=W hands the function sliding windows of the input instead
+    of the items: every input is a read-only array of frames, of shape
+    (frames, W) + item shape, and the function returns one output item
+    per frame. hop=H (default 1) is the distance between the starts of
+    two frames, so the block makes one output item for every H input
+    items; it is a gr.decim_block then::
+
+        @gr.sync_function(window=64, hop=16)
+        def frame_energy(x: np.complex64) -> np.float32:
+            return np.sum(np.abs(x) ** 2, axis=-1)      # x.shape == (frames, 64)
+
+    Frame j ends with input item (j + 1) * H - 1: its last H items are
+    new and the W - H before them are those of the frames before. The
+    stream starts with W - H zeros in their place; skip_startup=True
+    drops the frames that hold such zeros. With H > W the items between
+    two frames are skipped. With per_item=True the function is called
+    once per frame, with arrays of shape (W,) + item shape:
+
+        >>> import numpy
+        >>> from gnuradio import gr, gr_unittest
+        >>> @gr.sync_function(window=3)
+        ... def moving_sum(x: numpy.float32) -> numpy.float32:
+        ...     return x.sum(axis=1)
+        >>> data = numpy.array([1, 2, 3, 4, 5], dtype=numpy.float32)
+        >>> gr_unittest.run_block(moving_sum(), data).tolist()
+        [1.0, 3.0, 6.0, 9.0, 12.0]
+        >>> @gr.sync_function(window=3, skip_startup=True)
+        ... def moving_sum(x: numpy.float32) -> numpy.float32:
+        ...     return x.sum(axis=1)
+        >>> gr_unittest.run_block(moving_sum(), data).tolist()
+        [6.0, 9.0, 12.0]
+
+    See gr.ports for the details: several inputs, the end of the
+    stream, tags.
+
     Not available in the function: self, and with it tags, messages and
     state. See the module gnuradio.gr.function_blocks and gr.ports.
     """
     return _decorator(lambda fn, **options: _sync_class('gr.sync_function', fn, **options),
-                      function, dict(in_sig=in_sig, out_sig=out_sig, per_item=per_item))
+                      function, dict(in_sig=in_sig, out_sig=out_sig, per_item=per_item, window=window, hop=hop,
+                                     skip_startup=skip_startup))
 
 
 def source_function(function=None, *, out_sig=_UNSET):
@@ -433,7 +501,8 @@ def source_function(function=None, *, out_sig=_UNSET):
                       function, dict(out_sig=out_sig))
 
 
-def sink_function(function=None, *, in_sig=_UNSET, per_item=False):
+def sink_function(function=None, *, in_sig=_UNSET, per_item=False, window=_UNSET, hop=_UNSET,
+                  skip_startup=False):
     """
     Make a sink block class (a gr.sync_block without outputs) from a
     function.
@@ -446,11 +515,14 @@ def sink_function(function=None, *, in_sig=_UNSET, per_item=False):
     given, or gr.WORK_DONE. The arrays it gets are views of the input
     buffers: copy what is kept after the call. With per_item=True the
     function is called once per item, with one item of each input, and
-    returns None each time. Otherwise as gr.sync_function.
+    returns None each time. With window=, hop= and skip_startup= the
+    function gets frames of the input, as described for
+    gr.sync_function. Otherwise as gr.sync_function.
     """
     return _decorator(lambda fn, **options: _sync_class('gr.sink_function', fn, out_sig=_UNSET, check='sink',
                                                         **options),
-                      function, dict(in_sig=in_sig, per_item=per_item))
+                      function, dict(in_sig=in_sig, per_item=per_item, window=window, hop=hop,
+                                     skip_startup=skip_startup))
 
 
 def decim_function(function=None, *, decim=_UNSET, in_sig=_UNSET, out_sig=_UNSET, per_item=False):

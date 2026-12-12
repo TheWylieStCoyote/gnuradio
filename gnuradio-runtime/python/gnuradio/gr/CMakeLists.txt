@@ -82,6 +82,7 @@ if(ENABLE_TESTING)
                             qa_top_block_wait.py
                             qa_vector_type.py
                             qa_version_info.py
+                            qa_window_blocks.py
                             qa_work_errors.py
                             # Sadly, this still results in a deadlock due to
                             # GIL / Buffer locking; see
