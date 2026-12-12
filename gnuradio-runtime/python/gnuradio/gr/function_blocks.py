@@ -69,6 +69,68 @@ the block looks after the history, the rate and what is consumed::
 
 gr.sync_function and gr.sink_function take it; see there and gr.ports.
 
+Shapes that depend on a parameter: the length of a gr.vector in an
+annotation (or in in_sig and out_sig) may be the name of a parameter
+of the block instead of a number. It gets its value when the block is
+made, from the arguments and the default values:
+
+    >>> @gr.sync_function
+    ... def spectrum(x: gr.vector(numpy.complex64, "n"), *, n=1024) -> gr.vector(numpy.float32, "n"):
+    ...     return numpy.abs(numpy.fft.fft(x)) ** 2
+    >>> blk = spectrum(n=4096)
+    >>> blk.in_sig().port_types(1)[0].shape, blk.out_sig().port_types(1)[0].shape
+    ((4096,), (4096,))
+    >>> spectrum().in_sig().port_types(1)[0].shape
+    (1024,)
+
+A size that is computed from parameters is a function of them, whose
+parameters are filled in by name (a function and not a string such as
+"n // 2 + 1": nothing is parsed or evaluated, any Python can be used,
+and an error points at the user's own code):
+
+    >>> @gr.sync_function
+    ... def half_spectrum(x: gr.vector(numpy.float32, "n"), *, n=1024
+    ...                   ) -> gr.vector(numpy.complex64, lambda n: n // 2 + 1):
+    ...     return numpy.fft.rfft(x)
+    >>> half_spectrum(n=8).out_sig().port_types(1)[0].shape
+    (5,)
+    >>> half_spectrum(n=0)
+    Traceback (most recent call last):
+        ...
+    ValueError: half_spectrum(): parameter 'x' (gr.vector(float32, 'n')): n=0 is less than 1; it must be an \
+integer of at least 1
+
+The rules:
+
+- A name is a keyword-only parameter of the function with a default
+  value, that is a parameter of the block. Any other name is a
+  TypeError when the function is decorated, and so is a default value
+  that gives no valid size: the class itself has the ports of the
+  default values (``spectrum.work.__gr_ports__``).
+- A function may take several parameters, ``lambda rows, cols: rows *
+  cols``; parameters of it that have a default value are left alone.
+- A shape may mix numbers, names and functions: gr.vector(numpy.float32,
+  ("rows", 4)).
+- The value must be an int of at least 1 when the block is made:
+  TypeError for another type, ValueError for a smaller number, both
+  naming the port and the parameter.
+- ``decim=``, ``interp=``, ``window=`` and ``hop=`` of the decorators
+  take a name or a function in the same way:
+  ``@gr.decim_function(decim="factor")``.
+- The ports and the rate of a block cannot change once it is made. Such
+  a parameter can still be assigned as an attribute as long as the
+  sizes that depend on it stay the same (``blk.taps = other_taps`` of
+  the same length with ``window=lambda taps: len(taps)``); otherwise
+  the assignment is an AttributeError.
+- Blocks of other sizes than the default are of a subclass of the
+  decorated class, one per set of sizes, made when first needed:
+  ``isinstance(spectrum(n=64), spectrum)`` holds, ``type(blk) is
+  spectrum`` only for the default sizes, and
+  ``type(blk).work.__gr_ports__`` has the ports of the block.
+- Only function blocks do this. A class that decorates work with
+  gr.ports has its ports before its __init__ runs; there the sizes are
+  passed as in_sig and out_sig to the __init__ of the base class.
+
 Explicit signatures: ``in_sig=[...]`` and ``out_sig=[...]`` given to
 the decorator are used in place of the annotations of the inputs and
 of the outputs, so the function needs none.
@@ -118,6 +180,7 @@ from . import _msg_types
 
 _EMPTY = _inspect.Parameter.empty
 _UNSET = _gateway._UNSET
+_parameter_vector = _gateway._parameter_vector
 
 
 class _output_ports(object):
@@ -193,12 +256,87 @@ def _check_parameters(decorator, fn, base, params):
                             "'_'); rename it".format(decorator, fn.__qualname__, p.name))
 
 
-def _signature_types(decorator, fn, which, sig):
+def _is_tuple_annotation(annotation):
+    """True for tuple[A, B], typing.Tuple[A, B] and _output_ports: one output port per entry."""
+    return getattr(annotation, '__origin__', None) is tuple and not isinstance(annotation, tuple)
+
+
+def _annotation_sites(annotation, what):
+    """The (what, type) of every type in an annotation whose shape depends on a parameter."""
+    if isinstance(annotation, _parameter_vector):
+        return [(what, annotation)]
+    if _is_tuple_annotation(annotation):
+        return [("{}, entry {}".format(what, i), entry)
+                for i, entry in enumerate(getattr(annotation, '__args__', ()))
+                if isinstance(entry, _parameter_vector)]
+    return []
+
+
+def _resolve_annotation(annotation, values, what):
+    """The annotation with every shape that depends on a parameter given its value."""
+    if values is None:
+        return annotation
+    if isinstance(annotation, _parameter_vector):
+        return annotation.resolve(values, what)
+    if _is_tuple_annotation(annotation) and _annotation_sites(annotation, what):
+        return _output_ports([
+            entry.resolve(values, "{}, entry {}".format(what, i)) if isinstance(entry, _parameter_vector)
+            else entry for i, entry in enumerate(annotation.__args__)])
+    return annotation
+
+
+def _parameter_sites(decorator, fn, in_sig, out_sig, sizes):
+    """
+    Find what depends on the parameters of the block: port types such
+    as gr.vector(numpy.float32, "n") in the annotations or in in_sig and
+    out_sig, and those of sizes, the (name, value) of decim, interp,
+    window and hop, that are a name or a function. Return them as a
+    list of (what, type or size), and the parameters of the block.
+    """
+    name = fn.__qualname__
+    sig, positional, outputs, params = _split_parameters(decorator, fn)
+    sites = []
+    for which, given, ports in (('in_sig', in_sig, positional), ('out_sig', out_sig, outputs)):
+        if given is _UNSET:
+            for p in ports:
+                sites.extend(_annotation_sites(p.annotation, "{}(): parameter '{}'".format(name, p.name)))
+        elif isinstance(given, (list, tuple)):
+            sites.extend(("{}(): entry {} of {}".format(name, i, which), entry)
+                         for i, entry in enumerate(given) if isinstance(entry, _parameter_vector))
+    if out_sig is _UNSET:
+        sites.extend(_annotation_sites(sig.return_annotation, "{}(): the return annotation".format(name)))
+    for which, size in sizes:
+        if _gateway._is_parameter_size(size):
+            sites.append(("{}(): {}".format(name, which), size))
+
+    known = [p.name for p in params]
+    for what, site in sites:
+        try:
+            needed = site.parameters if isinstance(site, _parameter_vector) else _gateway._size_parameters(site)
+        except TypeError as e:
+            raise TypeError("{}: {}: {}".format(decorator, what, e)) from None
+        for needed_name in needed:
+            if needed_name not in known:
+                raise TypeError(
+                    "{0}: {1} ({2}) depends on '{3}', which is not a parameter of the block: {4}() has {5}. "
+                    "A parameter of the block is a keyword-only parameter with a default value, as in "
+                    "def {6}(..., *, {3}=1024)".format(
+                        decorator, what,
+                        repr(site) if isinstance(site, _parameter_vector) else _gateway._size_text(site),
+                        needed_name, name,
+                        "the parameter{} {}".format('' if len(known) == 1 else 's', _listed(params))
+                        if known else "none", fn.__name__))
+    return sites, params
+
+
+def _signature_types(decorator, fn, which, sig, values=None):
     if isinstance(sig, (str, bytes, type, _numpy.dtype)):
         raise TypeError("{}: {}(): {} must be a list of item types, one per port, not {!r}".format(
             decorator, fn.__qualname__, which, sig))
     types = []
     for i, entry in enumerate(sig or ()):
+        if values is not None and isinstance(entry, _parameter_vector):
+            entry = entry.resolve(values, "{}(): entry {} of {}".format(fn.__qualname__, i, which))
         try:
             types.append(_numpy.dtype(entry))
         except Exception as e:
@@ -211,7 +349,7 @@ def _listed(params):
     return ', '.join("'{}'".format(p.name) for p in params)
 
 
-def _ports_signature(decorator, fn, in_sig, out_sig, source):
+def _ports_signature(decorator, fn, in_sig, out_sig, source, values=None):
     """
     The signature of the work method for fn, for gr.ports to read: self,
     then the port parameters of fn, annotated from in_sig and out_sig
@@ -221,7 +359,7 @@ def _ports_signature(decorator, fn, in_sig, out_sig, source):
     sig, positional, outputs, params = _split_parameters(decorator, fn)
 
     if in_sig is not _UNSET:
-        types = _signature_types(decorator, fn, 'in_sig', in_sig)
+        types = _signature_types(decorator, fn, 'in_sig', in_sig, values)
         if not types and len(positional) == 1:
             # A source: its one parameter is the number of items wanted.
             positional = [positional[0].replace(annotation=int)]
@@ -244,7 +382,7 @@ def _ports_signature(decorator, fn, in_sig, out_sig, source):
 
     ret = sig.return_annotation
     if out_sig is not _UNSET:
-        types = _signature_types(decorator, fn, 'out_sig', out_sig)
+        types = _signature_types(decorator, fn, 'out_sig', out_sig, values)
         if outputs:
             if len(types) != len(outputs):
                 raise TypeError("{}: {}(): out_sig has {} entries, but the function has {} keyword-only "
@@ -265,17 +403,27 @@ def _ports_signature(decorator, fn, in_sig, out_sig, source):
                                 "('{2}=1.0'), or an item type to make it an output buffer that the "
                                 "function fills ('{2}: numpy.float32')".format(decorator, name, p.name))
 
+    if values is not None:
+        # Shapes that depend on the parameters of the block get their values
+        positional, outputs = [
+            [p.replace(annotation=_resolve_annotation(p.annotation, values,
+                                                      "{}(): parameter '{}'".format(name, p.name)))
+             for p in ports] for ports in (positional, outputs)]
+        ret = _resolve_annotation(ret, values, "{}(): the return annotation".format(name))
+
     self_param = _inspect.Parameter('self', _inspect.Parameter.POSITIONAL_OR_KEYWORD)
     return (_inspect.Signature([self_param] + positional + outputs, return_annotation=ret),
             tuple(p.name for p in outputs), params)
 
 
-def _work_method(decorator, fn, in_sig, out_sig, source=False, per_item=False, window=None):
+def _work_method(decorator, fn, in_sig, out_sig, source=False, per_item=False, window=None, values=None):
     """
     The work method of the block class for fn: fn behind a method that
     drops self and adds the block parameters, decorated with gr.ports.
+    values: the values of the block parameters, for the shapes that
+    depend on them; None if none does.
     """
-    signature, out_names, params = _ports_signature(decorator, fn, in_sig, out_sig, source)
+    signature, out_names, params = _ports_signature(decorator, fn, in_sig, out_sig, source, values)
     names = tuple(p.name for p in params)
 
     if names:
@@ -307,9 +455,10 @@ def _work_method(decorator, fn, in_sig, out_sig, source=False, per_item=False, w
     return method, params
 
 
-def _block_class(decorator, fn, base, params, init_block, namespace):
+def _block_class(decorator, fn, base, params, init_block, namespace, check=True):
     """Make the block class for fn; init_block(self, name) calls __init__ of base."""
-    _check_parameters(decorator, fn, base, params)
+    if check:
+        _check_parameters(decorator, fn, base, params)
     defaults = dict((p.name, p.default) for p in params)
 
     def __init__(self, *args, **kwargs):
@@ -345,6 +494,96 @@ def _block_class(decorator, fn, base, params, init_block, namespace):
     return type(fn.__name__, (base,), namespace)
 
 
+def _fixed_parameter(fn, name, names, resolve):
+    """
+    The class attribute for a block parameter that a port shape or a
+    rate depends on: it can be set as long as that does not change.
+    """
+    def get(self):
+        try:
+            return self.__dict__[name]
+        except KeyError:
+            raise AttributeError(name) from None
+
+    def set(self, value):
+        attributes = self.__dict__
+        key = attributes.get('_gr_shape_key')
+        if name in attributes and key is not None:
+            values = dict((n, getattr(self, n)) for n in names)
+            values[name] = value
+            if resolve(values) != key:
+                raise AttributeError(
+                    "{0} '{1}': the parameter '{2}' gives a port its shape or the block its rate, which "
+                    "are fixed when the block is made, so it cannot become {3!r}; make a new block: "
+                    "{0}({2}={3!r})".format(fn.__name__, self.name(), name, value))
+        attributes[name] = value
+
+    return property(get, set, doc="A parameter of the block that the shape of a port or the rate of the "
+                                  "block depends on: fixed when the block is made.")
+
+
+def _function_class(decorator, fn, in_sig, out_sig, sizes, build):
+    """
+    Make the block class for fn. build(values) returns (base class,
+    init_block, namespace) for _block_class, given the values of the
+    block parameters (None if no shape and no rate depends on them).
+
+    If something does depend on them, there is one class for every set
+    of shapes and rates: the class returned, for the default values,
+    and subclasses of it, made when a block needs them. Calling the
+    class returned gives a block of the class that fits the arguments.
+    """
+    sites, params = _parameter_sites(decorator, fn, in_sig, out_sig, sizes)
+    if not sites:
+        base, init_block, namespace = build(None)
+        return _block_class(decorator, fn, base, params, init_block, namespace)
+
+    defaults = dict((p.name, p.default) for p in params)
+
+    def resolve(values):
+        return tuple(site.resolve(values, what) if isinstance(site, _parameter_vector)
+                     else _gateway._resolve_size(site, values, what) for what, site in sites)
+
+    try:
+        default_key = resolve(defaults)
+    except (TypeError, ValueError) as e:
+        raise type(e)("{}: {}. That is the default value: a parameter that a shape or a rate depends on "
+                      "needs a default that gives a valid one".format(decorator, e)) from None
+    base, init_block, namespace = build(defaults)
+    namespace = dict(namespace, _gr_shape_class_key=default_key)
+    for what, site in sites:
+        for name in (site.parameters if isinstance(site, _parameter_vector)
+                     else _gateway._size_parameters(site)):
+            namespace[name] = _fixed_parameter(fn, name, tuple(defaults), resolve)
+    template = _block_class(decorator, fn, base, params, init_block, namespace)
+    classes = {default_key: template}
+
+    def __new__(cls, *args, **kwargs):
+        if args or any(key not in defaults and key != 'name' for key in kwargs):
+            # __init__ says what is wrong with the arguments
+            return object.__new__(cls)
+        values = dict(defaults)
+        values.update((key, value) for key, value in kwargs.items() if key != 'name')
+        key = resolve(values)
+        if cls is template:
+            cls = classes.get(key)
+            if cls is None:
+                base, init_block, namespace = build(values)
+                cls = classes[key] = _block_class(decorator, fn, template, params, init_block,
+                                                  dict(namespace, _gr_shape_class_key=key), check=False)
+        elif key != cls._gr_shape_class_key:
+            raise TypeError("{0}: this class has the ports and the rate of one set of parameters and "
+                            "cannot make a block for others ({1}); call {0}() itself".format(
+                                fn.__name__, ', '.join("{}={!r}".format(k, v) for k, v in kwargs.items()
+                                                       if k != 'name')))
+        blk = object.__new__(cls)
+        blk.__dict__['_gr_shape_key'] = key
+        return blk
+
+    template.__new__ = staticmethod(__new__)
+    return template
+
+
 def _decorator(make, function, options):
     # Both spellings: @gr.sync_function and @gr.sync_function(...)
     if function is None:
@@ -374,27 +613,37 @@ def _window_options(decorator, window, hop, skip_startup):
 def _sync_class(decorator, fn, in_sig, out_sig, check=None, per_item=False, window=_UNSET, hop=_UNSET,
                 skip_startup=False):
     _plain_function(decorator, fn, "as in '@{}' above a def".format(decorator))
-    window = _window_options(decorator, window, hop, skip_startup)
-    work, params = _work_method(decorator, fn, in_sig, out_sig, source=check == 'source', per_item=per_item,
-                                window=window)
-    info = work.__gr_ports__
-    if check == 'source' and info.in_names:
-        raise TypeError("{}: {}() has input ports ({}), which a source cannot have; use "
-                        "gr.sync_function".format(decorator, fn.__qualname__, ', '.join(info.in_names)))
-    if check == 'source' and not info.out_types:
-        raise TypeError("{}: {}() has no output port; add a return annotation or out_sig=[...]".format(
-            decorator, fn.__qualname__))
-    if check == 'sink' and info.out_types:
-        raise TypeError("{}: {}() has output ports ({}), which a sink cannot have; use "
-                        "gr.sync_function".format(decorator, fn.__qualname__,
-                                                  ', '.join(str(t) for t in info.out_types)))
-    if window is not None:
-        # One output item per hop input items: a decimator, whose
-        # decimation gr.ports takes from the hop.
-        return _block_class(decorator, fn, _gateway.decim_block, params,
-                            lambda self, name: _gateway.decim_block.__init__(self, name), {'work': work})
-    return _block_class(decorator, fn, _gateway.sync_block, params,
-                        lambda self, name: _gateway.sync_block.__init__(self, name), {'work': work})
+    options = _window_options(decorator, window, hop, skip_startup)
+
+    def build(values):
+        window = options
+        if window is not None and values is not None:
+            window = dict(window)
+            for which in ('window', 'hop'):
+                window[which] = _gateway._resolve_size(window[which], values,
+                                                       "{}(): {}".format(fn.__qualname__, which))
+        work, params = _work_method(decorator, fn, in_sig, out_sig, source=check == 'source',
+                                    per_item=per_item, window=window, values=values)
+        info = work.__gr_ports__
+        if check == 'source' and info.in_names:
+            raise TypeError("{}: {}() has input ports ({}), which a source cannot have; use "
+                            "gr.sync_function".format(decorator, fn.__qualname__, ', '.join(info.in_names)))
+        if check == 'source' and not info.out_types:
+            raise TypeError("{}: {}() has no output port; add a return annotation or out_sig=[...]".format(
+                decorator, fn.__qualname__))
+        if check == 'sink' and info.out_types:
+            raise TypeError("{}: {}() has output ports ({}), which a sink cannot have; use "
+                            "gr.sync_function".format(decorator, fn.__qualname__,
+                                                      ', '.join(str(t) for t in info.out_types)))
+        if window is not None:
+            # One output item per hop input items: a decimator, whose
+            # decimation gr.ports takes from the hop.
+            return (_gateway.decim_block, lambda self, name: _gateway.decim_block.__init__(self, name),
+                    {'work': work})
+        return _gateway.sync_block, lambda self, name: _gateway.sync_block.__init__(self, name), {'work': work}
+
+    return _function_class(decorator, fn, in_sig, out_sig,
+                           [(which, options[which]) for which in ('window', 'hop')] if options else [], build)
 
 
 def sync_function(function=None, *, in_sig=_UNSET, out_sig=_UNSET, per_item=False, window=_UNSET, hop=_UNSET,
@@ -472,6 +721,18 @@ def sync_function(function=None, *, in_sig=_UNSET, out_sig=_UNSET, per_item=Fals
     See gr.ports for the details: several inputs, the end of the
     stream, tags.
 
+    The length of a gr.vector in the annotations may be the name of a
+    parameter of the block, or a function of parameters, and so may
+    window and hop; they get their values when the block is made::
+
+        @gr.sync_function
+        def spectrum(x: gr.vector(np.complex64, "n"), *, n=1024) -> gr.vector(np.float32, "n"):
+            return np.abs(np.fft.fft(x)) ** 2
+
+        blk = spectrum(n=4096)      # ports of complex64 x 4096 and float32 x 4096
+
+    See the module gnuradio.gr.function_blocks for the rules.
+
     Not available in the function: self, and with it tags, messages and
     state. See the module gnuradio.gr.function_blocks and gr.ports.
     """
@@ -538,15 +799,25 @@ def decim_function(function=None, *, decim=_UNSET, in_sig=_UNSET, out_sig=_UNSET
     The function is given k * decim items and returns at most k.
     With per_item=True it is called once per output item: every input
     is the array of the next decim input items, of shape (decim,) +
-    item shape, and it returns one item. Otherwise as gr.sync_function.
+    item shape, and it returns one item. decim may be the name of a
+    parameter of the block, or a function of parameters, as the length
+    of a gr.vector may: ``@gr.decim_function(decim="factor")`` with
+    ``def f(x: np.float32, *, factor=4)``. Otherwise as
+    gr.sync_function.
     """
     def make(fn, decim, in_sig, out_sig, per_item):
-        decim = _rate('gr.decim_function', 'decim', decim)
+        if not _gateway._is_parameter_size(decim):
+            decim = _rate('gr.decim_function', 'decim', decim)
         _plain_function('gr.decim_function', fn, "as in '@gr.decim_function(decim=4)' above a def")
-        work, params = _work_method('gr.decim_function', fn, in_sig, out_sig, per_item=per_item)
-        return _block_class('gr.decim_function', fn, _gateway.decim_block, params,
-                            lambda self, name: _gateway.decim_block.__init__(self, name, decim=decim),
-                            {'work': work})
+
+        def build(values):
+            rate = _gateway._resolve_size(decim, values or {}, "{}(): decim".format(fn.__qualname__))
+            work, params = _work_method('gr.decim_function', fn, in_sig, out_sig, per_item=per_item,
+                                        values=values)
+            return (_gateway.decim_block,
+                    lambda self, name: _gateway.decim_block.__init__(self, name, decim=rate), {'work': work})
+
+        return _function_class('gr.decim_function', fn, in_sig, out_sig, [('decim', decim)], build)
 
     return _decorator(make, function, dict(decim=decim, in_sig=in_sig, out_sig=out_sig, per_item=per_item))
 
@@ -563,16 +834,23 @@ def interp_function(function=None, *, interp=_UNSET, in_sig=_UNSET, out_sig=_UNS
     The function is given k items and returns at most k * interp, a
     multiple of interp. With per_item=True it is called once per input
     item, gets that item, and returns interp items for each output, as
-    an array of shape (interp,) + item shape. Otherwise as
-    gr.sync_function.
+    an array of shape (interp,) + item shape. interp may be the name
+    of a parameter of the block, or a function of parameters, as the
+    length of a gr.vector may. Otherwise as gr.sync_function.
     """
     def make(fn, interp, in_sig, out_sig, per_item):
-        interp = _rate('gr.interp_function', 'interp', interp)
+        if not _gateway._is_parameter_size(interp):
+            interp = _rate('gr.interp_function', 'interp', interp)
         _plain_function('gr.interp_function', fn, "as in '@gr.interp_function(interp=2)' above a def")
-        work, params = _work_method('gr.interp_function', fn, in_sig, out_sig, per_item=per_item)
-        return _block_class('gr.interp_function', fn, _gateway.interp_block, params,
-                            lambda self, name: _gateway.interp_block.__init__(self, name, interp=interp),
-                            {'work': work})
+
+        def build(values):
+            rate = _gateway._resolve_size(interp, values or {}, "{}(): interp".format(fn.__qualname__))
+            work, params = _work_method('gr.interp_function', fn, in_sig, out_sig, per_item=per_item,
+                                        values=values)
+            return (_gateway.interp_block,
+                    lambda self, name: _gateway.interp_block.__init__(self, name, interp=rate), {'work': work})
+
+        return _function_class('gr.interp_function', fn, in_sig, out_sig, [('interp', interp)], build)
 
     return _decorator(make, function, dict(interp=interp, in_sig=in_sig, out_sig=out_sig, per_item=per_item))
 

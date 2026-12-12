@@ -339,6 +339,112 @@ def _vector_dimension(length, what="gr.vector: the length"):
     return n
 
 
+def _is_parameter_size(size):
+    """True for a size that is the name of a parameter or a function of parameters."""
+    if isinstance(size, str):
+        return size.isidentifier() and not keyword.iskeyword(size)
+    return callable(size) and not isinstance(size, type)
+
+
+def _size_parameters(size):
+    """The names of the parameters that a size depends on: 'n', or those of lambda n: n // 2 + 1."""
+    if isinstance(size, str):
+        return (size,)
+    try:
+        parameters = inspect.signature(size).parameters.values()
+    except (TypeError, ValueError) as error:
+        raise TypeError("{!r} cannot be used as a size, since its parameters cannot be read ({}); use a "
+                        "function, as in lambda n: n // 2 + 1".format(size, error)) from None
+    names = []
+    for p in parameters:
+        if p.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD,
+                      inspect.Parameter.POSITIONAL_ONLY):
+            raise TypeError("{}: a function used as a size gets the parameters of the block by name, so "
+                            "'{}' must be a plain named parameter, as in lambda n: n // 2 + 1".format(
+                                getattr(size, '__name__', type(size).__name__), p.name))
+        if p.default is inspect.Parameter.empty:
+            names.append(p.name)
+    return tuple(names)
+
+
+def _size_text(size):
+    """How a size reads in a message: 'n', 4, or <lambda>(n)."""
+    if isinstance(size, str) or not callable(size):
+        return repr(size)
+    try:
+        names = ', '.join(_size_parameters(size))
+    except TypeError:
+        names = '...'
+    return "{}({})".format(getattr(size, '__name__', type(size).__name__), names)
+
+
+def _resolve_size(size, values, what):
+    """
+    The int that a size stands for, given the values of the parameters
+    of a block. `what` says what the size is, for the errors.
+    """
+    if not _is_parameter_size(size):
+        return size
+    names = _size_parameters(size)
+    if isinstance(size, str):
+        value = values[size]
+        origin = "{}={!r} is".format(size, value)
+    else:
+        value = size(**dict((name, values[name]) for name in names))
+        origin = "{} returned {!r} for {}, which is".format(
+            _size_text(size), value, ', '.join("{}={!r}".format(name, values[name]) for name in names))
+    if isinstance(value, (bool, numpy.bool_)) or not isinstance(value, (int, numpy.integer)):
+        raise TypeError("{}: {} not an integer; it must be an integer of at least 1".format(what, origin))
+    if value < 1:
+        raise ValueError("{}: {} less than 1; it must be an integer of at least 1".format(what, origin))
+    return int(value)
+
+
+class _parameter_vector(object):
+    """
+    What gr.vector(dtype, "n") returns: a vector type whose length (or
+    one dimension of whose shape) is not a number yet, but the name of
+    a parameter of a function block, or a function of such parameters.
+    It is not an item type: a function block turns it into a gr.vector
+    with resolve() when the block is made.
+    """
+    __slots__ = ('element', 'length')
+
+    def __init__(self, dtype, length):
+        self.element = _vector_element_type(dtype)
+        if isinstance(length, tuple):
+            self.length = tuple(n if _is_parameter_size(n) else _vector_dimension(n) for n in length)
+        else:
+            self.length = length
+        # A function whose parameters cannot be used is refused here
+        self.parameters
+
+    @property
+    def parameters(self):
+        """The names of the parameters that the shape depends on, in order, each once."""
+        names = []
+        for n in self.length if isinstance(self.length, tuple) else (self.length,):
+            if _is_parameter_size(n):
+                names.extend(name for name in _size_parameters(n) if name not in names)
+        return tuple(names)
+
+    def resolve(self, values, what):
+        """The gr.vector for the given values of the parameters."""
+        what = "{} ({!r})".format(what, self)
+        if isinstance(self.length, tuple):
+            return vector(self.element, tuple(_resolve_size(n, values, what) for n in self.length))
+        return vector(self.element, _resolve_size(self.length, values, what))
+
+    def __repr__(self):
+        if isinstance(self.length, tuple):
+            length = '({}{})'.format(', '.join(_size_text(n) for n in self.length),
+                                     ',' if len(self.length) == 1 else '')
+        else:
+            length = _size_text(self.length)
+        return "gr.vector({}, {})".format(
+            self.element.__name__ if isinstance(self.element, type) else repr(self.element), length)
+
+
 class vector(tuple):
     """
     A vector stream type: every item of the stream is an array of
@@ -402,6 +508,23 @@ class vector(tuple):
     Python blocks (see gr.PortTypeWarning); gr.reshape, gr.flatten and
     gr.transpose in connect() go from one shape to another.
 
+    In the annotations (and in_sig/out_sig) of a function block the
+    length, or a dimension of the shape, may instead be the name of a
+    keyword-only parameter of the function, or a function of such
+    parameters, which get their values when the block is made::
+
+        @gr.sync_function
+        def spectrum(x: gr.vector(numpy.complex64, "n"), *, n=1024) -> gr.vector(numpy.float32, "n"):
+            return numpy.abs(numpy.fft.fft(x)) ** 2
+
+        blk = spectrum(n=4096)      # ports of complex64 x 4096 and float32 x 4096
+
+    Such a gr.vector(dtype, "n") or gr.vector(dtype, lambda n: n // 2 + 1)
+    is not a gr.vector and not an item type yet, only a description
+    that gr.sync_function and its relatives understand; an io
+    signature and gr.ports in a class refuse it. See
+    gnuradio.gr.function_blocks.
+
     Attributes (read-only):
 
     dtype: numpy.dtype of one element.
@@ -416,6 +539,10 @@ class vector(tuple):
     __slots__ = ()
 
     def __new__(cls, dtype, length):
+        if _is_parameter_size(length) or (isinstance(length, tuple) and
+                                          any(_is_parameter_size(n) for n in length)):
+            # The name of a parameter of a function block, or a function of them
+            return _parameter_vector(dtype, length)
         element = _vector_element_type(dtype)
         if isinstance(length, tuple):
             if not length:
@@ -1576,6 +1703,13 @@ def _port_dtype(annotation, where):
                         "such as numpy.float32 or (numpy.complex64, 1024)".format(where))
     if annotation is None:
         raise TypeError("gr.ports: {} is annotated None, which is not an item type".format(where))
+    if isinstance(annotation, _parameter_vector):
+        raise TypeError("gr.ports: {} is annotated {!r}, whose shape depends on a parameter. Only a "
+                        "function block (gr.sync_function and its relatives) gives such a shape its "
+                        "value, from the arguments the block is made with; a class has its ports "
+                        "before __init__ has run, so pass in_sig and out_sig to the __init__ of the "
+                        "base class there, as in in_sig=[gr.vector(numpy.complex64, n)]".format(
+                            where, annotation))
     if isinstance(annotation, tuple):
         # numpy reads (A, B) with two types as "A viewed as B"; only the
         # vector form (type, length) is a port.
