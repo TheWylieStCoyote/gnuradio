@@ -377,7 +377,8 @@ class vector(tuple):
 
     The shape is a declaration of the Python block: the stream carries
     the bytes of the item only. connect() compares the shapes of two
-    Python blocks (see gr.PortTypeWarning).
+    Python blocks (see gr.PortTypeWarning); gr.reshape, gr.flatten and
+    gr.transpose in connect() go from one shape to another.
 
     Attributes (read-only):
 
@@ -1051,7 +1052,10 @@ class PortTypeWarning(UserWarning):
     declare a shape of more than one dimension, and the two shapes
     differ: an item of shape (4, 8) into a port that expects (8, 4), or
     (2, 16). The connection is made and the samples arrive in the same
-    order (C order, see gr.vector), under the other shape.
+    order (C order, see gr.vector), under the other shape. If that is
+    intended, write gr.reshape(shape) between the two in connect(), which
+    says so for that connection; gr.transpose changes the order of the
+    axes.
 
     No warning for the same element type in another arrangement if one
     of the two ports is a plain vector (an item of shape (4, 8) into a

@@ -126,7 +126,7 @@ def connect_warnings(*points, **kwargs):
 
 SHAPE_TEXT = ("both are {} bytes per item, so they are connected, but the items will be read with the other "
               "shape, sample by sample in the same order (the last axis varies fastest). If this is intended, "
-              "ignore gr.PortTypeWarning with warnings.filterwarnings")
+              "say so with gr.reshape({}) between the two in connect; gr.transpose changes the order of the axes")
 
 
 @contextlib.contextmanager
@@ -443,7 +443,7 @@ class test_matrix_types(gr_unittest.TestCase):
         self.assertEqual(
             str(caught[0].message),
             "connect: output 0 of source 'source' is float32 x (4, 8) and input 0 of sink 'sink' expects "
-            "float32 x (8, 4): " + SHAPE_TEXT.format(128))
+            "float32 x (8, 4): " + SHAPE_TEXT.format(128, (8, 4)))
         self.assertIs(caught[0].category, gr.PortTypeWarning)
         # reported at the line that called connect
         self.assertEqual(caught[0].filename, connect_warnings.__code__.co_filename)
@@ -583,7 +583,7 @@ class test_matrix_types(gr_unittest.TestCase):
         self.assertEqual(
             str(caught[0].message),
             "connect: output 0 of source 'source' is float32 x (8, 4) and input 0 'frames' of named 'named' "
-            "expects float32 x (4, 8): " + SHAPE_TEXT.format(128))
+            "expects float32 x (4, 8): " + SHAPE_TEXT.format(128, (4, 8)))
         self.assertEqual(connect_warnings((blk, 'flat'), sink(gr.matrix(F32, 4, 8))), [])
         caught = connect_warnings(blk['turned'], sink(gr.matrix(F32, 4, 8)))
         self.assertEqual(len(caught), 1)
@@ -606,9 +606,9 @@ class test_matrix_types(gr_unittest.TestCase):
             hier(M(F32, 4, 8), M(F32, 4, 8), inner_in=M(F32, 8, 4), inner_out=M(F32, 2, 16))
         self.assertEqual([str(record.message) for record in caught], [
             "connect: input 0 of hier 'hier' is float32 x (4, 8) and input 0 of thru 'inner' expects "
-            "float32 x (8, 4): " + SHAPE_TEXT.format(128),
+            "float32 x (8, 4): " + SHAPE_TEXT.format(128, (8, 4)),
             "connect: output 0 of thru 'inner' is float32 x (2, 16) and output 0 of hier 'hier' is "
-            "float32 x (4, 8): " + SHAPE_TEXT.format(128)])
+            "float32 x (4, 8): " + SHAPE_TEXT.format(128, (4, 8))])
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter('always')
             hier(M(F32, 4, 8), (F32, 32), inner_in=(F32, 32), inner_out=M(F32, 2, 16))
@@ -626,7 +626,7 @@ class test_matrix_types(gr_unittest.TestCase):
             self.assertEqual(
                 str(caught[0].message),
                 "connect: output 0 of thru 'stream_to_vector' is float32 x (8, 4) and input 0 of sink 'sink' "
-                "expects float32 x (4, 8): " + SHAPE_TEXT.format(128))
+                "expects float32 x (4, 8): " + SHAPE_TEXT.format(128, (4, 8)))
             self.assertEqual(caught[0].filename, connect_warnings.__code__.co_filename)
             # the adapter as a block, and in a chain made with >>
             caught = connect_warnings(adapter, sink(M(F32, 2, 16)), tb=tb)

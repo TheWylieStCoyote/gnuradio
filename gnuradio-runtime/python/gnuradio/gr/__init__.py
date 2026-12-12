@@ -60,7 +60,8 @@ stream tags.
 Further help: gr.msg_block and gr.tagged_stream_block (blocks for messages
 and for packets), gr.ports and gr.sync_function (ports from the signature
 of a function), gr.vector, gr.matrix, gr.tensor, gr.stream_ports,
-gr.to_vector and gr.to_stream (vector ports), gr.block_port and gr.port_chain (block[port] and >> in
+gr.to_vector and gr.to_stream (vector ports), gr.reshape, gr.flatten and
+gr.transpose (the shape of the items in connect), gr.block_port and gr.port_chain (block[port] and >> in
 connect), gr.chain (a hier block from blocks in series), gr.timer,
 gr.logging_handler, gr.deprecated, gr.version_info, and
 gnuradio.gr_unittest.run_block for testing one block.
@@ -90,7 +91,7 @@ from .gateway import basic_block, sync_block, decim_block, interp_block, msg_blo
 from .gateway import matrix, tensor
 from .gateway import stream_port, stream_ports, stream_port_of, PortTypeWarning
 from .gateway import tagged_stream_block
-from .adapters import to_vector, to_stream
+from .adapters import to_vector, to_stream, reshape, flatten, transpose, moveaxis
 from .function_blocks import (sync_function, decim_function, interp_function, source_function,
                               sink_function, message_function)
 from ._version import *
