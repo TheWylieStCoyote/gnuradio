@@ -12,8 +12,10 @@ The ways of writing and connecting Python blocks, used together: blocks
 from functions, per_item, named ports, gr.vector, stream port objects,
 adapters, fans, gr.chain, raise_block_errors, run_block, the checks
 made when a block class is defined, hier blocks declared with numpy
-types, tagged stream blocks, block[port] and >>, and path-like file
-names. Each has its own QA file; here they meet.
+types, tagged stream blocks, block[port] and >>, path-like file
+names, gr.matrix and gr.tensor, the shape check and the shape adapters
+of connect, sliding windows, port shapes that depend on parameters, and
+batched function blocks. Each has its own QA file; here they meet.
 """
 
 import contextlib
@@ -176,6 +178,101 @@ class vector_to_stream(gr.interp_block):
         n = len(output_items[0]) // self._interp
         output_items[0][:n * self._interp] = input_items[0][:n].reshape(n * self._interp, -1)
         return n * self._interp
+
+
+# ----------------------------------------------------------------------
+# Items with a shape: matrices, windows, shapes from parameters, batches
+# ----------------------------------------------------------------------
+class numbered(gr.sync_block):
+    """n items of any item type, whose elements count from 0 through all the items."""
+
+    def __init__(self, n, item=F32):
+        gr.sync_block.__init__(self, "numbered", None, [item])
+        dtype = np.dtype(item)
+        self.data = numbers(n, dtype.shape, dtype.base)
+        self.sent = 0
+
+    def work(self, input_items, output_items):
+        out = output_items[0]
+        n = min(len(self.data) - self.sent, len(out))
+        if n == 0:
+            return -1
+        out[:n] = self.data[self.sent:self.sent + n]
+        self.sent += n
+        return n
+
+
+def numbers(n, shape=(), dtype=F32):
+    """What numbered(n, item) sends, as one array."""
+    return np.arange(n * int(np.prod(shape, dtype=np.int64)), dtype=dtype).reshape((n,) + tuple(shape))
+
+
+def frames_of(x, window, hop):
+    """The frames of window=, hop= in plain numpy: frame j ends with item (j + 1) * hop - 1 of x."""
+    overlap = max(window - hop, 0)
+    padded = np.concatenate([np.zeros((overlap,) + x.shape[1:], x.dtype), x])
+    return np.array([padded[j * hop:j * hop + window] for j in range(len(x) // hop)])
+
+
+@gr.sync_function
+def row_sums(x: gr.matrix(F32, "m", "n"), *, m=2, n=4) -> gr.vector(F32, "m"):
+    return x.sum(axis=-1)
+
+
+@gr.sync_function
+def pairs_summed(x: gr.tensor(F32, ("c", "n", 2)), *, c=2, n=4) -> gr.matrix(F32, "c", lambda n: n // 2):
+    return x.sum(axis=-1)[..., ::2]
+
+
+@gr.sync_function
+def same_matrix(x: gr.matrix(F32, "m", "n"), *, m=2, n=3) -> gr.matrix(F32, "m", "n"):
+    return x
+
+
+@gr.sync_function(window="w", hop="w")
+def blocks_of(x: F32, *, w=6) -> gr.vector(F32, "w"):
+    return x
+
+
+@gr.sync_function(window="w", hop="h")
+def window_sums(x: gr.matrix(F32, "m", 2), *, w=4, h=2, m=2) -> gr.vector(F32, "m"):
+    return x.sum(axis=(1, 3))
+
+
+@gr.sync_function(batched=True)
+def solve(a: gr.matrix(C64, "n", "n"), b: gr.vector(C64, "n"), *, n=4) -> gr.vector(C64, "n"):
+    return np.linalg.solve(a, b[..., None])[..., 0]
+
+
+@gr.sync_function(batched=True)
+def gram(x: gr.matrix(F32, "m", "n"), *, m=2, n=3) -> gr.matrix(F32, "m", "m"):
+    return x @ np.swapaxes(x, -1, -2)
+
+
+@gr.sync_function(batched=True, window=4, hop=2)
+def frame_power(x: gr.matrix(F32, 2, 2)) -> F32:
+    return (x ** 2).sum(axis=(-1, -2, -3))
+
+
+@gr.sync_function(batched=True)
+def too_much(x: gr.matrix(F32, "m", "n"), *, m=2, n=3, most=1e9) -> gr.vector(F32, "m"):
+    if x.max() > most:
+        raise OverflowError("too_much: %g" % x.max())
+    return x.sum(axis=-1)
+
+
+class newest_matrix(gr.decim_block):
+    """A window in a class: the last matrix of every frame."""
+
+    def __init__(self, fail=False):
+        gr.decim_block.__init__(self)
+        self.fail = fail
+
+    @gr.ports(window=3, hop=2)
+    def work(self, x: gr.matrix(F32, 2, 3)) -> gr.matrix(F32, 2, 3):
+        if self.fail:
+            raise LookupError("newest_matrix")
+        return x[:, -1]
 
 
 # ----------------------------------------------------------------------
@@ -1416,6 +1513,486 @@ class test_combined_blocks(gr_unittest.TestCase):
         self.assertIsInstance(reverse_packet()["packet"], gr.block_port)
         self.assertIsInstance(gr.msg_block()[0], gr.block_port)
         self.assertIsInstance(increment()[0], gr.block_port)
+
+    # ------------------------------------------------------------------
+    # Matrices and tensors whose dimensions are parameters
+    # ------------------------------------------------------------------
+    def shapes(self, blk):
+        inputs, outputs = gr.stream_ports(blk)
+        return [port.shape for port in inputs], [port.shape for port in outputs]
+
+    def run_shaped(self, *points, **options):
+        """Connect the points, the last of which is a keep, run, and return what arrived."""
+        tb = gr.top_block(**options)
+        tb.connect(*points)
+        try:
+            tb.run()
+        finally:
+            tb.disconnect_all()
+        return np.array(points[-1].items, dtype=F32)
+
+    def test_100_matrix_and_tensor_of_parameters(self):
+        described = gr.matrix(F32, "m", "n")
+        self.assertEqual(repr(described), "gr.matrix(float32, 'm', 'n')")
+        self.assertEqual(repr(gr.matrix(C64, 4, "n")), "gr.matrix(complex64, 4, 'n')")
+        self.assertEqual(repr(gr.matrix(F32, rows="m", cols=lambda m: 2 * m)), "gr.matrix(float32, 'm', <lambda>(m))")
+        self.assertEqual(repr(gr.tensor(F32, ("c", "n"))), "gr.tensor(float32, ('c', 'n'))")
+        self.assertEqual(repr(gr.tensor("int16", ["c", 8, lambda n: n // 2])),
+                         "gr.tensor(int16, ('c', 8, <lambda>(n)))")
+        self.assertEqual(repr(gr.vector(F32, ("m", "n"))), "gr.vector(float32, ('m', 'n'))")
+        # not item types yet, and not the types they describe
+        for item in (described, gr.tensor(F32, ("c", "n"))):
+            self.assertNotIsInstance(item, gr.vector)
+            self.assertNotIsInstance(item, tuple)
+        self.assertEqual(described.parameters, ("m", "n"))
+        self.assertEqual(gr.tensor(F32, ("c", lambda n, c: n * c, "k")).parameters, ("c", "n", "k"))
+        # they become the type that was written
+        made = described.resolve({"m": 2, "n": 3}, "here")
+        self.assertIs(type(made), gr.matrix)
+        self.assertEqual((repr(made), made.rows, made.cols), ("gr.matrix(float32, 2, 3)", 2, 3))
+        made = gr.tensor(F32, ["c", 8, lambda n: n // 2]).resolve({"c": 3, "n": 4}, "here")
+        self.assertIs(type(made), gr.tensor)
+        self.assertEqual((repr(made), made.ndim), ("gr.tensor(float32, (3, 8, 2))", 3))
+        self.assertIs(type(gr.vector(F32, ("m", "n")).resolve({"m": 2, "n": 3}, "here")), gr.vector)
+        # with numbers only they are what they were
+        self.assertIs(type(gr.matrix(F32, 2, 3)), gr.matrix)
+        self.assertIs(type(gr.tensor(F32, (2, 3))), gr.tensor)
+
+    def test_101_matrix_and_tensor_errors(self):
+        # the numbers next to a name are checked at once, in the words of the type
+        for args, error, message in (
+                ((F32, "n", 0), ValueError, "gr.matrix: cols must be at least 1, not 0"),
+                ((F32, 2.5, "n"), TypeError, "gr.matrix: rows must be an integer, not 2.5"),
+                ((F32, "class", 2), TypeError, "gr.matrix: rows must be an integer, not 'class'"),
+                ((F32, "4", "n"), TypeError, "gr.matrix: rows must be an integer, not '4'"),
+                ((None, "m", "n"), TypeError, "gr.vector: the element type must be a numpy data type, not None")):
+            with self.assertRaises(error) as caught:
+                gr.matrix(*args)
+            self.assertEqual(str(caught.exception), message)
+        for args, error, message in (
+                ((F32, ("n", 0)), ValueError, "gr.tensor: every dimension of the shape must be at least 1, not 0"),
+                ((F32, ("n", "4")), TypeError, "gr.tensor: every dimension of the shape must be an integer, not '4'"),
+                ((F32, "n"), TypeError, "gr.tensor: the shape must be a tuple of ints, as in (3, 224, 224), not 'n'")):
+            with self.assertRaises(error) as caught:
+                gr.tensor(*args)
+            self.assertEqual(str(caught.exception), message)
+        # the value of a parameter: the port and the parameter are named
+        with self.assertRaises(ValueError) as caught:
+            row_sums(m=0)
+        self.assertEqual(str(caught.exception), "row_sums(): parameter 'x' (gr.matrix(float32, 'm', 'n')): m=0 is "
+                                                "less than 1; it must be an integer of at least 1")
+        with self.assertRaises(TypeError) as caught:
+            row_sums(n=2.5)
+        self.assertEqual(str(caught.exception), "row_sums(): parameter 'x' (gr.matrix(float32, 'm', 'n')): n=2.5 "
+                                                "is not an integer; it must be an integer of at least 1")
+        with self.assertRaisesRegex(ValueError, r"pairs_summed\(\): the return annotation \(gr.matrix\(float32, "
+                                                r"'c', <lambda>\(n\)\)\): <lambda>\(n\) returned 0 for n=1"):
+            pairs_summed(n=1)
+        with self.assertRaisesRegex(ValueError, r"parameter 'x' \(gr.tensor\(float32, \('c', 'n', 2\)\)\): c=-1 is"):
+            pairs_summed(c=-1)
+        # a name that is not a parameter of the block, when the function is decorated
+        with self.assertRaisesRegex(TypeError, r"gr.sync_function: .*parameter 'x' \(gr.matrix\(float32, 'm', "
+                                               r"'k'\)\) depends on 'k', which is not a parameter of the block"):
+            @gr.sync_function
+            def unknown(x: gr.matrix(F32, "m", "k"), *, m=2) -> F32:
+                return x
+        # only function blocks give them their values
+        with self.assertRaisesRegex(TypeError, r"is annotated gr.tensor\(float32, \('c', 2\)\), whose shape "
+                                               r"depends on a parameter"):
+            class in_a_class(gr.sync_block):
+                @gr.ports
+                def work(self, x: gr.tensor(F32, ("c", 2))) -> F32:
+                    return x
+        with self.assertRaises(TypeError):
+            gr.sync_block("refused", [gr.matrix(F32, "m", 2)], None)
+
+    def test_102_blocks_with_matrix_and_tensor_parameters(self):
+        self.assertEqual(self.shapes(row_sums()), ([(2, 4)], [(2,)]))
+        blk = row_sums(m=3, n=5)
+        self.assertEqual(self.shapes(blk), ([(3, 5)], [(3,)]))
+        self.assertEqual(blk.inputs[0].name, "x")
+        self.assertIsInstance(blk, row_sums)
+        data = numbers(7, (3, 5))
+        np.testing.assert_array_equal(gr_unittest.run_block(blk, data), data.sum(axis=2))
+        # the parameter is fixed with the port
+        with self.assertRaisesRegex(AttributeError, "the parameter 'm' gives a port its shape"):
+            blk.m = 4
+        blk.m = 3
+        # a tensor in, a matrix with a computed dimension out
+        blk = pairs_summed(c=3, n=6)
+        self.assertEqual(self.shapes(blk), ([(3, 6, 2)], [(3, 3)]))
+        data = numbers(4, (3, 6, 2))
+        np.testing.assert_array_equal(gr_unittest.run_block(blk, data), data.sum(axis=3)[:, :, ::2])
+
+        # in_sig and out_sig of the decorator, and several outputs
+        @gr.sync_function(in_sig=[gr.matrix(F32, "m", "n")], out_sig=[gr.tensor(F32, ("n", "m"))])
+        def turned(x, *, m=2, n=3):
+            return x.transpose(0, 2, 1)
+
+        self.assertEqual(self.shapes(turned(m=4)), ([(4, 3)], [(3, 4)]))
+        data = numbers(5, (4, 3))
+        np.testing.assert_array_equal(gr_unittest.run_block(turned(m=4), data), data.transpose(0, 2, 1))
+
+        @gr.sync_function
+        def split(x: gr.matrix(F32, "m", "n"), *, m=2, n=3) -> gr.function_blocks._output_ports(
+                (gr.vector(F32, "n"), gr.matrix(F32, "n", "m"))):
+            return x[:, 0], x.transpose(0, 2, 1)
+
+        self.assertEqual(self.shapes(split(n=5)), ([(2, 5)], [(5,), (5, 2)]))
+        data = numbers(3, (2, 5))
+        first, second = gr_unittest.run_block(split(n=5), data)
+        np.testing.assert_array_equal(first, data[:, 0])
+        np.testing.assert_array_equal(second, data.transpose(0, 2, 1))
+
+        # the rate and the shape from parameters
+        @gr.decim_function(decim="d")
+        def every(x: gr.matrix(F32, "m", 2), *, d=2, m=2) -> gr.matrix(F32, "m", 2):
+            return x[::d]
+
+        data = numbers(12, (3, 2))
+        np.testing.assert_array_equal(gr_unittest.run_block(every(d=4, m=3), data), data[::4])
+
+    # ------------------------------------------------------------------
+    # Windows of shaped items
+    # ------------------------------------------------------------------
+    def test_110_window_of_matrices(self):
+        seen = set()
+
+        @gr.sync_function(window=3, hop=2)
+        def newest_and_sum(x: gr.matrix(F32, 2, 3)) -> gr.function_blocks._output_ports(
+                (gr.matrix(F32, 2, 3), gr.tensor(F32, (2, 3)))):
+            seen.add(x.shape[1:])
+            return x[:, -1], x.sum(axis=1)
+
+        data = numbers(40, (2, 3))
+        frames = frames_of(data, 3, 2)
+        newest, total = gr_unittest.run_block(newest_and_sum(), data)
+        self.assertEqual(seen, {(3, 2, 3)})
+        np.testing.assert_array_equal(newest, frames[:, -1])
+        np.testing.assert_array_equal(total, frames.sum(axis=1))
+        self.assertEqual(self.shapes(newest_and_sum()), ([(2, 3)], [(2, 3), (2, 3)]))
+        # one frame per call
+        seen.clear()
+
+        @gr.sync_function(window=3, hop=2, per_item=True)
+        def one_frame(x: gr.matrix(F32, 2, 3)) -> gr.matrix(F32, 2, 3):
+            seen.add(x.shape)
+            return x[-1]
+
+        np.testing.assert_array_equal(gr_unittest.run_block(one_frame(), data), frames[:, -1])
+        self.assertEqual(seen, {(3, 2, 3)})
+        # and in a class
+        blk = newest_matrix()
+        self.assertEqual(self.shapes(blk), ([(2, 3)], [(2, 3)]))
+        np.testing.assert_array_equal(gr_unittest.run_block(blk, data), frames[:, -1])
+
+    def test_111_window_and_shape_of_parameters(self):
+        self.assertEqual(self.shapes(window_sums()), ([(2, 2)], [(2,)]))
+        blk = window_sums(w=6, h=3, m=5)
+        self.assertEqual(self.shapes(blk), ([(5, 2)], [(5,)]))
+        info = type(blk).work.__gr_ports__
+        self.assertEqual((info.window, info.hop, blk.history(), blk.relative_rate()), (6, 3, 4, 1 / 3))
+        self.assertIsInstance(blk, window_sums)
+        self.assertIsInstance(blk, gr.decim_block)
+        data = numbers(30, (5, 2))
+        np.testing.assert_array_equal(gr_unittest.run_block(blk, data), frames_of(data, 6, 3).sum(axis=(1, 3)))
+        for name in ("w", "h", "m"):
+            with self.assertRaisesRegex(AttributeError, "the parameter '%s' gives a port its shape or the block "
+                                                        "its rate" % name):
+                setattr(blk, name, 7)
+        with self.assertRaisesRegex(ValueError, r"window_sums\(\): hop: h=0 is less than 1"):
+            window_sums(h=0)
+        # the window is the length of the vectors that leave
+        blk = blocks_of(w=5)
+        self.assertEqual(self.shapes(blk), ([()], [(5,)]))
+        np.testing.assert_array_equal(gr_unittest.run_block(blk, numbers(20)), numbers(4, (5,)))
+
+    # ------------------------------------------------------------------
+    # Batched function blocks with matrices
+    # ------------------------------------------------------------------
+    def test_120_batched_with_matrices(self):
+        for n in (4, 3):
+            blk = solve(n=n)
+            self.assertEqual(self.shapes(blk), ([(n, n), (n,)], [(n,)]))
+            a = (np.eye(n) * np.arange(2, 52)[:, None, None]).astype(C64)
+            b = numbers(50, (n,), C64) + 1j
+            with recorded_warnings(RuntimeWarning) as found:
+                out = gr_unittest.run_block(blk, [a, b])
+            self.assertEqual(found, [])
+            np.testing.assert_allclose(out, b / np.arange(2, 52)[:, None], rtol=1e-6)
+            # called with whole batches from the first call on that could tell
+            self.assertIs(blk.__dict__.get('_gr_batched'), True)
+
+        blk = gram(m=3, n=2)
+        data = numbers(30, (3, 2))
+        with recorded_warnings(RuntimeWarning) as found:
+            out = gr_unittest.run_block(blk, data)
+        self.assertEqual(found, [])
+        np.testing.assert_array_equal(out, data @ data.transpose(0, 2, 1))
+
+        # a function that does not keep the promise is called per item, and says so
+        @gr.sync_function(batched=True)
+        def normalised(x: gr.matrix(F32, "m", "n"), *, m=2, n=2) -> gr.matrix(F32, "m", "n"):
+            return x / x.max()
+
+        data = numbers(20, (2, 2)) + 1
+        with recorded_warnings(RuntimeWarning) as found:
+            out = gr_unittest.run_block(normalised(), data)
+        self.assertEqual(len(found), 1)
+        self.assertIn("normalised 'normalised': batched=True, but", str(found[0].message))
+        np.testing.assert_array_equal(out, data / data.max(axis=(1, 2), keepdims=True))
+
+    def test_121_batched_with_window(self):
+        blk = frame_power()
+        self.assertEqual(self.shapes(blk), ([(2, 2)], [()]))
+        data = numbers(60, (2, 2))
+        with recorded_warnings(RuntimeWarning) as found:
+            out = gr_unittest.run_block(blk, data)
+        self.assertEqual(found, [])
+        np.testing.assert_array_equal(out, (frames_of(data, 4, 2) ** 2).sum(axis=(1, 2, 3)))
+        self.assertIs(blk.__dict__.get('_gr_batched'), True)
+
+        # window and shape of parameters, batched
+        @gr.sync_function(batched=True, window="w", hop=lambda w: w // 2)
+        def spans(x: gr.matrix(F32, "m", 2), *, w=4, m=2) -> gr.vector(F32, "m"):
+            return x.max(axis=(-3, -1)) - x.min(axis=(-3, -1))
+
+        blk = spans(w=6, m=3)
+        self.assertEqual(self.shapes(blk), ([(3, 2)], [(3,)]))
+        data = numbers(48, (3, 2))
+        frames = frames_of(data, 6, 3)
+        with recorded_warnings(RuntimeWarning) as found:
+            out = gr_unittest.run_block(blk, data)
+        self.assertEqual(found, [])
+        np.testing.assert_array_equal(out, frames.max(axis=(1, 3)) - frames.min(axis=(1, 3)))
+
+    # ------------------------------------------------------------------
+    # The shape check and the shape adapters between such blocks
+    # ------------------------------------------------------------------
+    def test_130_shape_warning_reads_the_block(self):
+        # the class of a function block has the ports of the default values; connect asks the block
+        with recorded_warnings(gr.PortTypeWarning) as found:
+            self.tb.connect(numbered(4, gr.matrix(F32, 2, 3)), same_matrix(), row_sums(m=2, n=3),
+                            keep(gr.vector(F32, 2)))
+            self.tb.connect(numbered(4, gr.matrix(F32, 3, 2)), same_matrix(m=3, n=2), gram(m=3, n=2),
+                            keep(gr.matrix(F32, 3, 3)))
+        self.assertEqual(found, [])
+        self.tb.disconnect_all()
+        with recorded_warnings(gr.PortTypeWarning) as found:
+            self.tb.connect(same_matrix(m=3, n=2), same_matrix(name="other"))
+        self.assertEqual(len(found), 1)
+        self.assertIn("output 0 of same_matrix 'same_matrix' is float32 x (3, 2) and input 0 'x' of same_matrix "
+                      "'other' expects float32 x (2, 3)", str(found[0].message))
+        self.assertIn("gr.reshape((2, 3))", str(found[0].message))
+        self.tb.disconnect_all()
+        # a windowed block and a batched block are checked like any other
+        with recorded_warnings(gr.PortTypeWarning) as found:
+            self.tb.connect(numbered(4, gr.matrix(F32, 2, 2)), frame_power(), keep())
+            self.tb.connect(same_matrix(m=3, n=2), newest_matrix())
+            self.tb.connect(same_matrix(m=4, n=1), frame_power(name="power"))
+            self.tb.connect(newest_matrix(), gram(m=3, n=2))
+        self.assertEqual(len(found), 3)
+        self.assertIn("input 0 'x' of newest_matrix 'newest_matrix' expects float32 x (2, 3)", str(found[0].message))
+        self.assertIn("is float32 x (4, 1) and input 0 'x' of frame_power 'power' expects float32 x (2, 2)",
+                      str(found[1].message))
+        self.assertIn("output 0 of newest_matrix 'newest_matrix' is float32 x (2, 3)", str(found[2].message))
+        self.tb.disconnect_all()
+        # a vector does not say how its samples are arranged
+        with recorded_warnings(gr.PortTypeWarning) as found:
+            self.tb.connect(blocks_of(w=6), same_matrix())
+            self.tb.connect(row_sums(m=6, n=1), same_matrix(name="other"))
+        self.assertEqual(found, [])
+        self.tb.disconnect_all()
+        # another size is an error that names both shapes
+        with self.assertRaisesRegex(gr.ItemsizeMismatchError, r"is float32 x \(4, 2\), input 0 'x' of same_matrix "
+                                                              r"'same_matrix' expects float32 x \(2, 3\)"):
+            self.tb.connect(same_matrix(m=4, n=2), same_matrix())
+
+    def test_131_shape_adapters_between_blocks_with_parameters(self):
+        data = numbers(10, (3, 2))
+        with recorded_warnings(gr.PortTypeWarning) as found:
+            # the samples in the same order under the other shape
+            reshaped = self.run_shaped(numbered(10, gr.matrix(F32, 3, 2)), same_matrix(m=3, n=2), gr.reshape((2, 3)),
+                                       same_matrix(), keep(gr.matrix(F32, 2, 3)))
+            # the axes exchanged
+            turned = self.run_shaped(numbered(10, gr.matrix(F32, 3, 2)), same_matrix(m=3, n=2), gr.transpose(),
+                                     same_matrix(), keep(gr.matrix(F32, 2, 3)))
+            # into a vector, and a vector into a matrix
+            flat = self.run_shaped(numbered(10, gr.matrix(F32, 3, 2)), same_matrix(m=3, n=2), gr.flatten(),
+                                   keep(gr.vector(F32, 6)))
+            sums = self.run_shaped(numbered(60), blocks_of(), gr.reshape((3, 2)), row_sums(m=3, n=2),
+                                   keep(gr.vector(F32, 3)))
+        self.assertEqual(found, [])
+        np.testing.assert_array_equal(reshaped, data.reshape(10, 2, 3))
+        np.testing.assert_array_equal(turned, data.transpose(0, 2, 1))
+        np.testing.assert_array_equal(flat, data.reshape(10, 6))
+        np.testing.assert_array_equal(sums, data.sum(axis=2))
+        # an adapter is checked against the shapes of the blocks, not of their classes
+        with self.assertRaisesRegex(ValueError, r"gr.reshape\(\(2, 3\)\)"):
+            self.tb.connect(same_matrix(m=3, n=2), gr.reshape((2, 3)), same_matrix(m=3, n=2, name="other"))
+        self.assertEqual(self.tb.connections(), [])
+        with recorded_warnings(gr.PortTypeWarning) as found:
+            self.tb.connect(same_matrix(m=3, n=2), gr.transpose(), same_matrix(m=3, n=2, name="other"))
+        self.assertEqual(len(found), 1)
+        self.assertIn("is float32 x (2, 3) and input 0 'x' of same_matrix 'other' expects float32 x (3, 2)",
+                      str(found[0].message))
+
+    def test_132_windows_adapters_and_batches_in_a_chain(self):
+        data = numbers(10, (2, 3))
+        expected = data.transpose(0, 2, 1) @ data
+        # frames of 6 samples, read as 2 x 3, transposed, into a batched block of 3 x 2
+        src, snk = numbered(60), keep(gr.matrix(F32, 3, 3))
+        with recorded_warnings(Warning) as found:
+            self.tb.connect(src >> blocks_of() >> gr.reshape((2, 3)) >> gr.transpose() >> gram(m=3, n=2) >> snk)
+        self.assertEqual(found, [])
+        self.tb.run()
+        np.testing.assert_array_equal(np.array(snk.items, dtype=F32), expected)
+        self.tb.disconnect_all()
+        # >> warns as connect does
+        with recorded_warnings(gr.PortTypeWarning) as found:
+            self.tb.connect(same_matrix() >> gram(m=3, n=2))
+        self.assertEqual(len(found), 1)
+        self.assertIn("is float32 x (2, 3) and input 0 'x' of gram 'gram' expects float32 x (3, 2)",
+                      str(found[0].message))
+        self.tb.disconnect_all()
+        # a hier block from blocks in series, and the adapters of gr-blocks next to shapes
+        series = gr.chain("series", blocks_of(), gr.reshape((2, 3)), gr.transpose(), gram(m=3, n=2))
+        out = self.run_shaped(numbered(60), series, gr.flatten(), keep(gr.vector(F32, 9)))
+        np.testing.assert_array_equal(out, expected.reshape(10, 9))
+        with conversion_blocks():
+            out = self.run_shaped(numbered(60), gr.to_vector((3, 2)), gram(m=3, n=2), gr.to_stream(), keep())
+            with self.assertRaisesRegex(ValueError, r"gr.to_vector\(\(2, 3\)\) .* makes items of shape \(2, 3\), "
+                                                    r"but input 0 'x' of gram 'gram' expects float32 x \(3, 2\)"):
+                self.tb.connect(numbered(60), gr.to_vector((2, 3)), gram(m=3, n=2))
+        flat = numbers(10, (3, 2))
+        np.testing.assert_array_equal(out, (flat @ flat.transpose(0, 2, 1)).ravel())
+
+    def test_133_run_block_with_shapes_of_parameters(self):
+        # run_block takes the shape of the items from the block it is given
+        blk = same_matrix(m=3, n=2)
+        data = numbers(4, (3, 2))
+        np.testing.assert_array_equal(gr_unittest.run_block(blk, data), data)
+        with self.assertRaisesRegex(ValueError, r"input 0: an array of shape \(4, 2, 3\) is not a whole number of "
+                                                r"items of shape \(3, 2\)"):
+            gr_unittest.run_block(blk, data.reshape(4, 2, 3))
+        np.testing.assert_array_equal(gr_unittest.run_block(same_matrix(), data.reshape(4, 2, 3)),
+                                      data.reshape(4, 2, 3))
+        # the items of the output have the shape of the block
+        out = gr_unittest.run_block(gram(m=3, n=2), data)
+        self.assertEqual(out.shape, (4, 3, 3))
+        out = gr_unittest.run_block(window_sums(w=2, h=2, m=3), data)
+        np.testing.assert_array_equal(out, data.reshape(2, 2, 3, 2).sum(axis=(1, 3)))
+
+    # ------------------------------------------------------------------
+    # Windowed and batched blocks under raise_block_errors
+    # ------------------------------------------------------------------
+    def raised_by(self, blk, src, snk=None):
+        tb = gr.top_block(raise_block_errors=True)
+        tb.connect(src, blk)
+        if snk is not None:
+            tb.connect(blk, snk)
+        try:
+            with self.assertRaises(Exception) as caught:
+                tb.run()
+        finally:
+            tb.disconnect_all()
+        self.assertIs(caught.exception.block, blk)
+        return caught.exception
+
+    def test_140_raise_block_errors_windowed(self):
+        @gr.sync_function(window="w", hop=2)
+        def window_fails(x: gr.matrix(F32, 2, "n"), *, w=4, n=3) -> gr.vector(F32, "n"):
+            raise KeyError("window_fails")
+
+        @gr.sync_function(window=4, hop=2, per_item=True)
+        def frame_fails(x: F32) -> F32:
+            if x[-1] > 100:
+                raise KeyError("frame_fails")
+            return x[-1]
+
+        @gr.sink_function(window=4, hop=2)
+        def sink_fails(x: F32):
+            raise KeyError("sink_fails")
+
+        @gr.sync_function(window=4, hop=2)
+        def wrong_shape(x: F32) -> F32:
+            return x
+
+        error = self.raised_by(window_fails(n=2), numbered(64, gr.matrix(F32, 2, 2)), keep(gr.vector(F32, 2)))
+        self.assertEqual((type(error), error.args), (KeyError, ("window_fails",)))
+        error = self.raised_by(frame_fails(), numbered(4000), keep())
+        self.assertEqual((type(error), error.args), (KeyError, ("frame_fails",)))
+        error = self.raised_by(sink_fails(), numbered(64))
+        self.assertEqual((type(error), error.args), (KeyError, ("sink_fails",)))
+        error = self.raised_by(wrong_shape(), numbered(64), keep())
+        self.assertIsInstance(error, ValueError)
+        self.assertIn("wrong_shape 'wrong_shape': output port 0: work() returned items of shape (4,)", str(error))
+        # a window in a class
+        error = self.raised_by(newest_matrix(fail=True), numbered(64, gr.matrix(F32, 2, 3)),
+                               keep(gr.matrix(F32, 2, 3)))
+        self.assertEqual((type(error), error.args), (LookupError, ("newest_matrix",)))
+        # and without an exception such a flowgraph ends as any other
+        out = self.run_shaped(numbered(64, gr.matrix(F32, 2, 3)), newest_matrix(), keep(gr.matrix(F32, 2, 3)),
+                              raise_block_errors=True)
+        np.testing.assert_array_equal(out, frames_of(numbers(64, (2, 3)), 3, 2)[:, -1])
+
+    def test_141_raise_block_errors_batched(self):
+        @gr.sync_function(batched=True)
+        def batch_fails(x: gr.matrix(F32, "m", "n"), *, m=2, n=3) -> gr.vector(F32, "m"):
+            raise KeyError("batch_fails")
+
+        @gr.sync_function(batched=True, window=4, hop=2)
+        def batched_window_fails(x: F32) -> F32:
+            raise KeyError("batched_window_fails")
+
+        # the function fails for every item: the exception is that of the first call, without a warning
+        with recorded_warnings(RuntimeWarning) as found:
+            error = self.raised_by(batch_fails(m=3, n=2), numbered(64, gr.matrix(F32, 3, 2)), keep(gr.vector(F32, 3)))
+            self.assertEqual((type(error), error.args), (KeyError, ("batch_fails",)))
+            error = self.raised_by(batched_window_fails(), numbered(64), keep())
+            self.assertEqual((type(error), error.args), (KeyError, ("batched_window_fails",)))
+        self.assertEqual(found, [])
+        # the function fails once the block calls it with batches: the block goes back to one call
+        # per item, says so, and the exception of the item reaches the caller
+        blk, snk = too_much(most=6 * 3000), keep(gr.vector(F32, 2))
+        with recorded_warnings(RuntimeWarning) as found:
+            error = self.raised_by(blk, numbered(4000, gr.matrix(F32, 2, 3)), snk)
+        self.assertEqual(type(error), OverflowError)
+        self.assertEqual(len(found), 1)
+        self.assertIn("called with all items at once the function raised OverflowError", str(found[0].message))
+        # every item before the one that failed arrived
+        items = np.array(snk.items, dtype=F32)
+        np.testing.assert_array_equal(items, numbers(4000, (2, 3)).sum(axis=2)[:len(items)])
+        self.assertLessEqual(len(items), 3000)
+        # and without an exception such a flowgraph ends as any other
+        with recorded_warnings(RuntimeWarning) as found:
+            out = self.run_shaped(numbered(4000, gr.matrix(F32, 2, 3)), too_much(), keep(gr.vector(F32, 2)),
+                                  raise_block_errors=True)
+        self.assertEqual(found, [])
+        np.testing.assert_array_equal(out, numbers(4000, (2, 3)).sum(axis=2))
+
+    # ------------------------------------------------------------------
+    # gr.stream_ports of such blocks
+    # ------------------------------------------------------------------
+    def test_150_stream_ports_report_the_shapes_of_the_block(self):
+        inputs, outputs = gr.stream_ports(window_sums(w=6, h=3, m=5))
+        self.assertEqual(repr(inputs[0]), "<gr.stream_port input 0 'x' of window_sums 'window_sums': float32 x (5, 2)>")
+        self.assertEqual(repr(outputs[0]), "<gr.stream_port output 0 of window_sums 'window_sums': float32 x 5>")
+        self.assertEqual((inputs[0].shape, inputs[0].vlen, inputs[0].itemsize), ((5, 2), 10, 40))
+        # the window is not part of the item: it is what the function sees of the stream
+        inputs, outputs = gr.stream_ports(blocks_of(w=5))
+        self.assertEqual((inputs[0].shape, inputs[0].itemsize, outputs[0].shape), ((), 4, (5,)))
+        inputs, outputs = gr.stream_ports(frame_power())
+        self.assertEqual((inputs[0].shape, outputs[0].shape), ((2, 2), ()))
+        inputs, outputs = gr.stream_ports(newest_matrix())
+        self.assertEqual((inputs[0].name, inputs[0].shape, outputs[0].shape), ("x", (2, 3), (2, 3)))
+        # one class, blocks of several shapes
+        self.assertEqual([gr.stream_ports(solve(n=n))[0][0].shape for n in (2, 4, 3)], [(2, 2), (4, 4), (3, 3)])
+        blk = solve(n=3)
+        self.assertEqual([port.name for port in blk.inputs], ["a", "b"])
+        self.assertEqual(blk.inputs[0], gr.stream_port_of(blk["a"], 'input'))
+        self.assertEqual(gr.stream_port_of((blk, "b"), 'input').shape, (3,))
+        self.assertEqual(pairs_summed(c=3, n=6).outputs[0].shape, (3, 3))
 
     # ------------------------------------------------------------------
     # Path-like file names
