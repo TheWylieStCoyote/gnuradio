@@ -169,8 +169,10 @@ def msg_handler(port, *, convert=_BY_ANNOTATION):
       and tuple, also with parameters (typing.List[float], typing.Dict[str,
       float]), numpy scalar types, arrays (numpy.ndarray,
       numpy.typing.NDArray[numpy.float32], gr.Array[numpy.float32]), PDUs
-      (gr.PDU[numpy.uint8], which gives the method a gr.PDU), and
-      typing.Union, typing.Optional and typing.Literal of these.
+      (gr.PDU[numpy.uint8], which gives the method a gr.PDU), classes
+      made with gr.message_class, of which the method gets an instance,
+      typing.TypedDict, and typing.Union, typing.Optional and
+      typing.Literal of these.
     - An int is accepted for a float and for a complex, a float for a
       complex; a bool is not accepted for an int. The value is handed over
       as it is, an int stays an int. A method annotated with a numpy scalar
@@ -469,7 +471,7 @@ def _converting_handler(block, port, name, mode, spec=None):
             try:
                 value = from_pmt(msg)
             except type_error as error:
-                raise error.with_context(error_prefix()) from None
+                raise error.with_context(error_prefix()) from error.__cause__
             except ValueError as error:
                 raise ValueError("%sthe %s: %s" % (error_prefix(), what, error)) from error
             if unpack:
@@ -871,7 +873,7 @@ class gateway_block(object):
                         value = spec.encode(value)
                 except _msg_types.MessageTypeError as error:
                     raise error.with_context("publish(): %s, message port '%s': " % (
-                        self.gateway.name(), name)) from None
+                        self.gateway.name(), name)) from error.__cause__
                 except ValueError:
                     # a PMT without Python counterpart
                     raise _msg_types.MessageTypeError(
