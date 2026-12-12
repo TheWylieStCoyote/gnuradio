@@ -37,6 +37,7 @@ if(ENABLE_TESTING)
                             qa_realtime.py
                             qa_sys_paths.py
                             qa_tag_utils.py
+                            qa_tagged_stream_block.py
                             # Sadly, this still results in a deadlock due to
                             # GIL / Buffer locking; see
                             # https://github.com/gnuradio/gnuradio/issues/7711
