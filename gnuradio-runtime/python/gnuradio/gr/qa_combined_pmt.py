@@ -14,16 +14,23 @@ gr.pdu_handler, msg_outputs and publish(), tags() and add_tag(), with gr.msg_blo
 default block names, gr.BlockDefinitionWarning, raise_block_errors, gr.chain
 and lists in connect(); and with per_item, named ports, gr.message_function,
 gr_unittest.run_block, gr.tagged_stream_block and >>.
+
+Then the types: message ports typed by the annotation of a handler and by
+msg_outputs, gr.message_ports, gr.message_class and the check in
+msg_connect(); gr.tag_key, in_tags and out_tags, gr.tag_info and
+gr.check_tags, with all of the above.
 """
 
 import faulthandler
 import time
+import typing
 import warnings
 
 import numpy as np
 import pmt
 
 from gnuradio import gr, gr_unittest
+from gnuradio.gr.pubsub import pubsub
 
 F32 = np.float32
 NITEMS = 3000
@@ -330,6 +337,137 @@ PACKET_TAGS = [(0, "packet_len", 2), (1, "mark", 7), (2, "packet_len", 3), (4, "
 
 def plain(tags):
     return [(tag.offset, pmt.to_python(tag.key), pmt.to_python(tag.value)) for tag in tags]
+
+
+########################################################################
+# Typed message ports
+########################################################################
+@gr.message_class
+class Tune:
+    freq: float
+    gain: float = 0.0
+
+
+class typed_tuner(gr.msg_block):
+    """Takes a frequency, a float, and reports twice the frequency and a status."""
+    msg_outputs = {"freq": float, "status": str}
+
+    def __init__(self):
+        super().__init__()
+        self.freqs = []
+
+    @gr.msg_handler("freq")
+    def set_freq(self, freq: float):
+        self.freqs.append(freq)
+        self.publish("freq", 2 * freq)
+
+    @gr.msg_handler("tune")
+    def tune(self, cmd: Tune):
+        self.freqs.append(cmd)
+
+    @gr.msg_handler("careless")
+    def careless(self, count: int):
+        # sends what the port was not declared with
+        self.publish("status", count)
+
+
+class typed_packets(gr.tagged_stream_block):
+    """A tagged stream block with a typed handler and a typed output."""
+    msg_outputs = {"lengths": int}
+
+    def __init__(self):
+        super().__init__(in_sig=[U8], out_sig=[U8], length_tag_key="packet_len")
+        self.gain = 1
+
+    @gr.msg_handler("gain")
+    def set_gain(self, gain: int):
+        self.gain = gain
+
+    def work(self, input_items, output_items):
+        n = len(input_items[0])
+        output_items[0][:n] = self.gain * input_items[0]
+        self.publish("lengths", n)
+        return n
+
+
+########################################################################
+# Typed tag keys and declared tags
+########################################################################
+MARK = gr.tag_key("mark", int)
+SEEN_KEY = gr.tag_key("seen", float)
+PACKET_LEN = gr.tag_keys.PACKET_LEN
+
+
+class declaring(gr.sync_block):
+    """Named ports and declared tags: reads 'mark' as an int, adds 'seen'."""
+
+    def __init__(self, out_key="seen"):
+        super().__init__(in_sig={"x": F32}, out_sig={"y": F32}, in_tags={"mark": int}, out_tags=[SEEN_KEY])
+        self.out_key = out_key
+        self.read = []
+
+    def work(self, input_items, output_items):
+        # by the name that in_tags declared: as with the gr.tag_key
+        for tag in self.tags(0, key="mark"):
+            self.read.append((type(tag).__name__, tag.offset, tag.value))
+            self.add_tag(0, tag.index, self.out_key, float(input_items.x[tag.index]))
+        output_items.y[:] = input_items.x
+        return len(output_items.y)
+
+
+class declaring_ports(gr.sync_block):
+    """The ports from the signature of work(), the tags declared per port."""
+
+    def __init__(self):
+        super().__init__(in_tags={0: [MARK]}, out_tags={0: {"twice": int}})
+
+    @gr.ports
+    def work(self, x: F32) -> F32:
+        for tag in self.tags(0, key=MARK):
+            self.add_tag(0, tag.index, "twice", 2 * tag.value)
+        return x
+
+
+class declaring_packets(gr.tagged_stream_block):
+    """Declared tags in a tagged stream block: index counts from the first item of the packet."""
+
+    def __init__(self, **tags):
+        super().__init__(in_sig=[U8], out_sig=[U8], length_tag_key="packet_len", **tags)
+        self.read = []
+
+    def work(self, input_items, output_items):
+        n = len(input_items[0])
+        for tag in self.tags(0, key=MARK):
+            self.read.append((type(tag).__name__, tag.index, tag.offset, tag.value))
+            self.add_tag(0, tag.index, MARK, tag.value + 1)
+        self.keys = [tag.key for tag in self.tags()]
+        output_items[0][:n] = input_items[0]
+        return n
+
+
+class quiet(gr.sync_block):
+    """A block that may say what tags it needs and adds, and does nothing."""
+
+    def __init__(self, name, nin=1, nout=1, **tags):
+        super().__init__(name, [F32] * nin, [F32] * nout, **tags)
+
+    def work(self, input_items, output_items):
+        return -1
+
+
+class wrapped(gr.hier_block2):
+    """A hier block around one block, itself in a hier block if depth is 2."""
+
+    def __init__(self, inner, depth=1):
+        super().__init__("wrapped", gr.io_signature(1, 1, 4), gr.io_signature(1, 1, 4))
+        self.inner = inner if depth == 1 else wrapped(inner, depth - 1)
+        self.connect(self, self.inner, self)
+
+
+def kinds(findings):
+    """What gr.check_tags() found, by block: the blocks come in no fixed order."""
+    found = [(finding.kind, finding.block.name(), finding.port, finding.key.name) for finding in findings]
+    return sorted(found, key=lambda finding: finding[1])
 
 
 class test_combined_pmt(gr_unittest.TestCase):
@@ -1000,12 +1138,492 @@ class test_combined_pmt(gr_unittest.TestCase):
         self.assertTrue(wait_until(lambda: kept.values == [4]))
 
     # ------------------------------------------------------------------
+    # Typed message ports
+    # ------------------------------------------------------------------
+    def test_080_typed_ports_of_a_msg_block(self):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+
+            class local(gr.msg_block):
+                msg_outputs = {"out": typing.Optional[float]}
+
+                @gr.msg_handler("in")
+                def handle(self, value: typing.List[int]):
+                    self.publish("out", float(sum(value)))
+
+            class stream(gr.sync_block):
+                msg_outputs = {"out": str}
+
+                def work(self, input_items, output_items):
+                    return len(output_items[0])
+
+                @gr.msg_handler("in")
+                def handle(self, value: float):
+                    pass
+
+            made = [local(), stream(in_sig=[F32], out_sig=[F32]), typed_tuner(), typed_packets()]
+        # a typed handler and a typed msg_outputs are no mistake in the definition of a block
+        self.assertEqual([str(w.message) for w in caught], [])
+        # the default names
+        self.assertEqual([blk.name() for blk in made], ["local", "stream", "typed_tuner", "typed_packets"])
+        blk = made[2]
+        inputs, outputs = gr.message_ports(blk)
+        self.assertEqual(inputs.names(), ("careless", "freq", "system", "tune"))
+        self.assertEqual([port.type for port in inputs], [int, float, None, Tune])
+        self.assertEqual(outputs.names(), ("freq", "status"))
+        self.assertEqual([port.type for port in outputs], [float, str])
+        self.assertEqual(repr(outputs["status"]), "<gr.message_port output 'status' of typed_tuner 'typed_tuner': str>")
+        # as before, the ports are those the block lists
+        self.assertEqual(ports_in(blk), ["careless", "freq", "tune"])
+        self.assertEqual(gr.message_ports(made[0]).outputs["out"].type, typing.Optional[float])
+        result = gr_unittest.run_block(made[0], messages={"in": [[1, 2, 3]]}, timeout=TIMEOUT)
+        self.assertEqual([pmt.to_python(msg) for msg in result.messages["out"]], [6.0])
+
+    def test_081_message_ports_beside_stream_ports(self):
+        blk = typed_packets()
+        for ports, kind in ((gr.message_ports(blk), gr.message_port), (gr.stream_ports(blk), gr.stream_port)):
+            # the pair, its two attributes, and each side a tuple of ports
+            inputs, outputs = ports
+            self.assertIs(ports.inputs, ports[0])
+            self.assertIs(ports.outputs, ports[1])
+            self.assertEqual(len(ports), 2)
+            for side, direction in ((inputs, "input"), (outputs, "output")):
+                self.assertIsInstance(side, tuple)
+                for port in side:
+                    self.assertIsInstance(port, kind)
+                    self.assertIs(port.block, blk)
+                    self.assertEqual(port.direction, direction)
+                self.assertEqual(side.names(), tuple(port.name for port in side))
+                with self.assertRaises(KeyError):
+                    side["no such port"]
+        self.assertEqual(gr.message_ports(blk).inputs.names(), ("gain", "system"))
+        self.assertEqual(gr.message_ports(blk).inputs["gain"].type, int)
+        self.assertEqual(gr.message_ports(blk).outputs["lengths"].type, int)
+        # stream ports are found by name where they have one, and are not among the message ports
+        named = declaring()
+        self.assertEqual(gr.stream_ports(named).inputs.names(), ("x",))
+        self.assertIs(gr.stream_ports(named).inputs["x"].dtype, gr.stream_ports(named)[0][0].dtype)
+        self.assertEqual(gr.stream_ports(named).outputs["y"], named.outputs[0])
+        self.assertEqual(gr.stream_ports(blk).inputs.names(), (None,))
+        self.assertEqual(gr.stream_ports(blk), (blk.inputs, blk.outputs))
+        self.assertEqual(gr.message_ports(named), ((gr.message_ports(named).inputs["system"],), ()))
+        self.assertEqual(gr.stream_ports(typed_tuner()), ((), ()))
+
+    def test_082_typed_ports_of_a_tagged_stream_block(self):
+        blk = typed_packets()
+        result = gr_unittest.run_block(blk, np.arange(1, 6, dtype=U8), in_tags=PACKET_TAGS, tags=True,
+                                       messages={"gain": [1]}, timeout=TIMEOUT)
+        self.assertEqual(result.data.tolist(), [1, 2, 3, 4, 5])
+        self.assertEqual([pmt.to_python(msg) for msg in result.messages["lengths"]], [2, 3])
+        # a message of another type is refused, by the port and by the name of the handler
+        with self.assertRaises(gr.MessageTypeError) as raised:
+            gr_unittest.run_block(typed_packets(), np.arange(2, dtype=U8), in_tags=[(0, "packet_len", 2)],
+                                  messages={"gain": [1.5]}, timeout=TIMEOUT)
+        self.assertEqual((raised.exception.expected, raised.exception.received), ("int", "float (1.5)"))
+        for fragment in ("typed_packets", "'gain'", "set_gain"):
+            self.assertIn(fragment, str(raised.exception))
+
+    def test_083_run_block_with_typed_messages(self):
+        blk = typed_tuner()
+        result = gr_unittest.run_block(blk, messages={"freq": [1.5, 2], "tune": [{"freq": 3.0}, Tune(4.0, 1.0)]},
+                                       timeout=TIMEOUT)
+        self.assertCountEqual(blk.freqs, [1.5, 2, Tune(3.0), Tune(4.0, 1.0)])
+        self.assertEqual([pmt.to_python(msg) for msg in result.messages["freq"]], [3.0, 4])
+        self.assertEqual(result.messages["status"], [])
+        # the error of a handler is raised by run_block: for the message that arrives ...
+        with self.assertRaisesRegex(gr.MessageTypeError, "handler set_freq: expected float, received str") as raised:
+            gr_unittest.run_block(typed_tuner(), messages={"freq": ["fast"]}, timeout=TIMEOUT)
+        self.assertIsInstance(raised.exception, TypeError)
+        with self.assertRaisesRegex(gr.MessageTypeError, "Tune.freq: expected float, received str"):
+            gr_unittest.run_block(typed_tuner(), messages={"tune": [{"freq": "fast"}]}, timeout=TIMEOUT)
+        # ... and for the message that the handler sends
+        with self.assertRaisesRegex(gr.MessageTypeError, "publish.*'status': expected str, received int"):
+            gr_unittest.run_block(typed_tuner(), messages={"careless": [3]}, timeout=TIMEOUT)
+
+    def test_084_message_type_error_with_raise_block_errors(self):
+        for port, value, method in (("freq", "fast", "set_freq"), ("careless", 3, "careless")):
+            tb = gr.top_block(raise_block_errors=True)
+            blk, snk = typed_tuner(), keeper()
+            tb.msg_connect(blk, "freq", snk, "in")
+            tb.start()
+            post(blk, value, port)
+            # no stop(): the error ends the flowgraph, as that of every other handler does
+            with self.assertRaises(gr.MessageTypeError) as raised:
+                tb.wait()
+            self.assertIs(raised.exception.block, blk)
+            if hasattr(BaseException, "add_note"):
+                self.assertEqual(
+                    raised.exception.__notes__,
+                    ["raised in message handler {}() of block 'typed_tuner' (id {})".format(method, blk.unique_id())])
+            # the method is not called for a message of another type
+            self.assertEqual(blk.freqs, [])
+            self.assertEqual(snk.values, [])
+            self.assertIsNone(blk._block_error_sink)
+
+    def test_085_typed_msg_connect_and_msg_connections(self):
+        src, dst, other = typed_tuner(), typed_tuner(), keeper()
+        tb = gr.top_block()
+        for args in ((src, "status", dst, "freq"), ((src, "status"), (dst, "freq")),
+                     (src, pmt.intern("status"), dst, pmt.intern("freq")), (src["status"], dst["freq"])):
+            with self.assertRaisesRegex(gr.MessageTypeError, "sends str.*takes float"):
+                tb.msg_connect(*args)
+        # nothing was connected, and nothing recorded
+        self.assertEqual(tb.msg_connections(), [])
+        self.assertEqual(tb.blocks(), [])
+        tb.msg_connect(src, "freq", dst, "freq")
+        tb.msg_connect((src, "status"), (other, "in"))      # a port without type takes anything
+        self.assertEqual(tb.msg_connections(), [(src, "freq", dst, "freq"), (src, "status", other, "in")])
+        self.assertEqual(tb.blocks(), [src, dst, other])
+        with tb:
+            post(src, 1.5, "freq")
+            self.assertTrue(wait_until(lambda: dst.freqs == [3.0]))
+        tb.msg_disconnect(src, "freq", dst, "freq")
+        self.assertEqual(tb.msg_connections(), [(src, "status", other, "in")])
+        # a hier block with typed ports: checked outside and inside
+        hier = gr.hier_block2("hier", gr.io_signature(0, 0, 0), gr.io_signature(0, 0, 0))
+        hier.message_port_register_hier_in("freq", type=float)
+        inner = typed_tuner()
+        hier.msg_connect(hier, "freq", inner, "freq")
+        with self.assertRaisesRegex(gr.MessageTypeError, "takes int"):
+            hier.msg_connect(hier, "freq", inner, "careless")
+        with self.assertRaisesRegex(gr.MessageTypeError, "sends str"):
+            tb.msg_connect(src, "status", hier, "freq")
+        tb.msg_connect(src, "freq", hier, "freq")
+        self.assertEqual(hier.msg_connections(), [(hier, "freq", inner, "freq")])
+        self.assertEqual(gr.message_ports(hier).inputs["freq"].type, float)
+
+    def test_086_typed_message_function(self):
+        @gr.message_function("in", "out")
+        def double(freq: float, *, factor=2) -> float:
+            return factor * freq
+
+        @gr.message_function("in", "out")
+        def untyped(msg):
+            return msg
+
+        @gr.message_function("in", "out")
+        def careless(count: int) -> str:
+            return count
+
+        blk = double(factor=3)
+        self.assertEqual(blk.name(), "double")
+        self.assertEqual([gr.message_ports(blk).inputs["in"].type, gr.message_ports(blk).outputs["out"].type],
+                         [float, float])
+        self.assertEqual([port.type for side in gr.message_ports(untyped()) for port in side], [None, None, None])
+        result = gr_unittest.run_block(blk, messages={"in": [1.5, 2]}, timeout=TIMEOUT)
+        self.assertEqual([pmt.to_python(msg) for msg in result.messages["out"]], [4.5, 6])
+        with self.assertRaisesRegex(gr.MessageTypeError, "double.*'in': expected float, received str"):
+            gr_unittest.run_block(double(), messages={"in": ["fast"]}, timeout=TIMEOUT)
+        with self.assertRaisesRegex(gr.MessageTypeError, "publish.*'out': expected str, received int"):
+            gr_unittest.run_block(careless(), messages={"in": [3]}, timeout=TIMEOUT)
+        with self.assertRaisesRegex(TypeError, "gr.message_function: .*set can't be the type of a message"):
+            @gr.message_function("in")
+            def unsupported(msg: set):
+                pass
+        # between a typed handler and a typed output, compared by msg_connect()
+        src, blk, dst = typed_tuner(), double(factor=3), typed_tuner()
+        tb = gr.top_block(raise_block_errors=True)
+        with self.assertRaisesRegex(gr.MessageTypeError, "sends str.*takes float"):
+            tb.msg_connect(src, "status", blk, "in")
+        with self.assertRaisesRegex(gr.MessageTypeError, "sends str.*takes float"):
+            tb.msg_connect(careless(), "out", dst, "freq")
+        tb.msg_connect(src, "freq", blk, "in")
+        tb.msg_connect(blk, "out", dst, "freq")
+        tb.start()
+        post(src, 1.0, "freq")
+        self.assertTrue(wait_until(lambda: dst.freqs == [6.0]))
+        # its error reaches the caller as that of a handler does
+        post(blk, "fast")
+        with self.assertRaises(gr.MessageTypeError) as raised:
+            tb.wait()
+        self.assertIs(raised.exception.block, blk)
+
+    def test_087_publish_of_a_block_that_is_a_pubsub(self):
+        class both(gr.msg_block, pubsub):
+            msg_outputs = {"out": float}
+
+            def __init__(self):
+                gr.msg_block.__init__(self)
+                pubsub.__init__(self)
+
+        blk = both()
+        # blk.publish is that of the block, and checks the type of the port
+        self.assertEqual(both.publish, gr.msg_block.publish)
+        blk.publish("out", 1.5)
+        with self.assertRaisesRegex(gr.MessageTypeError, "both, message port 'out': expected float"):
+            blk.publish("out", "high")
+        # and pubsub.publish(blk, key, function) is the other
+        pubsub.publish(blk, "level", lambda: 7)
+        self.assertEqual(blk["level"], 7)
+
+    # ------------------------------------------------------------------
+    # Typed tag keys and declared tags
+    # ------------------------------------------------------------------
+    def test_090_declared_tags_with_named_ports(self):
+        blk = declaring()
+        self.assertEqual(blk.name(), "declaring")
+        info = gr.tag_info(blk)
+        self.assertEqual(repr(info), "<gr.tag_info of 'declaring': needs [mark: int], emits [seen: float]>")
+        self.assertEqual([tag.key for tag in info.needs + info.emits], [MARK, SEEN_KEY])
+        data = np.arange(10, dtype=F32)
+        # run_block takes the tags by the name of the key or by the gr.tag_key
+        for key in ("mark", MARK):
+            blk = declaring()
+            result = gr_unittest.run_block(blk, data, in_tags=[(3, key, 7), (8, key, 9)], tags=True)
+            np.testing.assert_array_equal(result.data, data)
+            self.assertEqual(blk.read, [("TypedWorkTag", 3, 7), ("TypedWorkTag", 8, 9)])
+            self.assertEqual(sorted(plain(result.tags)),
+                             [(3, "mark", 7), (3, "seen", 3.0), (8, "mark", 9), (8, "seen", 8.0)])
+        # a tag whose value is not of the declared type, and a tag that was not declared
+        with self.assertRaisesRegex(TypeError, "block 'declaring', input 0: the value of a tag 'mark' is int"):
+            gr_unittest.run_block(declaring(), data, in_tags=[(3, "mark", "x")])
+        with self.assertRaisesRegex(ValueError, "'other' is not among the tags.*out_tags: 'seen'"):
+            gr_unittest.run_block(declaring(out_key="other"), data, in_tags=[(3, "mark", 7)])
+        with self.assertRaisesRegex(TypeError, "the value of a tag 'mark' is int, not str"):
+            gr_unittest.run_block(declaring(), data, in_tags=[(3, MARK, "x")])
+
+    def test_091_declared_tags_with_gr_ports(self):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            blk = declaring_ports()
+        self.assertEqual([str(w.message) for w in caught], [])
+        self.assertEqual(blk.name(), "declaring_ports")
+        self.assertEqual(repr(gr.tag_info(blk)),
+                         "<gr.tag_info of 'declaring_ports': needs [0: mark: int], emits [0: twice: int]>")
+        for kwargs in ({}, {"raise_block_errors": True}):
+            blk = declaring_ports()
+            snk = self.run_tagged(blk, **kwargs)
+            self.assertEqual(snk.nitems, NITEMS)
+            self.assertEqual(snk.seen["twice"], [(offset, 2 * offset, float(offset)) for offset in OFFSETS])
+
+        class undeclared(declaring_ports):
+            @gr.ports
+            def work(self, x: F32) -> F32:
+                self.add_tag(0, 0, "other", 1)
+                return x
+
+        blk = undeclared()
+        with self.assertRaisesRegex(ValueError, "block 'undeclared', output 0: a tag 'other'") as raised:
+            self.run_tagged(blk, raise_block_errors=True)
+        self.assertIs(raised.exception.block, blk)
+
+    def test_092_function_blocks_declare_no_tags(self):
+        @gr.sync_function
+        def copy(x: F32) -> F32:
+            return x
+
+        blk = copy()
+        info = gr.tag_info(blk)
+        self.assertFalse(info)
+        self.assertIsNone(info.needs)
+        self.assertIsNone(info.emits)
+        with self.assertRaisesRegex(TypeError, "in_tags"):
+            copy(in_tags={"mark": int})
+        # a block that says nothing may emit anything: nothing is missing behind it
+        src, snk = quiet("src", 0, 1, out_tags=[]), quiet("snk", 1, 0, in_tags=[MARK])
+        tb = gr.top_block()
+        tb.connect(src >> blk >> snk)
+        self.assertEqual(gr.check_tags(tb), [])
+
+    def test_093_declared_tags_of_a_tagged_stream_block(self):
+        tags = PACKET_TAGS
+        expected_read = [("TypedWorkTag", 1, 1, 7), ("TypedWorkTag", 2, 4, 9)]
+        expected_tags = [(0, "packet_len", 2), (1, "mark", 8), (2, "packet_len", 3), (4, "mark", 10)]
+        for declared in ({}, {"in_tags": [MARK], "out_tags": [MARK]},
+                         {"in_tags": {0: {"mark": int}}, "out_tags": {0: [MARK, PACKET_LEN]}}):
+            blk = declaring_packets(**declared)
+            result = gr_unittest.run_block(blk, np.arange(1, 6, dtype=U8), in_tags=tags, tags=True)
+            self.assertEqual(result.data.tolist(), [1, 2, 3, 4, 5])
+            # index counts from the first item of the packet, with typed keys as without
+            self.assertEqual(blk.read, expected_read)
+            self.assertEqual(blk.keys, ["mark"])
+            # the block writes the length tags and copies the tags of the packet, whatever out_tags says
+            self.assertEqual(plain(result.tags), expected_tags)
+            info = gr.tag_info(blk)
+            self.assertEqual(bool(info), bool(declared))
+            if declared:
+                # the length tag is declared with the rest
+                self.assertEqual(info.needs_on(0)["packet_len"].key, PACKET_LEN)
+                self.assertEqual(info.emits_on(0)["packet_len"].key, PACKET_LEN)
+                self.assertEqual(sorted(info.needs_on(0)), ["mark", "packet_len"])
+                self.assertEqual(sorted(info.emits_on(0)), ["mark", "packet_len"])
+        # what the block declares for the length tag itself is kept
+        blk = declaring_packets(in_tags=[gr.tag_key("packet_len", np.uint32)])
+        self.assertEqual(gr.tag_info(blk).needs_on(0)["packet_len"].type, np.uint32)
+        self.assertIsNone(gr.tag_info(blk).emits)
+        # a tag that was not declared, and a value of another type, in a packet
+        blk = declaring_packets(in_tags=[], out_tags=[])
+        with self.assertRaisesRegex(ValueError, "a tag 'mark' is not among the tags.*'packet_len'"):
+            gr_unittest.run_block(blk, np.arange(1, 6, dtype=U8), in_tags=tags)
+        with self.assertRaisesRegex(TypeError, "input 0: the value of a tag 'mark' is int"):
+            gr_unittest.run_block(declaring_packets(), np.arange(1, 6, dtype=U8),
+                                  in_tags=[(0, "packet_len", 5), (1, "mark", 1.5)])
+
+    def test_094_check_tags_before_start(self):
+        src = quiet("src", 0, 1, out_tags=[PACKET_LEN])
+        mid = declaring()
+        snk = quiet("snk", 1, 0, in_tags=[PACKET_LEN, SEEN_KEY, MARK])
+        tb = gr.top_block()
+        tb.connect(src >> mid >> snk)
+        # known before the flowgraph was started: 'mark' is needed twice and emitted by no block
+        self.assertEqual(kinds(gr.check_tags(tb)), [("missing", "declaring", 0, "mark"), ("missing", "snk", 0, "mark")])
+        self.assertEqual(kinds(gr.check_tags(connections=[(c.src, c.dst) for c in tb.connections()])),
+                         [("missing", "declaring", 0, "mark"), ("missing", "snk", 0, "mark")])
+        with self.assertRaisesRegex(ValueError, "needs a tag 'mark'"):
+            gr.check_tags(tb, raise_errors=True)
+        # it follows what is connected now
+        tb.disconnect(src, mid)
+        marking = quiet("marking", 0, 1, out_tags={"mark": str, "packet_len": int})
+        tb.connect(marking, (mid, "x"))
+        self.assertEqual(kinds(gr.check_tags(tb)), [("type", "declaring", 0, "mark"), ("type", "snk", 0, "mark")])
+        tb.disconnect_all()
+        with self.assertRaisesRegex(RuntimeError, "no stream connections"):
+            gr.check_tags(tb)
+        # a list in connect(): the tag is emitted by one of the two blocks that feed the adder
+        both = quiet("both", 2, 1, out_tags=[])
+        tb = gr.top_block()
+        tb.connect([src, quiet("other", 0, 1, out_tags=[])], both, [snk, quiet("end", 1, 0, in_tags=[PACKET_LEN])])
+        self.assertEqual(kinds(gr.check_tags(tb)), [("missing", "snk", 0, "seen"), ("missing", "snk", 0, "mark")])
+        both.set_tag_propagation_policy(gr.TPP_ONE_TO_ONE)
+        self.assertEqual(kinds(gr.check_tags(tb)), [("missing", "snk", 0, "seen"), ("missing", "snk", 0, "mark")])
+        both.set_tag_propagation_policy(gr.TPP_DONT)
+        self.assertEqual(kinds(gr.check_tags(tb)),
+                         [("missing", "end", 0, "packet_len"), ("missing", "snk", 0, "packet_len"),
+                          ("missing", "snk", 0, "seen"), ("missing", "snk", 0, "mark")])
+
+    def test_095_check_tags_inside_hier_blocks(self):
+        def flowgraph(src_tags, inner, depth):
+            tb = gr.top_block()
+            src, snk = quiet("src", 0, 1, out_tags=src_tags), quiet("snk", 1, 0, in_tags=[PACKET_LEN, MARK])
+            hier = wrapped(inner, depth)
+            tb.connect(src, hier, snk)
+            tb.kept = (src, hier, snk)
+            return tb
+
+        for depth in (1, 2):
+            # the block inside says what it emits: what is missing is known through the hier block
+            tb = flowgraph([PACKET_LEN], quiet("inner", out_tags=[]), depth)
+            self.assertEqual(kinds(gr.check_tags(tb)), [("missing", "snk", 0, "mark")])
+            tb = flowgraph([], quiet("inner", out_tags=[MARK]), depth)
+            self.assertEqual(kinds(gr.check_tags(tb)), [("missing", "snk", 0, "packet_len")])
+            # ... and what the block inside needs
+            tb = flowgraph([], quiet("inner", in_tags=[MARK], out_tags=[PACKET_LEN, MARK]), depth)
+            self.assertEqual(kinds(gr.check_tags(tb)), [("missing", "inner", 0, "mark")])
+            # the block inside says nothing: nothing is missing
+            tb = flowgraph([], quiet("inner"), depth)
+            self.assertEqual(gr.check_tags(tb), [])
+            # the same after the flowgraph has run
+            tb = flowgraph([PACKET_LEN], quiet("inner", out_tags=[]), depth)
+            tb.run()
+            self.assertEqual(kinds(gr.check_tags(tb)), [("missing", "snk", 0, "mark")])
+
+        # a hier block that does not list what is inside is a block that said nothing
+        class opaque(gr.hier_block2):
+            def __init__(self):
+                super().__init__("opaque", gr.io_signature(1, 1, 4), gr.io_signature(1, 1, 4))
+                self.inner = quiet("inner", out_tags=[])
+                self.primitive_connect(self.to_basic_block(), 0, self.inner.to_basic_block(), 0)
+                self.primitive_connect(self.inner.to_basic_block(), 0, self.to_basic_block(), 0)
+
+        tb = gr.top_block()
+        src, hier, snk = quiet("src", 0, 1, out_tags=[]), opaque(), quiet("snk", 1, 0, in_tags=[MARK])
+        tb.connect(src, hier, snk)
+        self.assertEqual(gr.check_tags(tb), [])
+
+    def test_096_check_tags_through_a_tagged_stream_block(self):
+        class u8(gr.sync_block):
+            def __init__(self, name, nin=1, nout=1, **tags):
+                super().__init__(name, [U8] * nin, [U8] * nout, **tags)
+
+            def work(self, input_items, output_items):
+                return -1
+
+        src = u8("src", 0, 1, out_tags=[MARK])
+        first = declaring_packets(in_tags=[], out_tags=[SEEN_KEY])
+        second = declaring_packets(in_tags=[MARK, SEEN_KEY], out_tags=[])
+        snk = u8("snk", 1, 0, in_tags=[PACKET_LEN, MARK, SEEN_KEY, gr.tag_key("other", int)])
+        tb = gr.top_block()
+        tb.connect(src >> first >> second >> snk)
+        # the length tag is missing where no block emits it; behind a tagged stream block it is there, and
+        # so are the tags of the packets, which the block copies
+        self.assertEqual(kinds(gr.check_tags(tb)),
+                         [("missing", "declaring_packets", 0, "packet_len"), ("missing", "snk", 0, "other")])
+        self.assertCountEqual([finding.block for finding in gr.check_tags(tb)], [first, snk])
+
+    def test_097_typed_keys_and_tag_t(self):
+        freq = gr.tag_keys.RX_FREQ
+        tag = gr.tag_t(10, freq, 915e6)
+        # a tag made with a gr.tag_key is the tag made with the name of the key
+        self.assertEqual(tag, gr.tag_t(10, "rx_freq", 915e6))
+        self.assertEqual(hash(tag), hash(gr.tag_t(10, "rx_freq", 915e6)))
+        self.assertEqual(repr(tag), "<gr.tag_t offset=10 key=rx_freq value=9.15e+08 srcid=#f>")
+        self.assertNotEqual(tag, gr.tag_t(10, gr.tag_key("rx_freq", int), 915000000))
+        self.assertEqual(gr.tag_t(offset=10, key=freq, value=915e6, srcid="usrp"),
+                         gr.tag_t(10, "rx_freq", 915e6, "usrp"))
+        with self.assertRaisesRegex(TypeError, "tag_t\\(\\): the value of a tag 'rx_freq' is float, not str"):
+            gr.tag_t(10, freq, "high")
+        # ordered by offset, unpacked into the fields, converted to Python values
+        late, early = gr.tag_t(5, MARK, 1), gr.tag_t(2, PACKET_LEN, 4)
+        self.assertEqual(sorted([late, early]), [early, late])
+        offset, key, value, srcid = early
+        self.assertEqual((offset, pmt.to_python(key), PACKET_LEN.to_python(value)), (2, "packet_len", 4))
+        self.assertEqual(gr.tag_to_python(early).key, PACKET_LEN.name)
+        # a value with a type of its own
+        stamp = gr.tag_t(0, gr.tag_keys.RX_TIME, gr.time_tag(5, 0.25))
+        self.assertEqual(stamp, gr.tag_t(0, "rx_time", pmt.make_tuple(pmt.from_uint64(5), pmt.from_double(0.25))))
+        self.assertEqual(repr(stamp), "<gr.tag_t offset=0 key=rx_time value={5 0.25} srcid=#f>")
+        typed = gr.TypedWorkTag(3, stamp, gr.tag_keys.RX_TIME.to_python(stamp.value))
+        self.assertIsInstance(typed, gr.WorkTag)
+        self.assertEqual(typed.value, gr.time_tag(5, 0.25))
+        self.assertEqual((typed.index, typed.offset, typed.key, typed.tag), (3, 0, "rx_time", stamp))
+        self.assertEqual(repr(typed), repr(gr.WorkTag(3, stamp)))
+
+    def test_098_typed_keys_in_the_methods_of_a_block(self):
+        # the methods that take the key of a tag as a str take a gr.tag_key, in every kind of work
+        class methods(gr.sync_block):
+            def __init__(self):
+                super().__init__(in_sig={"x": F32}, out_sig={"y": F32})
+                self.found = []
+
+            def work(self, input_items, output_items):
+                n = len(output_items.y)
+                start = self.nitems_read(0)
+                found = self.get_tags_in_range(0, start, start + n, MARK)
+                assert [tag.offset for tag in found] == [
+                    tag.offset for tag in self.get_tags_in_window(0, 0, n, MARK)]
+                for tag in found:
+                    self.found.append((tag.offset, MARK.to_python(tag.value)))
+                    self.add_item_tag(0, tag.offset, SEEN_KEY, float(tag.offset))
+                    if tag.offset == 1234:
+                        self.add_item_tag(0, tag.offset, SEEN_KEY, "a str")
+                output_items.y[:] = input_items.x
+                return n
+
+        blk = methods()
+        with self.assertRaisesRegex(TypeError, "block 'methods': the value of a tag 'seen' is float") as raised:
+            self.run_tagged(blk, raise_block_errors=True)
+        self.assertIs(raised.exception.block, blk)
+        self.assertEqual(blk.found, [(offset, offset) for offset in OFFSETS if offset <= 1234])
+        # the tags given to run_block and to array_source are checked by their key as well
+        with self.assertRaisesRegex(TypeError, "the value of a tag 'mark' is int, not str 'x'"):
+            gr_unittest.array_source(np.arange(4, dtype=F32), tags=[(0, MARK, "x")])
+        result = gr_unittest.run_block(methods(), np.arange(4, dtype=F32), in_tags=[(2, MARK, 5)], tags=True)
+        self.assertEqual(sorted(plain(result.tags)), [(2, "mark", 5), (2, "seen", 2.0)])
+
+    # ------------------------------------------------------------------
     # The namespace
     # ------------------------------------------------------------------
     def test_040_names(self):
         for name in ('msg_handler', 'pdu_handler', 'msg_block', 'ports', 'vector', 'chain', 'WorkTag',
                      'BlockDefinitionWarning', 'block_methods', 'message_function', 'stream_port'):
             self.assertTrue(hasattr(gr, name), name)
+        for name in ('MessageTypeError', 'Array', 'PDU', 'message_class', 'message_port', 'message_ports',
+                     'tag_key', 'tag_keys', 'time_tag', 'TypedWorkTag', 'declared_tags', 'optional_tag', 'tag_info',
+                     'check_tags'):
+            self.assertTrue(hasattr(gr, name), name)
+        # the modules that only gr itself uses stay out of the way
+        for name in ('_tag_types', 'typing', 'declared_tag', 'tag_finding'):
+            self.assertFalse(hasattr(gr, name) and not name.startswith('_'), name)
         for name in ('tags', 'add_tag', 'publish', 'msg_outputs'):
             self.assertTrue(hasattr(gr.msg_block, name), name)
             self.assertFalse(hasattr(gr, name), name)
