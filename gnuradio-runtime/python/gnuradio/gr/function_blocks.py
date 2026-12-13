@@ -205,6 +205,12 @@ The rules:
   gr.ports has its ports before its __init__ runs; there the sizes are
   passed as in_sig and out_sig to the __init__ of the base class.
 
+Records: a port annotated with a gr.record (a numpy structured dtype)
+carries items with named fields. The function gets a structured array,
+``x["i"]`` being the array of one field, and for such an output it
+returns a structured array of that record or fills the buffer; see
+gr.record.
+
 Explicit signatures: ``in_sig=[...]`` and ``out_sig=[...]`` given to
 the decorator are used in place of the annotations of the inputs and
 of the outputs, so the function needs none.
