@@ -23,6 +23,11 @@ gr.check_tags, with all of the above.
 And the shapes: sliding windows, gr.matrix, port shapes that depend on
 parameters and batched function blocks, beside tags() and add_tag(),
 declared tags, and message ports with types.
+
+And the rest: state= of the function blocks with typed message ports and
+beside declared tags, gr.record streams in a block with gr.MessageIn,
+gr.MessageOut and declared tags, shaped gr.Array messages between port
+attributes, and the attribute state of a block.
 """
 
 import faulthandler
@@ -505,6 +510,61 @@ def blocks_of(x: F32, *, w=6) -> gr.vector(F32, "w"):
 @gr.sync_function(batched=True)
 def gram(x: gr.matrix(F32, "m", "n"), *, m=2, n=3) -> gr.matrix(F32, "m", "m"):
     return x @ np.swapaxes(x, -1, -2)
+
+
+IQ16 = gr.record(i=np.int16, q=np.int16)
+C64 = np.complex64
+
+
+@gr.sync_function(state=lambda: {"total": 0.0, "calls": 0})
+def running_sum(x: F32, *, state) -> F32:
+    """The sum of all items so far: wrong at once if the state were lost or shared."""
+    y = state["total"] + np.cumsum(x, dtype=np.float64)
+    state["total"] = float(y[-1])
+    state["calls"] += 1
+    return y
+
+
+class record_scaler(gr.sync_block):
+    """Records in, complex out; a message port of each direction as an attribute, and declared tags."""
+    scale = gr.MessageIn(int)
+    peak = gr.MessageOut(gr.Array[np.int16, (2,)])
+
+    def __init__(self):
+        super().__init__(in_sig={"x": IQ16}, out_sig={"y": C64}, in_tags=[MARK], out_tags={"scaled": int})
+        self.factor = 1
+        self.read = []
+
+    @scale.handler
+    def set_scale(self, factor):
+        self.factor = factor
+
+    def work(self, input_items, output_items):
+        x = input_items.x
+        for tag in self.tags(0, key=MARK):
+            self.read.append((tag.offset, tag.value, int(x["i"][tag.index])))
+            self.add_tag(0, tag.index, "scaled", tag.value * self.factor)
+        output_items.y[:] = self.factor * (x["i"] + 1j * x["q"])
+        self.peak.publish(np.array([x["i"].max(), x["q"].min()], np.int16))
+        return len(x)
+
+
+class weights_source(gr.msg_block):
+    out = gr.MessageOut(gr.Array[C64, (4, 4)])
+    wide = gr.MessageOut(gr.Array[C64, (2, 8)])
+    real = gr.MessageOut(gr.Array[F32, (4, 4)])
+
+
+class weights_sink(gr.msg_block):
+    in_ = gr.MessageIn(gr.Array[C64, (4, 4)])
+
+    def __init__(self):
+        super().__init__()
+        self.got = []
+
+    @in_.handler
+    def set_weights(self, weights):
+        self.got.append(weights)
 
 
 def kinds(findings):
@@ -1731,6 +1791,246 @@ class test_combined_pmt(gr_unittest.TestCase):
         self.assertEqual(sorted((tag.offset, pmt.to_python(tag.value)) for tag in sink.tags()
                                 if pmt.symbol_to_string(tag.key) == 'mark'), [(1, 3), (2, 14), (5, 31)])
         self.assertEqual([offset for _, offset, _ in reader.read], [3, 14, 31])
+
+    # ------------------------------------------------------------------
+    # state=, gr.record, shaped gr.Array messages and ports as attributes
+    # ------------------------------------------------------------------
+    def test_110_state_of_a_typed_message_function(self):
+        @gr.message_function("in", "out", state=lambda: {"sum": 0.0})
+        def accumulate(x: float, *, state, gain=1.0) -> float:
+            state["sum"] += gain * x
+            return state["sum"]
+
+        @gr.message_function("in", "out", state=list)
+        def pairs(x: float, *, state: list) -> typing.Optional[float]:
+            state.append(x)
+            return sum(state) if len(state) > 1 else None
+
+        @gr.message_function("in", state=lambda rows: {"rows": rows, "got": []})
+        def keep(w: gr.Array[C64, (None, 2)], *, state, rows=2):
+            state["got"].append(w)
+
+        blk = accumulate(gain=2.0)
+        ports = gr.message_ports(blk)
+        self.assertEqual((ports.inputs["in"].type, ports.outputs["out"].type), (float, float))
+        result = gr_unittest.run_block(blk, messages={"in": [1.5, 2]}, timeout=TIMEOUT)
+        self.assertEqual([pmt.to_python(msg) for msg in result.messages["out"]], [3.0, 7.0])
+        self.assertEqual(blk.state, {"sum": 7.0})
+        # a message of another type is refused before the function, and the state, see it
+        other = accumulate()
+        with self.assertRaisesRegex(gr.MessageTypeError, "accumulate.*'in': expected float, received str"):
+            gr_unittest.run_block(other, messages={"in": [1.0, "fast"]}, timeout=TIMEOUT)
+        self.assertEqual(other.state, {"sum": 1.0})
+        self.assertEqual(blk.state, {"sum": 7.0})
+        blk.reset_state()
+        self.assertEqual(blk.state, {"sum": 0.0})
+        # None of an Optional output is a message; the annotation of state is not a message type
+        blk = pairs()
+        result = gr_unittest.run_block(blk, messages={"in": [1.0, 2.0, 3.0]}, timeout=TIMEOUT)
+        self.assertEqual([pmt.to_python(msg) for msg in result.messages["out"]], [None, 3.0, 6.0])
+        self.assertEqual(sorted(port.name for port in gr.message_ports(blk).inputs), ["in", "system"])
+        # the state from a parameter, the message a shaped array
+        blk = keep(rows=3)
+        self.assertEqual(gr.message_ports(blk).inputs["in"].type, gr.Array[C64, (None, 2)])
+        gr_unittest.run_block(blk, messages={"in": [np.arange(6, dtype=C64).reshape(3, 2)]}, timeout=TIMEOUT)
+        self.assertEqual((blk.state["rows"], blk.state["got"][0].shape), (3, (3, 2)))
+        with self.assertRaisesRegex(gr.MessageTypeError, "expected array of complex64 with shape \\(any, 2\\)"):
+            gr_unittest.run_block(keep(), messages={"in": [np.zeros(3, C64)]}, timeout=TIMEOUT)
+        # the message is the positional parameter: it can't be called state
+        with self.assertRaisesRegex(TypeError, "gr.message_function: .*'state' is a positional parameter"):
+            @gr.message_function("in", "out", state=dict)
+            def wrong(state: float) -> float:
+                return state
+        # in a flowgraph, between typed ports that msg_connect() compares
+        src, blk, dst = typed_tuner(), accumulate(gain=3.0), typed_tuner()
+        tb = gr.top_block(raise_block_errors=True)
+        with self.assertRaisesRegex(gr.MessageTypeError, "sends str.*takes float"):
+            tb.msg_connect(src, "status", blk, "in")
+        tb.msg_connect(src, "freq", blk, "in")
+        tb.msg_connect(blk, "out", dst, "freq")
+        tb.start()
+        post(src, 1.0, "freq")
+        post(src, 2.0, "freq")      # typed_tuner sends twice what it gets
+        self.assertTrue(wait_until(lambda: dst.freqs == [6.0, 18.0]))
+        post(blk, "fast")
+        with self.assertRaises(gr.MessageTypeError) as raised:
+            tb.wait()
+        self.assertIs(raised.exception.block, blk)
+        self.assertEqual(blk.state, {"sum": 18.0})
+
+    def test_111_state_beside_declared_tags(self):
+        # a function block with state declares no tags and can add none: the tags pass it, the
+        # check does not look through it, and the state is that of the block
+        blk = running_sum()
+        info = gr.tag_info(blk)
+        self.assertEqual((info.needs, info.emits), (None, None))
+        with self.assertRaisesRegex(TypeError, "in_tags"):
+            running_sum(in_tags=[MARK])
+        tb = gr.top_block()
+        source, reader, sink = tag_source(OFFSETS), declaring(), tag_sink()
+        blk.set_max_noutput_items(64)
+        tb.connect(source >> reader >> blk >> sink)
+        self.assertEqual(gr.check_tags(tb), [])
+        tb.run()
+        self.assertEqual(sink.nitems, NITEMS)
+        self.assertEqual(blk.state["total"], NITEMS * (NITEMS - 1) / 2)
+        self.assertGreater(blk.state["calls"], 1)
+        self.assertEqual([(kind, offset, value) for kind, offset, value in reader.read],
+                         [("TypedWorkTag", offset, offset) for offset in OFFSETS])
+        # the tags of the typed keys behind the block, on the items they were put on
+        self.assertEqual(sink.seen["mark"], [(offset, offset, offset * (offset + 1) / 2) for offset in OFFSETS])
+        self.assertEqual(sink.seen["seen"], [(offset, float(offset), offset * (offset + 1) / 2)
+                                             for offset in OFFSETS])
+        # run_block checks the tags it is given by their key, state or not
+        data = np.arange(4, dtype=F32)
+        result = gr_unittest.run_block(running_sum(), data, in_tags=[(2, MARK, 5)], tags=True)
+        self.assertEqual((result.data.tolist(), plain(result.tags)), ([0.0, 1.0, 3.0, 6.0], [(2, "mark", 5)]))
+        with self.assertRaisesRegex(TypeError, "the value of a tag 'mark' is int, not str 'x'"):
+            gr_unittest.run_block(running_sum(), data, in_tags=[(2, MARK, "x")])
+
+    def test_112_record_stream_with_port_attributes_and_declared_tags(self):
+        data = np.zeros(6, dtype=IQ16)
+        data["i"], data["q"] = np.arange(6) + 1, -10 * (np.arange(6) + 1)
+        blk = record_scaler()
+        streams, messages = gr.stream_ports(blk), gr.message_ports(blk)
+        self.assertEqual((streams.inputs["x"].dtype, streams.outputs["y"].dtype), (IQ16, np.dtype(C64)))
+        self.assertIn("record(i=int16, q=int16)", repr(streams.inputs["x"]))
+        self.assertEqual((messages.inputs["scale"].type, messages.outputs["peak"].type),
+                         (int, gr.Array[np.int16, (2,)]))
+        self.assertEqual((blk.scale.name, blk.peak.direction), ("scale", "output"))
+        info = gr.tag_info(blk)
+        self.assertEqual(([key.name for key in info.needs], [key.name for key in info.emits]), (["mark"], ["scaled"]))
+        result = gr_unittest.run_block(blk, data, in_tags=[(2, MARK, 7)], tags=True, messages={"scale": [3]},
+                                       timeout=TIMEOUT)
+        np.testing.assert_array_equal(result.data, 3 * (data["i"] + 1j * data["q"]).astype(C64))
+        self.assertEqual(blk.read, [(2, 7, 3)])
+        self.assertEqual(sorted(plain(result.tags)), [(2, "mark", 7), (2, "scaled", 21)])
+        peaks = np.array([pmt.to_python(msg) for msg in result.messages["peak"]])
+        self.assertEqual((peaks.dtype, peaks[:, 0].max(), peaks[:, 1].min()), (np.int16, 6, -60))
+        # a tag and a message of another type are refused as in any block
+        with self.assertRaisesRegex(TypeError, "the value of a tag 'mark' is int, not str 'x'"):
+            gr_unittest.run_block(record_scaler(), data, in_tags=[(2, MARK, "x")], timeout=TIMEOUT)
+        with self.assertRaisesRegex(gr.MessageTypeError, "'scale', handler set_scale: expected int, received str"):
+            gr_unittest.run_block(record_scaler(), data, messages={"scale": ["x"]}, timeout=TIMEOUT)
+
+    def test_113_records_are_not_message_types(self):
+        # a record is the item of a stream: as the type of a message it is refused where it is declared
+        refused = "record\\(i=int16, q=int16\\)|dtype\\(\\[\\('i', '<i2'\\), \\('q', '<i2'\\)\\]\\)"
+        for declare in (gr.MessageIn, gr.MessageOut):
+            with self.assertRaisesRegex(TypeError, "(%s) can't be the type of a message" % refused):
+                declare(IQ16)
+        with self.assertRaisesRegex(TypeError, "can't be the type of a message"):
+            class handler(gr.msg_block):
+                @gr.msg_handler("in")
+                def handle(self, value: IQ16):
+                    pass
+        with self.assertRaisesRegex(TypeError, "the type of the message port 'out': .* can't be the type of a "
+                                               "message"):
+            class outputs(gr.msg_block):
+                msg_outputs = {"out": IQ16}
+            outputs()
+        with self.assertRaisesRegex(TypeError, "gr.message_function: .*can't be the type of a message"):
+            @gr.message_function("in", state=list)
+            def function(value: IQ16, *, state):
+                pass
+        # gr.Array takes any numpy dtype, so gr.Array[record] can be declared, as with a structured
+        # dtype of numpy before gr.record; but a uniform vector has no fields, so such an array
+        # can't be sent: publish() says so, with a TypeError
+        self.assertEqual(gr.Array[IQ16], gr.Array[np.dtype([("i", np.int16), ("q", np.int16)])])
+
+        class sender(gr.msg_block):
+            out = gr.MessageOut(gr.Array[IQ16])
+            pdu = gr.MessageOut(gr.PDU[IQ16])
+            anything = gr.MessageOut()
+
+        blk = sender()
+        for port in (blk.out, blk.anything):
+            with self.assertRaisesRegex(TypeError, "publish\\(\\): can't convert the ndarray for port '%s' to a PMT: "
+                                                   "unsupported numpy array dtype" % port.name):
+                port.publish(np.zeros(3, dtype=IQ16))
+        with self.assertRaisesRegex(gr.MessageTypeError, "message port 'pdu': no uniform vector type"):
+            blk.pdu.publish(({}, np.zeros(3, dtype=IQ16)))
+
+    def test_114_shaped_arrays_between_port_attributes(self):
+        src, dst, tb = weights_source(), weights_sink(), gr.top_block(raise_block_errors=True)
+        self.assertEqual((src.out.type, dst.in_.type, dst.in_.name), (gr.Array[C64, (4, 4)],) * 2 + ("in_",))
+        with self.assertRaises(gr.MessageTypeError) as raised:
+            tb.msg_connect(src.wide, dst.in_)
+        self.assertEqual(str(raised.exception),
+                         "msg_connect: the message port 'wide' of weights_source 'weights_source' sends array of "
+                         "complex64 with shape (2, 8), and the message port 'in_' of weights_sink 'weights_sink' "
+                         "takes array of complex64 with shape (4, 4)")
+        with self.assertRaisesRegex(gr.MessageTypeError, "sends array of float32 with shape \\(4, 4\\)"):
+            tb.msg_connect(src.real, dst.in_)
+        self.assertEqual(tb.msg_connections(), [])
+        tb.msg_connect(src.out, dst.in_)
+        self.assertEqual([(c.src is src, c.src_port, c.dst is dst, c.dst_port) for c in tb.msg_connections()],
+                         [(True, "out", True, "in_")])
+        weights = (np.arange(16) + 1j).astype(C64).reshape(4, 4)
+        tb.start()
+        src.out.publish(weights)
+        src.out.publish(np.asfortranarray(weights.T))
+        self.assertTrue(wait_until(lambda: len(dst.got) == 2))
+        tb.stop()
+        tb.wait()
+        self.assertEqual([(got.shape, got.dtype) for got in dst.got], [((4, 4), np.dtype(C64))] * 2)
+        np.testing.assert_array_equal(dst.got[0], weights)
+        np.testing.assert_array_equal(dst.got[1], weights.T)
+        # publish() checks the shape of the port; what arrives from elsewhere is checked by the handler
+        with self.assertRaisesRegex(gr.MessageTypeError, "message port 'out': expected array of complex64 with "
+                                                         "shape \\(4, 4\\), received .* with shape \\(2, 8\\)"):
+            src.out.publish(weights.reshape(2, 8))
+        with self.assertRaisesRegex(gr.MessageTypeError, "'in_', handler set_weights: expected array of complex64 "
+                                                         "with shape \\(4, 4\\)"):
+            gr_unittest.run_block(weights_sink(), messages={"in_": [np.zeros(8, C64)]}, timeout=TIMEOUT)
+
+    def test_115_state_and_port_attributes_do_not_clash(self):
+        # state is an attribute of the blocks that a function block decorator made with state=,
+        # and of no other block: a class may call a message port state
+        class machine(gr.msg_block):
+            state = gr.MessageIn(str)
+            reset_state = gr.MessageOut(str)
+
+            @state.handler
+            def set_state(self, state):
+                self.reset_state.publish("was " + state)
+
+        blk = machine()
+        self.assertEqual((blk.state.name, blk.state.type, blk.reset_state.direction), ("state", str, "output"))
+        result = gr_unittest.run_block(blk, messages={"state": ["idle"]}, timeout=TIMEOUT)
+        self.assertEqual([pmt.to_python(msg) for msg in result.messages["reset_state"]], ["was idle"])
+        for base in (gr.sync_block, gr.basic_block, gr.msg_block, gr.hier_block2, gr.top_block):
+            self.assertFalse(hasattr(base, "state") or hasattr(base, "reset_state"), base.__name__)
+        # the classes of function blocks have no message port attributes, and their state is no port
+        blk = running_sum()
+        self.assertEqual(blk.state, {"total": 0.0, "calls": 0})
+        self.assertEqual(sorted(port.name for side in gr.message_ports(blk) for port in side), ["system"])
+        self.assertFalse(any(isinstance(value, (gr.MessageIn, gr.MessageOut))
+                             for cls in type(blk).__mro__ for value in vars(cls).values()))
+
+        # a class derived from one may add ports, whose handlers see the state
+        class controlled(running_sum):
+            total = gr.MessageIn(float)
+
+            @total.handler
+            def set_total(self, total):
+                self.state["total"] = total
+
+        blk = controlled()
+        result = gr_unittest.run_block(blk, np.ones(5, F32), messages={"total": [100.0]}, timeout=TIMEOUT)
+        self.assertEqual((result.data.tolist(), blk.state["total"]), ([101.0, 102.0, 103.0, 104.0, 105.0], 105.0))
+        # but not ports under the two names the block has: both are refused, with what to write instead
+        with self.assertRaisesRegex(TypeError, "the block has an attribute 'reset_state' already.*"
+                                               "reset_state_port = gr.MessageIn\\(..., name='reset_state'\\)"):
+            class hides_reset(running_sum):
+                reset_state = gr.MessageIn(float)
+
+        class hides_state(running_sum):
+            state = gr.MessageIn(float)
+
+        with self.assertRaisesRegex(AttributeError, "state is the input message port 'state' and can't be set.*"
+                                                    "state_port = gr.MessageIn\\(..., name='state'\\)"):
+            hides_state()
 
     # ------------------------------------------------------------------
     # The namespace
