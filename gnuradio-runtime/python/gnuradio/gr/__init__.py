@@ -69,7 +69,9 @@ and gr.pdu_handler (message handlers by decorator), gr.block_methods
 self.tags() in work), gr.message_ports, gr.message_class, gr.PDU and
 gr.Array (types for message ports, declared by the annotation of a
 handler and by msg_outputs; a gr.MessageTypeError for a message of
-another type), gr.tag_key and gr.tag_keys (keys of stream tags that say
+another type), gr.MessageIn and gr.MessageOut (message ports as
+attributes of the class, for msg_connect(a.out, b.input) and for type
+checkers), gr.tag_key and gr.tag_keys (keys of stream tags that say
 the type of the value), gr.declared_tags, gr.tag_info and gr.check_tags
 (the tags a block declares with in_tags and out_tags), gr.timer,
 gr.logging_handler, gr.deprecated, gr.version_info, and
@@ -114,6 +116,7 @@ from ._timer import *
 from ._logging_handler import *
 from ._deprecation import *
 from ._msg_types import MessageTypeError, Array, PDU, message_port, message_ports, message_class
+from ._port_attributes import MessageIn, MessageOut
 
 log = gr.logger("log")
 log.set_level(prefs().get_string("LOG", "log_level", "notset"))

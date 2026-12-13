@@ -17,6 +17,7 @@ gr_python_install(
           _timer.py
           _logging_handler.py
           _msg_types.py
+          _port_attributes.py
           block_methods.py
           _test_helpers.py
           declared_tags.py
@@ -80,6 +81,7 @@ if(ENABLE_TESTING)
                             qa_pathlike.py
                             qa_per_item.py
                             qa_perf_counters.py
+                            qa_port_attributes.py
                             qa_port_info.py
                             qa_ports.py
                             qa_prefs.py
