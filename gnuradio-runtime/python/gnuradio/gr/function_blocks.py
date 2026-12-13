@@ -230,6 +230,98 @@ the function on every call::
 Every block class also takes ``name=``, the name of the block, which
 is the name of the function otherwise.
 
+State kept between calls: ``state=`` of a decorator is a function (or a
+class) that makes the state of one block. It is called once for every
+block that is made, and what it returns is handed to the function on
+every call as the keyword-only parameter ``state``, for the function
+to change in place:
+
+    >>> @gr.sync_function(state=lambda: {"last": 0.0})
+    ... def differ(x: numpy.float32, *, state) -> numpy.float32:
+    ...     y = numpy.diff(x, prepend=state["last"])
+    ...     state["last"] = x[-1]
+    ...     return y
+    >>> a, b = differ(), differ()
+    >>> data = numpy.array([1, 3, 6, 10], dtype=numpy.float32)
+    >>> gr_unittest.run_block(a, data).tolist()
+    [1.0, 2.0, 3.0, 4.0]
+    >>> a.state, b.state
+    ({'last': 10.0}, {'last': 0.0})
+
+A source that counts is the same thing:
+
+    >>> @gr.source_function(state=lambda first: {"next": first})
+    ... def counter(n, *, first=0, state) -> numpy.int32:
+    ...     value = state["next"]
+    ...     state["next"] += n
+    ...     return numpy.arange(value, value + n, dtype=numpy.int32)
+    >>> gr_unittest.run_block(counter(first=5), max_items=4).tolist()
+    [5, 6, 7, 8]
+
+The rules:
+
+- state= must be callable: a function, a lambda, or a class such as
+  ``dict``, ``list`` or a dataclass with default values. A value (a
+  dict, an array) is a TypeError: it would be one object shared by all
+  the blocks made from the function, which is what a mutable default
+  value or a variable around the function gives, and the mistake this
+  is there to prevent.
+- The function that makes the state may take parameters of the block
+  by name, as a size that is a function does: it is called with the
+  values the block was made with, ``state=lambda taps:
+  numpy.zeros(len(taps) - 1)``. Its parameters that have a default
+  value are left alone; any other name is a TypeError when the
+  function is decorated.
+- The decorated function must have the keyword-only parameter
+  ``state`` without a default value (its annotation, if any, is not
+  read). With state= that name is taken: a positional parameter (a
+  port) or a parameter of the block called state is a TypeError when
+  the function is decorated, and so is a parameter called
+  reset_state.
+- The state is whatever object was returned, and the function keeps
+  things by changing it: ``state["last"] = ...``, ``state[:] = ...``,
+  ``state.count += 1``. Assigning to the name state inside the
+  function changes nothing, so a state that cannot be changed in
+  place (None, a number, a str) is a TypeError when the block is
+  made.
+- ``blk.state`` is the state of a block, to look at in a test or to
+  set. ``blk.reset_state()`` makes a new one, from the present values
+  of the parameters, and returns it.
+- The state belongs to the block and not to a run: starting the
+  flowgraph again, or running the block a second time, goes on with
+  the state as it was left. Call reset_state() between the runs if
+  each is to start afresh.
+- The function is called from the thread of the block, one call at a
+  time, so it needs no lock for its state. Reading blk.state from
+  another thread while the flowgraph runs sees it between or in the
+  middle of calls; assigning blk.state or calling reset_state() takes
+  effect at the next call.
+- With per_item=True the state is passed to every call, that is for
+  every item; with window= once per call with all frames. A
+  gr.decim_function, a gr.interp_function, a gr.sink_function and a
+  gr.message_function take state= in the same way.
+- Not with batched=True (a TypeError): such a function is called a
+  second time with the same items while the block checks it, and has
+  to give the same result both times.
+- ``differ.function(x, state={"last": 0.0})`` calls the function
+  itself, for a test without a block.
+
+A dataclass says what is in the state:
+
+    >>> import dataclasses
+    >>> @dataclasses.dataclass
+    ... class average:
+    ...     total: float = 0.0
+    ...     count: int = 0
+    >>> @gr.sink_function(state=average)
+    ... def mean(x: numpy.float32, *, state):
+    ...     state.total += float(x.sum())
+    ...     state.count += len(x)
+    >>> blk = mean()
+    >>> gr_unittest.run_block(blk, data)
+    >>> blk.state
+    average(total=20.0, count=4)
+
 The class: a subclass of gr.sync_block, gr.decim_block or
 gr.interp_block (gr.basic_block for gr.message_function) that carries
 the name, qualified name, module and docstring of the function. The
@@ -238,13 +330,16 @@ calling it directly, as in a test. The ports found are available as
 ``cls.work.__gr_ports__`` (provisional, see gr.ports).
 
 What a function block cannot do: it has no self, so stream tags,
-message ports next to stream ports, history (other than window=) and
-state kept between calls are not available. Tags on the input are
+message ports next to stream ports and history (other than window=)
+are not available; state kept between calls only as state= provides
+it. Tags on the input are
 passed on to the outputs as for any block (at the block's rate), the
 function does not see them. Write a class with gr.ports on work for
 those. Blocks that are not of a fixed rate are written as a
 gr.basic_block with gr.ports on general_work. Only plain functions
-(def or lambda) are accepted, not generators or callable objects.
+(def or lambda) are accepted, not generators or callable objects
+(bound methods, functools.partial, instances with __call__): the
+state of one of those would be shared by every block made from it.
 Copying and pickling of the blocks is not supported, as for any Python
 block.
 """
@@ -289,11 +384,13 @@ def _plain_function(decorator, fn, usage):
                             decorator, fn.__qualname__))
 
 
-def _split_parameters(decorator, fn):
+def _split_parameters(decorator, fn, state=None):
     """
     Return the parameters of fn as three lists: positional ones,
     keyword-only ones without default, and keyword-only ones with a
-    default (the block parameters); annotations evaluated.
+    default (the block parameters); annotations evaluated. With state
+    (the function given as state= to the decorator) the keyword-only
+    parameter 'state' of fn is checked and left out of the lists.
     """
     name = fn.__qualname__
     try:
@@ -306,13 +403,27 @@ def _split_parameters(decorator, fn):
             decorator, name, type(e).__name__, e)) from None
 
     positional, outputs, params = [], [], []
+    has_state = False
     for p in sig.parameters.values():
         if p.kind in (_inspect.Parameter.VAR_POSITIONAL, _inspect.Parameter.VAR_KEYWORD):
             raise TypeError("{}: {}(): '{}{}' is not supported, every port and every parameter needs a "
                             "parameter of its own".format(
                                 decorator, name, '*' if p.kind is _inspect.Parameter.VAR_POSITIONAL else '**',
                                 p.name))
-        if p.kind is _inspect.Parameter.KEYWORD_ONLY:
+        if state is not None and p.name == 'state':
+            if p.kind is not _inspect.Parameter.KEYWORD_ONLY:
+                raise TypeError("{0}: {1}(): with state= the function gets the state of the block as the "
+                                "keyword-only parameter 'state', but 'state' is a positional parameter here, "
+                                "that is an input port. Move it behind a '*', as in def {2}(x, *, state), or "
+                                "rename the port".format(decorator, name, fn.__name__))
+            if p.default is not _EMPTY:
+                raise TypeError("{0}: {1}(): with state= the function gets the state of the block as the "
+                                "keyword-only parameter 'state', but 'state={3!r}' has a default value here, "
+                                "which makes it a parameter of the block of the same name. Write it without "
+                                "a default, as in def {2}(x, *, state), or rename the parameter".format(
+                                    decorator, name, fn.__name__, p.default))
+            has_state = True
+        elif p.kind is _inspect.Parameter.KEYWORD_ONLY:
             (outputs if p.default is _EMPTY else params).append(p)
         elif p.default is not _EMPTY:
             raise TypeError("{0}: {1}(): parameter '{2}' has a default value. A positional parameter is an "
@@ -323,13 +434,97 @@ def _split_parameters(decorator, fn):
     if positional and positional[0].name == 'self':
         raise TypeError("{}: {}() takes self, but a function block is a plain function without it. In a "
                         "class, decorate its work method with gr.ports instead".format(decorator, name))
+    if state is not None and not has_state:
+        raise TypeError("{0}: {1}(): with state= the function gets the state of the block as the keyword-only "
+                        "parameter 'state', which {1}() does not have. Add it, as in def {2}({3}*, state)".format(
+                            decorator, name, fn.__name__, ''.join(p.name + ', ' for p in positional)))
     return sig, positional, outputs, params
 
 
-def _check_parameters(decorator, fn, base, params):
+# What a state must not be: it is handed to the function, which can only
+# keep something between calls by changing the object it is given.
+_IMMUTABLE = (type(None), bool, int, float, complex, str, bytes, _numpy.generic)
+
+
+def _state_option(decorator, state, batched=False):
+    """The state= argument of a decorator, checked: the function that makes the state, or None."""
+    if state is _UNSET:
+        return None
+    if not callable(state):
+        raise TypeError("{0}: state must be a function (or a class) that makes the state of one block, as in "
+                        "state=lambda: {{'last': 0.0}} or state=dict, not {1!r}: one value would be shared "
+                        "by all the blocks made from the function".format(decorator, state))
+    if batched:
+        raise TypeError("{}: batched=True cannot be combined with state=. A batched function is called a "
+                        "second time with the same items while the block checks it, and must give the same "
+                        "result each time, which a function that keeps state does not. Leave batched out; "
+                        "without per_item the function gets all items in one call anyway".format(decorator))
+    return state
+
+
+def _state_parameters(decorator, fn, state, params):
+    """
+    The names of the block parameters that the function that makes the
+    state takes: its parameters without a default value, which must be
+    parameters of the block.
+    """
+    try:
+        parameters = _inspect.signature(state).parameters.values()
+    except (TypeError, ValueError):
+        # dict, list and other built-in types: called without arguments
+        return ()
+    known = [p.name for p in params]
+    names = []
+    for p in parameters:
+        if p.default is not _EMPTY or p.kind in (_inspect.Parameter.VAR_POSITIONAL,
+                                                 _inspect.Parameter.VAR_KEYWORD):
+            continue
+        if p.kind is _inspect.Parameter.POSITIONAL_ONLY or p.name not in known:
+            raise TypeError(
+                "{0}: {1}(): the function given as state= is called once for every block with the "
+                "parameters of the block that it names, but its parameter '{2}' is not a parameter of the "
+                "block: {1}() has {3}. A parameter of the block is a keyword-only parameter with a default "
+                "value, as in def {4}(..., *, {2}=1, state)".format(
+                    decorator, fn.__qualname__, p.name,
+                    "the parameter{} {}".format('' if len(known) == 1 else 's', _listed(params))
+                    if known else "none", fn.__name__))
+        names.append(p.name)
+    return tuple(names)
+
+
+def _state_methods(fn, state, names):
+    """
+    make_state(blk), which returns a new state for a block from its
+    present parameters, and the reset_state method of the block class.
+    """
+    def make_state(self):
+        value = state(**dict((name, getattr(self, name)) for name in names))
+        if isinstance(value, _IMMUTABLE):
+            raise TypeError(
+                "{}(): the function given as state= returned {!r}, which cannot be changed in place, so "
+                "nothing would be kept between the calls. Return an object that holds the state: a dict, a "
+                "list, a numpy array, an instance of a class".format(fn.__name__, value))
+        return value
+
+    def reset_state(self):
+        """
+        Give the block a new state, made as when the block was made
+        but with the present values of its parameters, and return it.
+        The function gets it from its next call on.
+        """
+        self.state = make_state(self)
+        return self.state
+
+    reset_state.__qualname__ = fn.__qualname__ + '.reset_state'
+    reset_state.__module__ = fn.__module__
+    return make_state, reset_state
+
+
+def _check_parameters(decorator, fn, base, params, state=None):
     """Refuse block parameters whose name the block needs itself."""
     for p in params:
         if p.name in ('name', 'function', 'gateway', 'msg_handlers') or p.name.startswith('_') or \
+                (state is not None and p.name in ('state', 'reset_state')) or \
                 hasattr(base, p.name) or hasattr(_gateway.block_gateway, p.name):
             raise TypeError("{}: {}(): the parameter '{}' cannot be a parameter of the block, because "
                             "the block has an attribute of that name itself (or the name starts with "
@@ -365,7 +560,7 @@ def _resolve_annotation(annotation, values, what):
     return annotation
 
 
-def _parameter_sites(decorator, fn, in_sig, out_sig, sizes):
+def _parameter_sites(decorator, fn, in_sig, out_sig, sizes, state=None):
     """
     Find what depends on the parameters of the block: port types such
     as gr.vector(numpy.float32, "n") in the annotations or in in_sig and
@@ -374,7 +569,7 @@ def _parameter_sites(decorator, fn, in_sig, out_sig, sizes):
     list of (what, type or size), and the parameters of the block.
     """
     name = fn.__qualname__
-    sig, positional, outputs, params = _split_parameters(decorator, fn)
+    sig, positional, outputs, params = _split_parameters(decorator, fn, state)
     sites = []
     for which, given, ports in (('in_sig', in_sig, positional), ('out_sig', out_sig, outputs)):
         if given is _UNSET:
@@ -429,14 +624,14 @@ def _listed(params):
     return ', '.join("'{}'".format(p.name) for p in params)
 
 
-def _ports_signature(decorator, fn, in_sig, out_sig, source, values=None):
+def _ports_signature(decorator, fn, in_sig, out_sig, source, values=None, state=None):
     """
     The signature of the work method for fn, for gr.ports to read: self,
     then the port parameters of fn, annotated from in_sig and out_sig
     where those were given. Also returns the block parameters of fn.
     """
     name = fn.__qualname__
-    sig, positional, outputs, params = _split_parameters(decorator, fn)
+    sig, positional, outputs, params = _split_parameters(decorator, fn, state)
 
     if in_sig is not _UNSET:
         types = _signature_types(decorator, fn, 'in_sig', in_sig, values)
@@ -683,17 +878,24 @@ def _batched_work(loop):
 
 
 def _work_method(decorator, fn, in_sig, out_sig, source=False, per_item=False, window=None, values=None,
-                 batched=False):
+                 batched=False, state=None):
     """
     The work method of the block class for fn: fn behind a method that
     drops self and adds the block parameters, decorated with gr.ports.
     values: the values of the block parameters, for the shapes that
-    depend on them; None if none does.
+    depend on them; None if none does. state: the function that makes
+    the state of a block, if the function is to get that.
     """
-    signature, out_names, params = _ports_signature(decorator, fn, in_sig, out_sig, source, values)
+    signature, out_names, params = _ports_signature(decorator, fn, in_sig, out_sig, source, values, state)
     names = tuple(p.name for p in params)
 
-    if names:
+    if state is not None:
+        def work(self, *args, **kwargs):
+            for name in names:
+                kwargs[name] = getattr(self, name)
+            kwargs['state'] = self.state
+            return fn(*args, **kwargs)
+    elif names:
         def work(self, *args, **kwargs):
             for name in names:
                 kwargs[name] = getattr(self, name)
@@ -734,11 +936,20 @@ def _work_method(decorator, fn, in_sig, out_sig, source=False, per_item=False, w
     return method, params
 
 
-def _block_class(decorator, fn, base, params, init_block, namespace, check=True):
-    """Make the block class for fn; init_block(self, name) calls __init__ of base."""
+def _block_class(decorator, fn, base, params, init_block, namespace, check=True, state=None):
+    """
+    Make the block class for fn; init_block(self, name) calls __init__
+    of base. state: the function that makes the state of a block, if
+    the blocks have one.
+    """
     if check:
-        _check_parameters(decorator, fn, base, params)
+        _check_parameters(decorator, fn, base, params, state)
     defaults = dict((p.name, p.default) for p in params)
+    namespace = dict(namespace)
+    make_state = None
+    if state is not None:
+        make_state, namespace['reset_state'] = _state_methods(
+            fn, state, _state_parameters(decorator, fn, state, params))
 
     def __init__(self, *args, **kwargs):
         if args:
@@ -755,11 +966,13 @@ def _block_class(decorator, fn, base, params, init_block, namespace, check=True)
                     fn.__name__, key, ', '.join(list(defaults) + ['name'])))
         for key, value in defaults.items():
             setattr(self, key, kwargs.get(key, value))
+        if make_state is not None:
+            # The state of this block, made from its parameters
+            self.state = make_state(self)
         init_block(self, name)
 
     __init__.__qualname__ = fn.__qualname__ + '.__init__'
     __init__.__module__ = fn.__module__
-    namespace = dict(namespace)
     namespace.update(
         __init__=__init__,
         __doc__=fn.__doc__,
@@ -801,7 +1014,7 @@ def _fixed_parameter(fn, name, names, resolve):
                                   "block depends on: fixed when the block is made.")
 
 
-def _function_class(decorator, fn, in_sig, out_sig, sizes, build):
+def _function_class(decorator, fn, in_sig, out_sig, sizes, build, state=None):
     """
     Make the block class for fn. build(values) returns (base class,
     init_block, namespace) for _block_class, given the values of the
@@ -812,10 +1025,10 @@ def _function_class(decorator, fn, in_sig, out_sig, sizes, build):
     and subclasses of it, made when a block needs them. Calling the
     class returned gives a block of the class that fits the arguments.
     """
-    sites, params = _parameter_sites(decorator, fn, in_sig, out_sig, sizes)
+    sites, params = _parameter_sites(decorator, fn, in_sig, out_sig, sizes, state)
     if not sites:
         base, init_block, namespace = build(None)
-        return _block_class(decorator, fn, base, params, init_block, namespace)
+        return _block_class(decorator, fn, base, params, init_block, namespace, state=state)
 
     defaults = dict((p.name, p.default) for p in params)
 
@@ -834,7 +1047,7 @@ def _function_class(decorator, fn, in_sig, out_sig, sizes, build):
         for name in (site.parameters if isinstance(site, _parameter_vector)
                      else _gateway._size_parameters(site)):
             namespace[name] = _fixed_parameter(fn, name, tuple(defaults), resolve)
-    template = _block_class(decorator, fn, base, params, init_block, namespace)
+    template = _block_class(decorator, fn, base, params, init_block, namespace, state=state)
     classes = {default_key: template}
 
     def __new__(cls, *args, **kwargs):
@@ -849,7 +1062,8 @@ def _function_class(decorator, fn, in_sig, out_sig, sizes, build):
             if cls is None:
                 base, init_block, namespace = build(values)
                 cls = classes[key] = _block_class(decorator, fn, template, params, init_block,
-                                                  dict(namespace, _gr_shape_class_key=key), check=False)
+                                                  dict(namespace, _gr_shape_class_key=key), check=False,
+                                                  state=state)
         elif key != cls._gr_shape_class_key:
             raise TypeError("{0}: this class has the ports and the rate of one set of parameters and "
                             "cannot make a block for others ({1}); call {0}() itself".format(
@@ -890,9 +1104,10 @@ def _window_options(decorator, window, hop, skip_startup):
 
 
 def _sync_class(decorator, fn, in_sig, out_sig, check=None, per_item=False, window=_UNSET, hop=_UNSET,
-                skip_startup=False, batched=False):
+                skip_startup=False, batched=False, state=_UNSET):
     _plain_function(decorator, fn, "as in '@{}' above a def".format(decorator))
     options = _window_options(decorator, window, hop, skip_startup)
+    state = _state_option(decorator, state, batched)
 
     def build(values):
         window = options
@@ -902,7 +1117,8 @@ def _sync_class(decorator, fn, in_sig, out_sig, check=None, per_item=False, wind
                 window[which] = _gateway._resolve_size(window[which], values,
                                                        "{}(): {}".format(fn.__qualname__, which))
         work, params = _work_method(decorator, fn, in_sig, out_sig, source=check == 'source',
-                                    per_item=per_item, window=window, values=values, batched=batched)
+                                    per_item=per_item, window=window, values=values, batched=batched,
+                                    state=state)
         info = work.__gr_ports__
         if check == 'source' and info.in_names:
             raise TypeError("{}: {}() has input ports ({}), which a source cannot have; use "
@@ -922,11 +1138,12 @@ def _sync_class(decorator, fn, in_sig, out_sig, check=None, per_item=False, wind
         return _gateway.sync_block, lambda self, name: _gateway.sync_block.__init__(self, name), {'work': work}
 
     return _function_class(decorator, fn, in_sig, out_sig,
-                           [(which, options[which]) for which in ('window', 'hop')] if options else [], build)
+                           [(which, options[which]) for which in ('window', 'hop')] if options else [], build,
+                           state)
 
 
 def sync_function(function=None, *, in_sig=_UNSET, out_sig=_UNSET, per_item=False, window=_UNSET, hop=_UNSET,
-                  skip_startup=False, batched=False):
+                  skip_startup=False, batched=False, state=_UNSET):
     """
     Make a gr.sync_block class from a function: one output item for
     each input item.
@@ -1028,15 +1245,32 @@ def sync_function(function=None, *, in_sig=_UNSET, out_sig=_UNSET, per_item=Fals
 
     See the module gnuradio.gr.function_blocks for the rules.
 
-    Not available in the function: self, and with it tags, messages and
-    state. See the module gnuradio.gr.function_blocks and gr.ports.
+    state= gives every block made from the function a state of its
+    own, kept between the calls: a function (or a class) that is
+    called once per block, with the parameters of the block that it
+    names, and whose result the function gets on every call as the
+    keyword-only parameter state, to change in place::
+
+        @gr.sync_function(state=lambda: {"last": 0.0})
+        def differ(x: np.float32, *, state) -> np.float32:
+            y = np.diff(x, prepend=state["last"])
+            state["last"] = x[-1]
+            return y
+
+    ``blk.state`` is the state of a block and ``blk.reset_state()``
+    makes a new one; a flowgraph that is started again goes on with
+    the state as it is. Not with batched=True. See the module
+    gnuradio.gr.function_blocks for the rules.
+
+    Not available in the function: self, and with it tags and
+    messages. See the module gnuradio.gr.function_blocks and gr.ports.
     """
     return _decorator(lambda fn, **options: _sync_class('gr.sync_function', fn, **options),
                       function, dict(in_sig=in_sig, out_sig=out_sig, per_item=per_item, window=window, hop=hop,
-                                     skip_startup=skip_startup, batched=batched))
+                                     skip_startup=skip_startup, batched=batched, state=state))
 
 
-def source_function(function=None, *, out_sig=_UNSET):
+def source_function(function=None, *, out_sig=_UNSET, state=_UNSET):
     """
     Make a source block class (a gr.sync_block without inputs) from a
     function.
@@ -1052,14 +1286,24 @@ def source_function(function=None, *, out_sig=_UNSET):
     wanted. Returning no items makes the scheduler call again after a
     pause. Otherwise as gr.sync_function, except that there is no
     per_item: a source has no input items to be called for.
+
+    With state= every block has a state of its own that the function
+    gets as the keyword-only parameter state, as for gr.sync_function;
+    a source that goes on where its last call ended::
+
+        @gr.source_function(state=lambda: {"next": 0})
+        def counter(n, *, state) -> np.int32:
+            first = state["next"]
+            state["next"] += n
+            return np.arange(first, first + n, dtype=np.int32)
     """
     return _decorator(lambda fn, **options: _sync_class('gr.source_function', fn, _UNSET, check='source',
                                                         **options),
-                      function, dict(out_sig=out_sig))
+                      function, dict(out_sig=out_sig, state=state))
 
 
 def sink_function(function=None, *, in_sig=_UNSET, per_item=False, window=_UNSET, hop=_UNSET,
-                  skip_startup=False):
+                  skip_startup=False, state=_UNSET):
     """
     Make a sink block class (a gr.sync_block without outputs) from a
     function.
@@ -1074,16 +1318,17 @@ def sink_function(function=None, *, in_sig=_UNSET, per_item=False, window=_UNSET
     function is called once per item, with one item of each input, and
     returns None each time. With window=, hop= and skip_startup= the
     function gets frames of the input, as described for
-    gr.sync_function. Otherwise as gr.sync_function.
+    gr.sync_function. Otherwise as gr.sync_function, including state=,
+    the way for a sink to keep what it has seen (``blk.state``).
     """
     return _decorator(lambda fn, **options: _sync_class('gr.sink_function', fn, out_sig=_UNSET, check='sink',
                                                         **options),
                       function, dict(in_sig=in_sig, per_item=per_item, window=window, hop=hop,
-                                     skip_startup=skip_startup))
+                                     skip_startup=skip_startup, state=state))
 
 
 def decim_function(function=None, *, decim=_UNSET, in_sig=_UNSET, out_sig=_UNSET, per_item=False,
-                   batched=False):
+                   batched=False, state=_UNSET):
     """
     Make a gr.decim_block class from a function: one output item for
     every decim input items.
@@ -1102,28 +1347,29 @@ def decim_function(function=None, *, decim=_UNSET, in_sig=_UNSET, out_sig=_UNSET
     parameter of the block, or a function of parameters, as the length
     of a gr.vector may: ``@gr.decim_function(decim="factor")`` with
     ``def f(x: np.float32, *, factor=4)``. Otherwise as
-    gr.sync_function.
+    gr.sync_function, including state= (not with batched=True).
     """
-    def make(fn, decim, in_sig, out_sig, per_item, batched):
+    def make(fn, decim, in_sig, out_sig, per_item, batched, state):
         if not _gateway._is_parameter_size(decim):
             decim = _rate('gr.decim_function', 'decim', decim)
         _plain_function('gr.decim_function', fn, "as in '@gr.decim_function(decim=4)' above a def")
+        state = _state_option('gr.decim_function', state, batched)
 
         def build(values):
             rate = _gateway._resolve_size(decim, values or {}, "{}(): decim".format(fn.__qualname__))
             work, params = _work_method('gr.decim_function', fn, in_sig, out_sig, per_item=per_item,
-                                        values=values, batched=batched)
+                                        values=values, batched=batched, state=state)
             return (_gateway.decim_block,
                     lambda self, name: _gateway.decim_block.__init__(self, name, decim=rate), {'work': work})
 
-        return _function_class('gr.decim_function', fn, in_sig, out_sig, [('decim', decim)], build)
+        return _function_class('gr.decim_function', fn, in_sig, out_sig, [('decim', decim)], build, state)
 
     return _decorator(make, function, dict(decim=decim, in_sig=in_sig, out_sig=out_sig, per_item=per_item,
-                                           batched=batched))
+                                           batched=batched, state=state))
 
 
 def interp_function(function=None, *, interp=_UNSET, in_sig=_UNSET, out_sig=_UNSET, per_item=False,
-                    batched=False):
+                    batched=False, state=_UNSET):
     """
     Make a gr.interp_block class from a function: interp output items
     for each input item.
@@ -1140,27 +1386,29 @@ def interp_function(function=None, *, interp=_UNSET, in_sig=_UNSET, out_sig=_UNS
     returns (calls, interp) + item shape, if it gives the same items
     that way; see gr.sync_function. interp may be the name
     of a parameter of the block, or a function of parameters, as the
-    length of a gr.vector may. Otherwise as gr.sync_function.
+    length of a gr.vector may. Otherwise as gr.sync_function,
+    including state= (not with batched=True).
     """
-    def make(fn, interp, in_sig, out_sig, per_item, batched):
+    def make(fn, interp, in_sig, out_sig, per_item, batched, state):
         if not _gateway._is_parameter_size(interp):
             interp = _rate('gr.interp_function', 'interp', interp)
         _plain_function('gr.interp_function', fn, "as in '@gr.interp_function(interp=2)' above a def")
+        state = _state_option('gr.interp_function', state, batched)
 
         def build(values):
             rate = _gateway._resolve_size(interp, values or {}, "{}(): interp".format(fn.__qualname__))
             work, params = _work_method('gr.interp_function', fn, in_sig, out_sig, per_item=per_item,
-                                        values=values, batched=batched)
+                                        values=values, batched=batched, state=state)
             return (_gateway.interp_block,
                     lambda self, name: _gateway.interp_block.__init__(self, name, interp=rate), {'work': work})
 
-        return _function_class('gr.interp_function', fn, in_sig, out_sig, [('interp', interp)], build)
+        return _function_class('gr.interp_function', fn, in_sig, out_sig, [('interp', interp)], build, state)
 
     return _decorator(make, function, dict(interp=interp, in_sig=in_sig, out_sig=out_sig, per_item=per_item,
-                                           batched=batched))
+                                           batched=batched, state=state))
 
 
-def message_function(in_port, out_port=None):
+def message_function(in_port, out_port=None, *, state=_UNSET):
     """
     Make a message block class (a gr.basic_block without stream ports)
     from a function: called for every message that arrives on the
@@ -1178,6 +1426,15 @@ def message_function(in_port, out_port=None):
     and the function must return None. Keyword-only parameters with a
     default value are parameters of the block, and the block takes
     ``name=``, as with gr.sync_function.
+
+    state= gives every block a state of its own, which the function
+    gets as the keyword-only parameter state, as with
+    gr.sync_function::
+
+        @gr.message_function("in", "out", state=lambda: {"count": 0})
+        def number(msg, *, state):
+            state["count"] += 1
+            return pmt.cons(pmt.from_long(state["count"]), msg)
     """
     decorator = 'gr.message_function'
     usage = "as in '@gr.message_function(\"in\", \"out\")' above a def"
@@ -1186,10 +1443,11 @@ def message_function(in_port, out_port=None):
                         "{!r}".format(usage, in_port if out_port is None else (in_port, out_port)))
     in_pmt = _pmt.intern(in_port)
     out_pmt = None if out_port is None else _pmt.intern(out_port)
+    state = _state_option(decorator, state)
 
     def make(fn):
         _plain_function(decorator, fn, usage)
-        sig, positional, outputs, params = _split_parameters(decorator, fn)
+        sig, positional, outputs, params = _split_parameters(decorator, fn, state)
         if len(positional) != 1 or outputs:
             raise TypeError("{}: {}() must take one positional parameter, the message; any other "
                             "parameter must be keyword-only with a default value (a parameter of the "
@@ -1197,7 +1455,10 @@ def message_function(in_port, out_port=None):
         names = tuple(p.name for p in params)
 
         def handle_message(self, msg):
-            result = fn(msg, **dict((name, getattr(self, name)) for name in names))
+            arguments = dict((name, getattr(self, name)) for name in names)
+            if state is not None:
+                arguments['state'] = self.state
+            result = fn(msg, **arguments)
             if result is None:
                 return
             if out_pmt is None:
@@ -1216,6 +1477,6 @@ def message_function(in_port, out_port=None):
             self.set_msg_handler(in_pmt, self.handle_message)
 
         return _block_class(decorator, fn, _gateway.basic_block, params, init_block,
-                            {'handle_message': handle_message})
+                            {'handle_message': handle_message}, state=state)
 
     return make
