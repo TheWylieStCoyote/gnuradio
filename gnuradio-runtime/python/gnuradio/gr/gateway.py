@@ -36,6 +36,7 @@ pdu_handler, the decorators that make a method the handler of an input
 message port; ports, the decorator
 that takes the ports of a block from the signature of its work method;
 vector, matrix and tensor, names for the item type of a vector port;
+record, the item type of a port whose items have named fields;
 py_io_signature;
 stream_port, stream_ports and stream_port_of, which tell what the ports
 of a block carry; and the warning classes BlockDefinitionWarning and
@@ -805,6 +806,299 @@ class tensor(vector):
         return len(self[1])
 
 
+def _record_field_type(name, field_type, align):
+    """The numpy.dtype of one field of a gr.record, validated."""
+    what = "gr.record: field '{}'".format(name)
+    if isinstance(field_type, _parameter_vector):
+        raise TypeError("{} is {!r}, whose shape depends on a parameter of a function block; the fields of "
+                        "a record have fixed shapes".format(what, field_type))
+    if field_type is None:
+        raise TypeError("{}: the type must be a numpy data type, not None".format(what))
+    if isinstance(field_type, vector):
+        shape = field_type.shape
+        return numpy.dtype((field_type.dtype, shape)) if shape else field_type.dtype
+    if isinstance(field_type, list):
+        # The fields of a record inside this one
+        try:
+            return record(field_type, align=align)
+        except (TypeError, ValueError) as error:
+            raise type(error)("{}: {}".format(what, error)) from None
+    if isinstance(field_type, tuple):
+        shape = field_type[1] if len(field_type) == 2 else None
+        if not (type(shape) is int or (isinstance(shape, tuple) and shape and all(type(n) is int for n in shape))):
+            raise TypeError("{} is {!r}; a tuple is an array field (type, length), as gr.vector(type, length) "
+                            "is".format(what, field_type))
+    try:
+        dtype = numpy.dtype(field_type)
+    except Exception as error:
+        raise TypeError("{}: {!r} is not a numpy data type ({})".format(what, field_type, error)) from None
+    if dtype.hasobject:
+        raise TypeError("{}: {!r} holds Python objects, which a stream cannot carry".format(what, field_type))
+    if dtype.itemsize == 0:
+        raise ValueError("{}: {!r} has no fixed item size; give a sized type such as 'S8'".format(
+            what, field_type))
+    return dtype
+
+
+def record(*fields, align=False, **named_fields):
+    """
+    A record stream type: every item of the stream is a record of named
+    fields, as a C struct is. Returns the numpy structured dtype of one
+    item, for io signatures and annotations:
+
+        iq16 = gr.record(i=numpy.int16, q=numpy.int16)
+
+        class to_complex(gr.sync_block):
+            def __init__(self):
+                gr.sync_block.__init__(self, "to_complex", in_sig=[iq16], out_sig=[numpy.complex64])
+
+            def work(self, input_items, output_items):
+                x = input_items[0]              # x["i"] and x["q"]: one array per field
+                output_items[0][:] = x["i"] + 1j * x["q"]
+                return len(x)
+
+    Three forms:
+
+    gr.record(i=numpy.int16, q=numpy.int16): the fields by keyword.
+
+    gr.record([("i", numpy.int16), ("delta f", numpy.float32)]): a list
+    of (name, type) pairs, for names that are not Python identifiers
+    (or a field called align).
+
+    gr.record(dtype): an existing structured numpy.dtype, checked (it
+    must have fields and a fixed size, and hold no Python objects) and
+    returned as it is, with its own layout.
+
+    The type of a field is a numpy scalar type (or dtype, or type
+    name), gr.vector(type, n), gr.matrix or gr.tensor (or the tuple
+    (type, n)) for an array in every record, or another record:
+
+        >>> iq16 = gr.record(i=numpy.int16, q=numpy.int16)
+        >>> iq16
+        dtype([('i', '<i2'), ('q', '<i2')])
+        >>> iq16 == numpy.dtype([("i", numpy.int16), ("q", numpy.int16)])
+        True
+        >>> iq16.itemsize, iq16.names
+        (4, ('i', 'q'))
+        >>> burst = gr.record(header=gr.record(seq=numpy.uint32, flags=numpy.uint8),
+        ...                   samples=gr.vector(numpy.complex64, 4))
+        >>> burst.itemsize, burst["samples"].shape
+        (37, (4,))
+
+    What is returned is a plain numpy.dtype, equal to the same dtype
+    made with numpy, so everything that takes an item type takes it:
+    in_sig and out_sig as a list or a mapping, the annotations of
+    gr.ports and of the function blocks, gr.hier_block2 signatures,
+    gr.vector(record, n) for a vector of records, gr.stream_ports and
+    gr_unittest.run_block. A structured dtype made with numpy alone
+    works in all these places too; gr.record is a shorter spelling
+    with checks. gr.stream_ports and the messages of connect() show a
+    record by its fields:
+
+        >>> class source(gr.sync_block):
+        ...     def __init__(self):
+        ...         gr.sync_block.__init__(self, "source", None, [iq16])
+        ...     def work(self, input_items, output_items):
+        ...         return -1
+        >>> gr.stream_ports(source())[1][0]
+        <gr.stream_port output 0 of source 'source': record(i=int16, q=int16)>
+
+    In work the buffer of a record port is a structured array:
+    x["i"] is the array of that field over all items (a view, so
+    out["i"][:] = ... writes into the output buffer), x[k] is one
+    record. For a port of gr.vector(record, n) the arrays have the
+    shape (items, n); for a field that is an array of 4, x["samples"]
+    has the shape (items, 4). Fields are not attributes (x.i): that
+    would need numpy.recarray, which is much slower.
+
+    A function block with a record input gets the same structured
+    array. For a record output it returns a structured array of that
+    record (with per_item=True one record: a 0-d structured array or
+    an element of one), or fills the output buffer:
+
+        >>> from gnuradio import gr_unittest
+        >>> @gr.sync_function
+        ... def swap(x: iq16) -> iq16:
+        ...     y = numpy.empty(len(x), dtype=iq16)
+        ...     y["i"], y["q"] = x["q"], x["i"]
+        ...     return y
+        >>> data = numpy.array([(1, 2), (3, 4)], dtype=iq16)
+        >>> gr_unittest.run_block(swap(), data).tolist()
+        [(2, 1), (4, 3)]
+
+    A tuple of one array per field is not accepted there (a tuple
+    means one array per output port), nor is a record with other field
+    names, which numpy would store field by field in order, whatever
+    the names: both are refused with an error that says so.
+
+    Layout. The fields are stored in the order given, which is their
+    order in memory. By default the record is packed: every field
+    follows the one before it without padding, as in a C struct with
+    ``#pragma pack(1)`` or ``__attribute__((packed))``. With align=True
+    the fields are padded as a C compiler pads a plain struct on this
+    machine, each field at a multiple of its alignment and the whole to
+    a multiple of the largest:
+
+        >>> gr.record(flag=numpy.uint8, value=numpy.float64).itemsize
+        9
+        >>> aligned = gr.record(flag=numpy.uint8, value=numpy.float64, align=True)
+        >>> aligned.itemsize, aligned.fields["value"][1]
+        (16, 8)
+
+    so that ``struct { uint8_t flag; double value; }`` is the second
+    one and sizeof() of it is the item size. A record used as a field
+    keeps the layout it was made with: to match nested C structs make
+    the inner records with align=True as well. Fields given as a list
+    of pairs inside a record are made with the align of that record.
+
+    Byte order is that of the machine (native), as for every stream; a
+    field type with an explicit byte order (">i2") is kept as given.
+
+    The names and the types of the fields are a declaration of the
+    Python block: the stream carries the bytes of the item only. A C++
+    block sees items of itemsize bytes and nothing else, and no check
+    is made on a connection to one. Between two Python blocks connect()
+    compares the types: two records of the same size that differ in
+    the names, the types or the positions of their fields give a
+    gr.PortTypeWarning, as a record and a plain type of the same size
+    do; the same layout written in another way does not.
+
+        >>> gr.record(i=numpy.int16)
+        dtype([('i', '<i2')])
+        >>> gr.record(i=numpy.int16, i2=object)
+        Traceback (most recent call last):
+            ...
+        TypeError: gr.record: field 'i2': <class 'object'> holds Python objects, which a stream cannot carry
+    """
+    if type(align) is not bool:
+        raise TypeError("gr.record: align must be True or False, not {!r}. For a field called align use the "
+                        "list form: gr.record([('align', type), ...])".format(align))
+    if fields and named_fields:
+        raise TypeError("gr.record: give the fields either by keyword or as one list of (name, type) pairs, "
+                        "not both")
+    if len(fields) > 1:
+        raise TypeError("gr.record takes the fields by keyword, as in gr.record(i=numpy.int16, q=numpy.int16), "
+                        "or as one list of (name, type) pairs; got {} positional arguments".format(len(fields)))
+    if fields and isinstance(fields[0], numpy.dtype):
+        dtype = fields[0]
+        if dtype.names is None or dtype.shape:
+            raise TypeError("gr.record: {!r} is not a structured dtype: it has no fields".format(dtype))
+        if align and not dtype.isalignedstruct:
+            raise TypeError("gr.record: align=True cannot change the layout of an existing dtype; make the "
+                            "dtype with align=True, or give the fields")
+        if not dtype.names:
+            raise ValueError("gr.record: a record needs at least one field")
+        if dtype.hasobject:
+            raise TypeError("gr.record: {!r} holds Python objects, which a stream cannot carry".format(dtype))
+        if dtype.itemsize == 0:
+            raise ValueError("gr.record: {!r} has no fixed item size".format(dtype))
+        return dtype
+    if fields:
+        pairs = fields[0]
+        if not isinstance(pairs, (list, tuple)) or not all(
+                isinstance(pair, tuple) and len(pair) == 2 for pair in pairs):
+            raise TypeError("gr.record: the argument must be a list of (name, type) pairs, as in "
+                            "gr.record([('i', numpy.int16), ('q', numpy.int16)]), or a structured "
+                            "numpy.dtype, not {!r}".format(pairs))
+        pairs = list(pairs)
+    else:
+        pairs = list(named_fields.items())
+    if not pairs:
+        raise ValueError("gr.record: a record needs at least one field")
+    names = []
+    for name, _ in pairs:
+        if not isinstance(name, str) or not name:
+            raise TypeError("gr.record: the name of a field must be a non-empty str, not {!r}".format(name))
+        if name in names:
+            raise ValueError("gr.record: there are two fields called '{}'".format(name))
+        names.append(name)
+    return numpy.dtype([(name, _record_field_type(name, field_type, align)) for name, field_type in pairs],
+                       align=align)
+
+
+def _record_layout(dtype):
+    """The offsets of the fields of a structured dtype, in the order of its names, and its size."""
+    return tuple(dtype.fields[name][1] for name in dtype.names), dtype.itemsize
+
+
+def _type_name(dtype):
+    """How an item type reads in a message: 'complex64', '>i2', 'float32 x 4', 'record(i=int16, q=int16)'."""
+    if dtype.shape:
+        shape = dtype.shape
+        return '{} x {}'.format(_type_name(dtype.base), shape[0] if len(shape) == 1 else shape)
+    if dtype.names is not None:
+        return _record_text(dtype)
+    return dtype.name if dtype.isnative else repr(dtype.str)
+
+
+def _record_text(dtype):
+    """
+    A structured dtype as the gr.record call that makes it, with short
+    type names: record(i=int16, q=int16). A layout that neither the
+    packed nor the aligned form gives is shown with the offset of every
+    field and the size.
+    """
+    names = dtype.names
+    if any(len(dtype.fields[name]) > 2 for name in names):
+        # Fields with titles: as numpy writes it
+        return str(dtype)
+    types = [dtype.fields[name][0] for name in names]
+    layout = _record_layout(dtype)
+    note = None
+    try:
+        if layout == _record_layout(numpy.dtype(list(zip(names, types)))):
+            note = ''
+        elif layout == _record_layout(numpy.dtype(list(zip(names, types)), align=True)):
+            note = ', align=True'
+    except Exception:
+        pass
+    if note is None:
+        fields = ["{!r}: {} at byte {}".format(name, _type_name(field), offset)
+                  for name, field, offset in zip(names, types, layout[0])]
+        return 'record({}; {} bytes)'.format(', '.join(fields), dtype.itemsize)
+    if all(name.isidentifier() and not keyword.iskeyword(name) and name != 'align' for name in names):
+        return 'record({}{})'.format(
+            ', '.join("{}={}".format(name, _type_name(field)) for name, field in zip(names, types)), note)
+    return 'record([{}]{})'.format(
+        ', '.join("({!r}, {})".format(name, _type_name(field)) for name, field in zip(names, types)), note)
+
+
+def _field_names(dtype):
+    """The names of the fields of a record and of the records in it, as nested tuples; None for other types."""
+    dtype = dtype.base
+    if dtype.names is None:
+        return None
+    return tuple((name, _field_names(dtype.fields[name][0])) for name in dtype.names)
+
+
+def _record_hint(res, out):
+    """
+    For the error about what a function returned for an output port:
+    what to return instead, if the port carries records and the result
+    is not a structured array. res is the array returned, out the
+    output buffer.
+    """
+    if out.dtype.names is None or res.dtype.names is not None:
+        return ''
+    return (". The port carries records, {}: return a structured array of that type, as in "
+            "y = numpy.empty(n, dtype=record); y['{}'] = ...; return y (one array per field, as a tuple or "
+            "a list, is not understood)".format(_record_text(out.dtype), out.dtype.names[0]))
+
+
+def _check_record_fields(blk, port, res, out):
+    """
+    Refuse records returned for a record port that have other field
+    names than the port: numpy stores a record in another field by
+    field in order, whatever the names.
+    """
+    if out.dtype.names is not None and res.dtype.names is not None and res.dtype != out.dtype and \
+            _field_names(res.dtype) != _field_names(out.dtype):
+        raise TypeError("{}: output port {}: work() returned records with other fields, {}, than those of "
+                        "the port, {}; they would be stored field by field in order, whatever the names. "
+                        "Return records of the type of the port".format(
+                            _block_desc(blk), port, _record_text(res.dtype), _record_text(out.dtype)))
+
+
 class py_io_signature(object):
     """
     Describes the type/number of ports for block input or output.
@@ -1260,6 +1554,12 @@ class PortTypeWarning(UserWarning):
     says so for that connection; gr.transpose changes the order of the
     axes.
 
+    Records (gr.record, numpy structured dtypes) are compared as types
+    are: two records of the same size whose fields differ in name, type
+    or position give the warning, and so do a record and a plain type
+    of the same size; the same fields at the same positions do not,
+    however the two were written.
+
     No warning for the same element type in another arrangement if one
     of the two ports is a plain vector (an item of shape (4, 8) into a
     vector of 32, or the other way round): a vector does not say how its
@@ -1378,7 +1678,7 @@ class stream_port(object):
         # the type is unknown, '8192 bytes per item'
         if self._dtype is None:
             return '{} bytes per item'.format(self._itemsize)
-        text = self._dtype.name if self._dtype.names is None else str(self._dtype)
+        text = self._dtype.name if self._dtype.names is None else _record_text(self._dtype)
         if len(self._shape) == 1:
             text += ' x {}'.format(self._shape[0])
         elif self._shape:
@@ -1970,12 +2270,14 @@ def _store_outputs(blk, spec, input_items, output_items, result):
                              "takes at most {}{}".format(_block_desc(blk), port, k, out.shape[0], why))
         if res.shape[1:] != out.shape[1:]:
             raise ValueError("{}: output port {}: work() returned items of shape {}, but the port's "
-                             "items have shape {} ({})".format(
-                                 _block_desc(blk), port, res.shape[1:], out.shape[1:], spec.out_types[port]))
+                             "items have shape {} ({}){}".format(
+                                 _block_desc(blk), port, res.shape[1:], out.shape[1:], spec.out_types[port],
+                                 _record_hint(res, out)))
         if res.dtype != out.dtype and not numpy.can_cast(res.dtype, out.dtype, 'same_kind'):
             raise TypeError("{}: output port {}: work() returned {} items, which cannot be stored in "
-                            "a {} port without losing information; convert explicitly".format(
-                                _block_desc(blk), port, res.dtype, out.dtype))
+                            "a {} port without losing information; convert explicitly{}".format(
+                                _block_desc(blk), port, res.dtype, out.dtype, _record_hint(res, out)))
+        _check_record_fields(blk, port, res, out)
         numpy.copyto(out[:k], res, casting='same_kind')
 
     if blk._interp != 1 and produced % blk._interp:
@@ -2133,12 +2435,15 @@ def _per_item_store(blk, spec, outs, index, result):
             else:
                 want = "one item of the port has shape {}".format(out.shape[1:])
             raise ValueError("{}: output port {}: work() returned a value of shape {} for item {} of this "
-                             "call, but {} ({})".format(
-                                 _block_desc(blk), port, res.shape, index, want, spec.out_types[port]))
+                             "call, but {} ({}){}".format(
+                                 _block_desc(blk), port, res.shape, index, want, spec.out_types[port],
+                                 _record_hint(res, out)))
         if res.dtype != out.dtype and not numpy.can_cast(res.dtype, out.dtype, 'same_kind'):
             raise TypeError("{}: output port {}: work() returned a {} value for item {} of this call, "
                             "which cannot be stored in a {} port without losing information; convert "
-                            "explicitly".format(_block_desc(blk), port, res.dtype, index, out.dtype))
+                            "explicitly{}".format(_block_desc(blk), port, res.dtype, index, out.dtype,
+                                                  _record_hint(res, out)))
+        _check_record_fields(blk, port, res, out)
         out[index] = res
     return False
 

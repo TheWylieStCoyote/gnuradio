@@ -60,7 +60,8 @@ stream tags.
 Further help: gr.msg_block and gr.tagged_stream_block (blocks for messages
 and for packets), gr.ports and gr.sync_function (ports from the signature
 of a function), gr.vector, gr.matrix, gr.tensor, gr.stream_ports,
-gr.to_vector and gr.to_stream (vector ports), gr.reshape, gr.flatten and
+gr.to_vector and gr.to_stream (vector ports), gr.record (items with
+named fields), gr.reshape, gr.flatten and
 gr.transpose (the shape of the items in connect), gr.block_port and
 gr.port_chain (block[port] and >> in connect), gr.chain (a hier block
 from blocks in series), gr.msg_handler
@@ -105,7 +106,7 @@ from . import block_methods
 from .connect_syntax import block_port, port_chain
 from .gateway import basic_block, sync_block, decim_block, interp_block, msg_block, py_io_signature, BlockDefinitionWarning, vector, ports
 from .gateway import msg_handler, pdu_handler
-from .gateway import matrix, tensor
+from .gateway import matrix, tensor, record
 from .gateway import stream_port, stream_ports, stream_port_of, PortTypeWarning
 from .gateway import tagged_stream_block
 from .adapters import to_vector, to_stream, reshape, flatten, transpose, moveaxis
