@@ -66,6 +66,7 @@ if(ENABLE_TESTING)
                             qa_logger.py
                             qa_logging_handler.py
                             qa_matrix_types.py
+                            qa_message_array_shapes.py
                             qa_message_classes.py
                             qa_message_ports.py
                             qa_msg_block.py
