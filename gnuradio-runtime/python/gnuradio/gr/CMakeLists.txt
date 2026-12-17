@@ -20,6 +20,22 @@ gr_python_install(
           pubsub.py
     DESTINATION ${GR_PYTHON_DIR}/gnuradio/gr)
 
+# Type stubs (PEP 561), for editors and type checkers. gr_python.pyi
+# describes the compiled module, the others the Python modules beside them.
+# py.typed marks gnuradio.gr only: the other gnuradio packages have no stubs.
+install(
+    FILES __init__.pyi
+          exceptions.pyi
+          gateway.pyi
+          gr_python.pyi
+          hier_block2.pyi
+          packet_utils.pyi
+          pubsub.pyi
+          tag_utils.pyi
+          top_block.pyi
+          py.typed
+    DESTINATION ${GR_PYTHON_DIR}/gnuradio/gr)
+
 ########################################################################
 # Handle the unit tests
 ########################################################################
@@ -35,6 +51,7 @@ if(ENABLE_TESTING)
                             qa_python_logging.py
                             qa_random.py
                             qa_realtime.py
+                            qa_stubs.py
                             qa_sys_paths.py
                             qa_tag_utils.py
                             # Sadly, this still results in a deadlock due to
