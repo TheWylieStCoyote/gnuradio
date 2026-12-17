@@ -13,6 +13,8 @@ gr_python_install(
     FILES __init__.py
           block_methods.py
           exceptions.py
+          _tag_types.py
+          tag_keys.py
           tag_utils.py
           packet_utils.py
           gateway.py
@@ -39,6 +41,7 @@ if(ENABLE_TESTING)
                             qa_realtime.py
                             qa_sys_paths.py
                             qa_tag_helpers.py
+                            qa_tag_keys.py
                             qa_tag_utils.py
                             # Sadly, this still results in a deadlock due to
                             # GIL / Buffer locking; see

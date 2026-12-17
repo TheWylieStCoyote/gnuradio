@@ -1,6 +1,11 @@
+import typing as _typing
+
 import pmt
 
 from . import gr_python as gr
+from . import tag_keys as _tag_keys
+
+_T = _typing.TypeVar('_T')
 
 
 class PythonTag(object):
@@ -72,6 +77,32 @@ class WorkTag(object):
                 fields.append("%s=%s" % (name, p))
         return "<gr.WorkTag index=%d offset=%d %s>" % (
             self._index, self._tag.offset, ' '.join(fields))
+
+
+class TypedWorkTag(WorkTag, _typing.Generic[_T]):
+    """
+    A gr.WorkTag that was asked for with a gr.tag_key: what
+    self.tags(port, key=PACKET_LEN) of a block written in Python gives.
+
+      value   --> the value, of the type of the key: converted and checked
+                  when tags() was called
+
+    The rest is as it is for a gr.WorkTag: key is a str, the name of the
+    key. For a type checker, the tags for a gr.tag_key[int] are
+    gr.TypedWorkTag[int], with an int as value.
+    """
+
+    __slots__ = ('_value',)
+
+    def __init__(self, index, tag, value: _T) -> None:
+        self._index = index
+        self._tag = tag
+        self._value = value
+
+    @property
+    def value(self) -> _T:
+        """ The value of the tag, of the type of the key it was asked for with. """
+        return self._value
 
 
 def python_to_tag(tag_struct):
@@ -200,6 +231,15 @@ def _tag_fields(args, kwargs):
         return None
     fields = dict(zip(_TAG_FIELDS, args))
     fields.update(kwargs)
+    key = fields.get('key')
+    if isinstance(key, _tag_keys.tag_key):
+        # a key that says what the value is: the value is checked
+        fields['key'] = key.symbol
+        if 'value' in fields:
+            try:
+                fields['value'] = key.to_pmt(fields['value'])
+            except TypeError as e:
+                raise TypeError("tag_t(): %s" % e) from None
     for name, value in fields.items():
         if name == 'offset':
             continue
@@ -226,6 +266,11 @@ def _tag_t_init(self, *args, **kwargs):
     which are converted as pmt.to_pmt() does:
 
         tag = gr.tag_t(offset=10, key='rx_freq', value=915e6)
+
+    The key may be a gr.tag_key. The value is then converted as the type of
+    the key says, and one of another type is a TypeError:
+
+        tag = gr.tag_t(offset=10, key=gr.tag_keys.RX_FREQ, value=915e6)
     """
     # no arguments, or a tag to copy, are what was always taken
     if not (args or kwargs) or 'rhs' in kwargs or (

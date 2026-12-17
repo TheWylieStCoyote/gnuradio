@@ -33,11 +33,20 @@ did. Arguments that are no PMTs were rejected with a TypeError; those that
 can't be converted still are.
 
 None is not converted: write ``pmt.PMT_NIL`` for the null PMT.
+
+The key of a tag may also be a ``gr.tag_key``, which says what type the
+value of the tag has. Where there is a value, in ``add_item_tag()``, it is
+checked and converted as the key says, and is a TypeError if it is of
+another type:
+
+    self.add_item_tag(0, offset, gr.tag_keys.RX_FREQ, 915e6)
+    self.get_tags_in_range(0, start, end, gr.tag_keys.RX_FREQ)
 """
 
 import pmt
 
 from . import gr_python
+from .tag_keys import tag_key as _tag_key
 
 _NAME = 'name'      # a str is made a symbol: names of message ports, keys of tags
 _VALUE = 'value'    # any Python value is converted: messages, values of tags
@@ -96,12 +105,46 @@ def _to_pmt(kind, value):
         return value
 
 
+def _with_tag_key(block, name, key_at, value_at, args, kwargs):
+    """
+    The arguments of a call that has a gr.tag_key as the key of a tag, with
+    the symbol in its place and the value as the key converts it; None if
+    the key is no gr.tag_key.
+    """
+    key = args[key_at] if key_at < len(args) else kwargs.get('key')
+    if not isinstance(key, _tag_key):
+        return None
+    args = list(args)
+    kwargs = dict(kwargs)
+
+    def replace(at, param, value):
+        if at < len(args):
+            args[at] = value
+        else:
+            kwargs[param] = value
+
+    replace(key_at, 'key', key.symbol)
+    if value_at is not None and (value_at < len(args) or 'value' in kwargs):
+        value = args[value_at] if value_at < len(args) else kwargs['value']
+        try:
+            replace(value_at, 'value', key.to_pmt(value))
+        except TypeError as e:
+            raise TypeError("%s(): block %r: %s" % (name, block.name(), e)) from None
+    return args, kwargs
+
+
 def _accept_python(method, name, params, kinds):
     by_position = tuple((i, kinds[p]) for i, p in enumerate(params) if p in kinds)
     by_name = {p: kind for p, kind in kinds.items() if not p.startswith('[')}
     pmt_base = pmt.pmt_base
+    # where the key of a tag is, and its value, if the method has these
+    names = [p.strip('[]') for p in params]
+    key_at = names.index('key') if 'key' in names else None
+    value_at = names.index('value') if 'value' in names else None
 
-    def wrapper(self, *args, **kwargs):
+    def wrapper(self, *given, **given_kwargs):
+        args = given
+        kwargs = given_kwargs
         converted = False
         none = False
         for i, kind in by_position:
@@ -134,7 +177,16 @@ def _accept_python(method, name, params, kinds):
         if converted and none:
             # this was a TypeError, and does not become a call without a PMT
             raise TypeError("%s(): None is not a PMT; use pmt.PMT_NIL for the null PMT" % name)
-        return method(self, *args, **kwargs)
+        try:
+            return method(self, *args, **kwargs)
+        except TypeError:
+            # only looked at once the call was rejected: a gr.tag_key as the key
+            if key_at is None:
+                raise
+            call = _with_tag_key(self, name, key_at, value_at, given, given_kwargs)
+            if call is None:
+                raise
+        return wrapper(self, *call[0], **call[1])
 
     wrapper.__name__ = name
     wrapper.__qualname__ = name
