@@ -928,6 +928,208 @@ def port_type(block, direction, name):
     return types.get(name) if types else None
 
 
+def _port_name(port):
+    """ The name of a message port given as a str or as a symbol PMT, or None """
+    if isinstance(port, str):
+        return port
+    if isinstance(port, _pmt_base) and pmt.is_symbol(port):
+        try:
+            return pmt.symbol_to_string(port)
+        except Exception:
+            return None
+    return None
+
+
+def _block_text(block):
+    try:
+        return "%s '%s'" % (type(block).__name__, block.name())
+    except Exception:
+        return type(block).__name__
+
+
+class message_port(object):
+    """
+    One message port of a block: its name, its direction and the type of
+    the messages it carries, if the block declares one. Read-only; obtained
+    from gr.message_ports(block).
+
+    Attributes:
+
+    block: the block, as it was given.
+
+    direction: 'input' or 'output'.
+
+    name: the name of the port (str), as used by msg_connect().
+
+    type: the declared type of the messages, as it was written: float,
+    typing.Optional[str], gr.PDU[numpy.uint8], a message class. None if
+    the type is unknown, which is the case for a port without declaration
+    and for every port of a C++ block.
+
+    Two ports are equal if they are the same port of the same block.
+    """
+    __slots__ = ('_block', '_direction', '_name', '_spec')
+
+    def __init__(self, block, direction, name, spec=None):
+        self._block = block
+        self._direction = direction
+        self._name = name
+        self._spec = spec
+
+    block = property(lambda self: self._block, doc="The block of this port.")
+    direction = property(lambda self: self._direction, doc="'input' or 'output'.")
+    name = property(lambda self: self._name, doc="The name of the port.")
+    type = property(lambda self: None if self._spec is None else self._spec.declared,
+                    doc="The declared type of the messages, or None if unknown.")
+
+    def _type_text(self):
+        return 'unknown' if self._spec is None else self._spec.text
+
+    def _port_text(self):
+        # "output 'status' of detector 'detector'"
+        return "%s '%s' of %s" % (self._direction, self._name, _block_text(self._block))
+
+    def __repr__(self):
+        return '<gr.message_port %s: %s>' % (self._port_text(), self._type_text())
+
+    def __eq__(self, other):
+        if not isinstance(other, message_port):
+            return NotImplemented
+        return (self._block is other._block and self._direction == other._direction and
+                self._name == other._name)
+
+    def __ne__(self, other):
+        result = self.__eq__(other)
+        return result if result is NotImplemented else not result
+
+    def __hash__(self):
+        return hash((id(self._block), self._direction, self._name))
+
+
+class _message_port_tuple(tuple):
+    """
+    The message ports of one side of a block: a tuple of gr.message_port
+    that also finds a port by its name: ports['freq'].
+    """
+    __slots__ = ()
+
+    def __getitem__(self, index):
+        if isinstance(index, str):
+            for port in self:
+                if port.name == index:
+                    return port
+            raise KeyError(index)
+        return tuple.__getitem__(self, index)
+
+    def names(self):
+        """ The names of the ports """
+        return tuple(port.name for port in self)
+
+
+class _message_ports(tuple):
+    """ What gr.message_ports() returns: the pair (inputs, outputs) """
+    __slots__ = ()
+    inputs = property(lambda self: self[0], doc="The input message ports: a tuple of gr.message_port.")
+    outputs = property(lambda self: self[1], doc="The output message ports: a tuple of gr.message_port.")
+
+
+def _make_message_ports(block, direction):
+    try:
+        ports = block.message_ports_in() if direction == 'input' else block.message_ports_out()
+    except AttributeError:
+        raise TypeError("%r is not a block: it has no message ports" % (block,)) from None
+    names = [pmt.symbol_to_string(pmt.vector_ref(ports, i)) for i in range(pmt.length(ports))]
+    # those of a hier block written in Python, which C++ does not list
+    hier = getattr(block, '__dict__', {}).get(_HIER_ATTRIBUTE)
+    if hier:
+        names += [name for name in hier[direction] if name not in names]
+    return _message_port_tuple(message_port(block, direction, name, port_type(block, direction, name))
+                               for name in sorted(names))
+
+
+def message_ports(block):
+    """
+    The message ports of any block as a pair (inputs, outputs), which also
+    has them as attributes. Each is a tuple of gr.message_port objects in
+    the order of their names, and gives a port by its name as well:
+
+        inputs, outputs = gr.message_ports(blk)
+        ports = gr.message_ports(blk)
+        ports.inputs["freq"].type       # float, or None if unknown
+        ports.outputs.names()           # ('detections', 'status')
+        ports.outputs[0]
+        # <gr.message_port output 'detections' of detector 'detector': dict>
+
+    The type of a port is known where a Python block declares it: with the
+    annotation of a gr.msg_handler() or gr.pdu_handler(), with a mapping in
+    msg_outputs, or with message_port_register_out(port, type=...) and, in
+    a hier block, message_port_register_hier_in/out(port, type=...). Every
+    other port has the type None, unknown: those of C++ blocks, and those
+    that Python blocks register without type.
+
+    The ports are those that message_ports_in() and message_ports_out()
+    of the block list, which includes the port 'system' that every block
+    has. For a hier block written in Python they are the ports registered
+    with message_port_register_hier_in/out(); a hier block of the C++
+    library does not tell its message ports, and has none here.
+
+    Stream ports are not included. Raises TypeError for what is no block.
+    """
+    return _message_ports((_make_message_ports(block, 'input'), _make_message_ports(block, 'output')))
+
+
+#: the attribute of a Python hier block with the names of its message
+#: ports: {'input': [...], 'output': [...]}
+_HIER_ATTRIBUTE = '_hier_msg_ports'
+
+
+def add_hier_port(block, direction, name, declared_type):
+    """ Note a message port that a Python hier block has registered, and its type """
+    ports = block.__dict__.get(_HIER_ATTRIBUTE)
+    if ports is None:
+        ports = block.__dict__[_HIER_ATTRIBUTE] = {'input': [], 'output': []}
+    if name not in ports[direction]:
+        ports[direction].append(name)
+    set_port_type(block, direction, name, port_spec(declared_type))
+
+
+def _endpoint(block, port, direction, parent):
+    """
+    The spec of a port of block that msg_connect() of parent is given as
+    the source ('output') or the destination ('input'), None if unknown.
+    """
+    attributes = getattr(block, '__dict__', None)
+    name = _port_name(port)
+    if name is None or not isinstance(attributes, dict):
+        return None
+    types = attributes.get(_ATTRIBUTES[direction])
+    spec = types.get(name) if types else None
+    if spec is None and block is parent:
+        # inside of a hier block, its own input port is where messages come from
+        types = attributes.get(_ATTRIBUTES['input' if direction == 'output' else 'output'])
+        spec = types.get(name) if types else None
+    return spec
+
+
+def check_connection(parent, src, srcport, dst, dstport):
+    """
+    Raise MessageTypeError if the two message ports that parent is about to
+    connect are declared with types that have no value in common. Does
+    nothing if the type of either is unknown, whatever it is given.
+    """
+    source = _endpoint(src, srcport, 'output', parent)
+    if source is None:
+        return
+    destination = _endpoint(dst, dstport, 'input', parent)
+    if destination is None or compatible(source, destination):
+        return
+    raise MessageTypeError(
+        destination.text, source.text,
+        problem="msg_connect: the message port '%s' of %s sends %s, and the message port '%s' of %s takes %s" % (
+            _port_name(srcport), _block_text(src), source.text,
+            _port_name(dstport), _block_text(dst), destination.text))
+
+
 ########################################################################
 # The annotations of handlers
 ########################################################################
