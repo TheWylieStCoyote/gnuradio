@@ -18,6 +18,7 @@ gr_python_install(
           hier_block2.py
           top_block.py
           pubsub.py
+          _deprecation.py
     DESTINATION ${GR_PYTHON_DIR}/gnuradio/gr)
 
 ########################################################################
@@ -30,7 +31,8 @@ if(ENABLE_TESTING)
                             ${PROJECT_BINARY_DIR}/gnuradio-runtime/python)
     include(GrTest)
     file(GLOB py_qa_test_files "qa_*.py")
-    set(py_qa_test_files    qa_flowgraph.py
+    set(py_qa_test_files    qa_deprecated.py
+                            qa_flowgraph.py
                             qa_prefs.py
                             qa_python_logging.py
                             qa_random.py

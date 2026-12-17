@@ -29,6 +29,7 @@ vector, dict, uniform_vector, any (std::any cast)
 
 
 import os
+import warnings as _warnings
 
 # python3.8 and up need to have the dll search path set
 # https://docs.python.org/3/whatsnew/3.8.html#bpo-36085-whatsnew
@@ -41,7 +42,9 @@ if os.name == 'nt' and hasattr(os, 'add_dll_directory'):
             try:
                 os.add_dll_directory(bin_dir)
             except Exception as ex:
-                print('add_dll_directory(%s): %s' % (bin_dir, ex))
+                # Not fatal here, and not something to put on stdout
+                _warnings.warn('add_dll_directory(%s): %s' % (bin_dir, ex),
+                               RuntimeWarning)
             break
 
 try:
