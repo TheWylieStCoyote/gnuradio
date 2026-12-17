@@ -11,6 +11,7 @@
 import functools
 
 from .gr_python import hier_block2_pb
+from .gr_python import io_signature as _io_signature
 from .gr_python import logger
 
 import pmt
@@ -172,3 +173,98 @@ class hier_block2(object):
     #     Return graph representation in dot language
     #     """
     #     return dot_graph(self._impl)
+
+
+def _chain_port_sizes(signature):
+    """
+    Return the item sizes of the ports that a chain exposes for one of its ends.
+
+    The number of ports is min_streams() of the signature, but at least one if
+    the signature allows any port at all (max_streams() is not zero).
+    """
+    nports = signature.min_streams()
+    if nports < 1 and signature.max_streams() != 0:
+        nports = 1
+    return [signature.sizeof_stream_item(port) for port in range(nports)]
+
+
+def _chain_io_signature(sizes):
+    """
+    Make an io_signature with exactly one port per entry of sizes.
+
+    A non-empty list of sizes is required, even if there are no ports.
+    """
+    return _io_signature.makev(len(sizes), len(sizes), sizes or [0])
+
+
+def chain(name, *blocks):
+    """
+    Make a hierarchical block from blocks connected in series.
+
+    This replaces the hier_block2 subclass that is otherwise needed for the
+    most common case, a few blocks one after the other:
+
+        front_end = gr.chain("front_end", filt, demod)
+        tb.connect(src, front_end, sink)
+
+    Args:
+
+    name (str): name of the hierarchical block.
+
+    blocks: one or more blocks, in the order the samples pass through them.
+    Anything that can be passed to connect() as a block works: C++ blocks,
+    Python blocks, hierarchical blocks and other chains. (block, port) tuples
+    are not accepted.
+
+    Returns a gr.hier_block2. It holds references to the blocks, so the caller
+    does not have to keep them. They are available, in order, as the tuple
+    `_chain_blocks` of the returned block.
+
+    Port rules:
+
+    - Between neighbours, output 0 of a block is connected to input 0 of the
+      next one, exactly as connect(blocks[0], blocks[1], ...) does.
+    - The inputs of the chain are the inputs of the first block and the
+      outputs of the chain are the outputs of the last block: port i of the
+      chain is connected to port i of that block and has the same item size.
+    - The number of ports is taken from the input signature of the first block
+      and from the output signature of the last block. It is min_streams() of
+      that signature: a source as first block gives a chain without inputs, a
+      sink as last block gives a chain without outputs, and a block that needs
+      two inputs gives a chain with two inputs.
+    - For a block with a variable number of ports the chain gets the minimum
+      number, but at least one if the block allows any port (so a signature of
+      1 to unlimited, or 0 to unlimited, streams gives one port). Subclass
+      hier_block2 if more of the optional ports are needed.
+
+    The buffer types of the signatures are not carried over; the chain uses
+    the default buffer type on its ports. Message ports are not handled: the
+    chain has none, and message ports of the blocks are not connected.
+    """
+    if not isinstance(name, str):
+        raise TypeError(f"chain name must be a str, not {type(name).__name__}")
+    if not blocks:
+        raise ValueError("At least one block required for chain")
+    for position, block in enumerate(blocks):
+        if not hasattr(block, "to_basic_block"):
+            raise TypeError(
+                f"chain element {position} is not a block: {type(block).__name__} object has no to_basic_block()")
+
+    first = blocks[0].to_basic_block()
+    last = blocks[-1].to_basic_block()
+    in_sizes = _chain_port_sizes(first.input_signature())
+    out_sizes = _chain_port_sizes(last.output_signature())
+
+    hier = hier_block2(name, _chain_io_signature(in_sizes), _chain_io_signature(out_sizes))
+    # Python blocks that are only referenced from C++ get garbage collected.
+    hier._chain_blocks = tuple(blocks)
+
+    if len(blocks) > 1:
+        hier.connect(*blocks)
+    elif not in_sizes and not out_sizes:
+        hier.connect(blocks[0])
+    for port in range(len(in_sizes)):
+        hier.connect((hier, port), (first, port))
+    for port in range(len(out_sizes)):
+        hier.connect((last, port), (hier, port))
+    return hier
