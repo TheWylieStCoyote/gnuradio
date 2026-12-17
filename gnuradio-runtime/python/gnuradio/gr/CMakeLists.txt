@@ -33,6 +33,7 @@ if(ENABLE_TESTING)
     set(py_qa_test_files    qa_flowgraph.py
                             qa_prefs.py
                             qa_python_logging.py
+                            qa_raise_block_errors.py
                             qa_random.py
                             qa_realtime.py
                             qa_sys_paths.py
