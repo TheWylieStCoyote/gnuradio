@@ -1,0 +1,517 @@
+#
+# Copyright 2026 Wylie Standage-Beier
+#
+# This file is part of GNU Radio
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+#
+
+"""
+Decorators that make a block class from a function.
+
+    @gr.sync_function
+    def mag_squared(x: np.complex64) -> np.float32:
+        return np.abs(x) ** 2
+
+    tb.connect(src, mag_squared(), snk)
+
+The decorated name is a block class: every call makes a new block. The
+function is the work of that block, written as gr.ports describes it
+for a method, without self:
+
+Ports: every positional parameter is one input port, the return
+annotation gives the output ports (``tuple[A, B]`` for several, none
+for a block without outputs). The annotations are item types, as in an
+io signature, ``(np.float32, 1024)`` being a port of vectors. The
+function gets the numpy views of the input buffers and returns one
+array per output port, which is checked (length, item shape, type) and
+copied into the output buffer; gr.WORK_DONE instead ends the block.
+Instead of returning its items, the function may fill the output
+buffers: every keyword-only parameter without a default value is one
+output port and receives the buffer, and the function returns the
+number of items produced (None for all). See gr.ports for the details
+and the errors, which are the same here.
+
+Explicit signatures: ``in_sig=[...]`` and ``out_sig=[...]`` given to
+the decorator are used in place of the annotations of the inputs and
+of the outputs, so the function needs none.
+
+Parameters: every keyword-only parameter with a default value is a
+parameter of the block. It is set by keyword when the block is made,
+can be changed later as an attribute of the block, and is passed to
+the function on every call::
+
+    @gr.sync_function
+    def scale(x: np.float32, *, gain=1.0) -> np.float32:
+        return gain * x
+
+    blk = scale(gain=2.0)
+    blk.gain = 3.0      # used from the next call of the function on
+
+Every block class also takes ``name=``, the name of the block, which
+is the name of the function otherwise.
+
+The class: a subclass of gr.sync_block, gr.decim_block or
+gr.interp_block (gr.basic_block for gr.message_function) that carries
+the name, qualified name, module and docstring of the function. The
+function itself stays available as the attribute ``function``, for
+calling it directly, as in a test. The ports found are available as
+``cls.work.__gr_ports__`` (provisional, see gr.ports).
+
+What a function block cannot do: it has no self, so stream tags,
+message ports next to stream ports, history and state kept between
+calls are not available. Write a class with gr.ports on work for
+those. Blocks that are not of a fixed rate are written as a
+gr.basic_block with gr.ports on general_work. Only plain functions
+(def or lambda) are accepted, not generators or callable objects.
+Copying and pickling of the blocks is not supported, as for any Python
+block.
+"""
+
+import inspect as _inspect
+import sys as _sys
+
+import numpy as _numpy
+import pmt as _pmt
+
+from . import gateway as _gateway
+
+_EMPTY = _inspect.Parameter.empty
+_UNSET = _gateway._UNSET
+
+
+class _output_ports(object):
+    # A return annotation that gr.ports reads as tuple[A, B]. typing.Tuple
+    # does not take what an out_sig may hold (numpy.dtype objects), and
+    # tuple[...] needs Python 3.9.
+    __origin__ = tuple
+
+    def __init__(self, types):
+        self.__args__ = tuple(types)
+
+    def __repr__(self):
+        return 'tuple[{}]'.format(', '.join(str(t) for t in self.__args__))
+
+
+def _plain_function(decorator, fn, usage):
+    if _inspect.isclass(fn):
+        raise TypeError("{}: {} is a class, not a function. In a class, decorate its work method "
+                        "with gr.ports instead".format(decorator, fn.__qualname__))
+    if not _inspect.isfunction(fn):
+        raise TypeError("{} must decorate a function ({}), not {!r}. State kept between calls belongs "
+                        "in a class with gr.ports on work".format(decorator, usage, fn))
+    if _inspect.isgeneratorfunction(fn) or _inspect.iscoroutinefunction(fn) or _inspect.isasyncgenfunction(fn):
+        raise TypeError("{}: {}() is a generator or async function, which is not supported. State kept "
+                        "between calls belongs in a class with gr.ports on work".format(
+                            decorator, fn.__qualname__))
+
+
+def _split_parameters(decorator, fn):
+    """
+    Return the parameters of fn as three lists: positional ones,
+    keyword-only ones without default, and keyword-only ones with a
+    default (the block parameters); annotations evaluated.
+    """
+    name = fn.__qualname__
+    try:
+        if _sys.version_info >= (3, 10):
+            sig = _inspect.signature(fn, eval_str=True)
+        else:
+            sig = _gateway._eval_str_signature(fn)
+    except Exception as e:
+        raise TypeError("{}: cannot evaluate the annotations of {}(): {}: {}".format(
+            decorator, name, type(e).__name__, e)) from None
+
+    positional, outputs, params = [], [], []
+    for p in sig.parameters.values():
+        if p.kind in (_inspect.Parameter.VAR_POSITIONAL, _inspect.Parameter.VAR_KEYWORD):
+            raise TypeError("{}: {}(): '{}{}' is not supported, every port and every parameter needs a "
+                            "parameter of its own".format(
+                                decorator, name, '*' if p.kind is _inspect.Parameter.VAR_POSITIONAL else '**',
+                                p.name))
+        if p.kind is _inspect.Parameter.KEYWORD_ONLY:
+            (outputs if p.default is _EMPTY else params).append(p)
+        elif p.default is not _EMPTY:
+            raise TypeError("{0}: {1}(): parameter '{2}' has a default value. A positional parameter is an "
+                            "input port; to make '{2}' a parameter of the block, make it keyword-only: "
+                            "def {3}(..., *, {2}={4!r})".format(decorator, name, p.name, fn.__name__, p.default))
+        else:
+            positional.append(p)
+    if positional and positional[0].name == 'self':
+        raise TypeError("{}: {}() takes self, but a function block is a plain function without it. In a "
+                        "class, decorate its work method with gr.ports instead".format(decorator, name))
+    return sig, positional, outputs, params
+
+
+def _check_parameters(decorator, fn, base, params):
+    """Refuse block parameters whose name the block needs itself."""
+    for p in params:
+        if p.name in ('name', 'function', 'gateway', 'msg_handlers') or p.name.startswith('_') or \
+                hasattr(base, p.name) or hasattr(_gateway.block_gateway, p.name):
+            raise TypeError("{}: {}(): the parameter '{}' cannot be a parameter of the block, because "
+                            "the block has an attribute of that name itself (or the name starts with "
+                            "'_'); rename it".format(decorator, fn.__qualname__, p.name))
+
+
+def _signature_types(decorator, fn, which, sig):
+    if isinstance(sig, (str, bytes, type, _numpy.dtype)):
+        raise TypeError("{}: {}(): {} must be a list of item types, one per port, not {!r}".format(
+            decorator, fn.__qualname__, which, sig))
+    types = []
+    for i, entry in enumerate(sig or ()):
+        try:
+            types.append(_numpy.dtype(entry))
+        except Exception as e:
+            raise TypeError("{}: {}(): entry {} of {} is {!r}, which numpy cannot use as an item type: "
+                            "{}".format(decorator, fn.__qualname__, i, which, entry, e)) from None
+    return types
+
+
+def _listed(params):
+    return ', '.join("'{}'".format(p.name) for p in params)
+
+
+def _ports_signature(decorator, fn, in_sig, out_sig, source):
+    """
+    The signature of the work method for fn, for gr.ports to read: self,
+    then the port parameters of fn, annotated from in_sig and out_sig
+    where those were given. Also returns the block parameters of fn.
+    """
+    name = fn.__qualname__
+    sig, positional, outputs, params = _split_parameters(decorator, fn)
+
+    if in_sig is not _UNSET:
+        types = _signature_types(decorator, fn, 'in_sig', in_sig)
+        if not types and len(positional) == 1:
+            # A source: its one parameter is the number of items wanted.
+            positional = [positional[0].replace(annotation=int)]
+        elif len(types) != len(positional):
+            raise TypeError("{}: {}(): in_sig has {} entries, but the function has {} positional "
+                            "parameter{} ({}); every input port is one positional parameter".format(
+                                decorator, name, len(types), len(positional),
+                                '' if len(positional) == 1 else 's', _listed(positional) or 'none'))
+        else:
+            positional = [p.replace(annotation=t) for p, t in zip(positional, types)]
+    elif source and len(positional) == 1 and positional[0].annotation is _EMPTY:
+        positional = [positional[0].replace(annotation=int)]
+    else:
+        for p in positional:
+            if p.annotation is _EMPTY:
+                raise TypeError("{0}: {1}(): parameter '{2}' has no annotation and no in_sig was given, so "
+                                "the item type of that input port is missing. Annotate it, as in "
+                                "'{2}: numpy.float32', or pass in_sig=[...] to the decorator".format(
+                                    decorator, name, p.name))
+
+    ret = sig.return_annotation
+    if out_sig is not _UNSET:
+        types = _signature_types(decorator, fn, 'out_sig', out_sig)
+        if outputs:
+            if len(types) != len(outputs):
+                raise TypeError("{}: {}(): out_sig has {} entries, but the function has {} keyword-only "
+                                "parameter{} without default ({}), each of which is one output buffer to "
+                                "fill".format(decorator, name, len(types), len(outputs),
+                                              '' if len(outputs) == 1 else 's', _listed(outputs)))
+            outputs = [p.replace(annotation=t) for p, t in zip(outputs, types)]
+            ret = _EMPTY
+        elif len(types) == 1:
+            ret = types[0]
+        else:
+            ret = _output_ports(types) if types else _EMPTY
+    else:
+        for p in outputs:
+            if p.annotation is _EMPTY:
+                raise TypeError("{0}: {1}(): keyword-only parameter '{2}' has neither a default value nor "
+                                "an annotation. Give it a default to make it a parameter of the block "
+                                "('{2}=1.0'), or an item type to make it an output buffer that the "
+                                "function fills ('{2}: numpy.float32')".format(decorator, name, p.name))
+
+    self_param = _inspect.Parameter('self', _inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    return (_inspect.Signature([self_param] + positional + outputs, return_annotation=ret),
+            tuple(p.name for p in outputs), params)
+
+
+def _work_method(decorator, fn, in_sig, out_sig, source=False):
+    """
+    The work method of the block class for fn: fn behind a method that
+    drops self and adds the block parameters, decorated with gr.ports.
+    """
+    signature, out_names, params = _ports_signature(decorator, fn, in_sig, out_sig, source)
+    names = tuple(p.name for p in params)
+
+    if names:
+        def work(self, *args, **kwargs):
+            for name in names:
+                kwargs[name] = getattr(self, name)
+            return fn(*args, **kwargs)
+    elif out_names:
+        def work(self, *args, **kwargs):
+            return fn(*args, **kwargs)
+    else:
+        def work(self, *args):
+            return fn(*args)
+
+    # gr.ports reads the ports from this signature. Its messages name
+    # the function by __qualname__.
+    work.__signature__ = signature
+    work.__qualname__ = fn.__qualname__
+    work.__module__ = fn.__module__
+    work.__doc__ = fn.__doc__
+    try:
+        method = _gateway.ports(work)
+    except TypeError as e:
+        message = str(e)
+        if message.startswith('gr.ports: '):
+            message = decorator + message[len('gr.ports'):]
+        raise TypeError(message) from None
+    work.__qualname__ = method.__qualname__ = fn.__qualname__ + '.work'
+    return method, params
+
+
+def _block_class(decorator, fn, base, params, init_block, namespace):
+    """Make the block class for fn; init_block(self, name) calls __init__ of base."""
+    _check_parameters(decorator, fn, base, params)
+    defaults = dict((p.name, p.default) for p in params)
+
+    def __init__(self, *args, **kwargs):
+        if args:
+            raise TypeError("{}() takes its arguments by keyword only ({})".format(
+                fn.__name__, ', '.join(list(defaults) + ['name'])))
+        name = kwargs.pop('name', None)
+        if name is None:
+            name = fn.__name__
+        elif not isinstance(name, str):
+            raise TypeError("{}(): name must be a str, not {!r}".format(fn.__name__, name))
+        for key in kwargs:
+            if key not in defaults:
+                raise TypeError("{}() got an unexpected keyword argument '{}'; it takes {}".format(
+                    fn.__name__, key, ', '.join(list(defaults) + ['name'])))
+        for key, value in defaults.items():
+            setattr(self, key, kwargs.get(key, value))
+        init_block(self, name)
+
+    __init__.__qualname__ = fn.__qualname__ + '.__init__'
+    __init__.__module__ = fn.__module__
+    namespace = dict(namespace)
+    namespace.update(
+        __init__=__init__,
+        __doc__=fn.__doc__,
+        __module__=fn.__module__,
+        __qualname__=fn.__qualname__,
+        function=staticmethod(fn),
+        # What help() and inspect.signature() show for the class
+        __signature__=_inspect.Signature(
+            [p.replace(annotation=_EMPTY) for p in params] +
+            [_inspect.Parameter('name', _inspect.Parameter.KEYWORD_ONLY, default=None)]))
+    return type(fn.__name__, (base,), namespace)
+
+
+def _decorator(make, function, options):
+    # Both spellings: @gr.sync_function and @gr.sync_function(...)
+    if function is None:
+        return lambda fn: make(fn, **options)
+    return make(function, **options)
+
+
+def _rate(decorator, which, value):
+    if value is _UNSET:
+        raise TypeError("{0} needs {1}=, as in @{0}({1}=4)".format(decorator, which))
+    if isinstance(value, bool) or not isinstance(value, (int, _numpy.integer)) or value < 1:
+        raise TypeError("{}: {} must be an integer of at least 1, not {!r}".format(decorator, which, value))
+    return int(value)
+
+
+def _sync_class(decorator, fn, in_sig, out_sig, check=None):
+    _plain_function(decorator, fn, "as in '@{}' above a def".format(decorator))
+    work, params = _work_method(decorator, fn, in_sig, out_sig, source=check == 'source')
+    info = work.__gr_ports__
+    if check == 'source' and info.in_names:
+        raise TypeError("{}: {}() has input ports ({}), which a source cannot have; use "
+                        "gr.sync_function".format(decorator, fn.__qualname__, ', '.join(info.in_names)))
+    if check == 'source' and not info.out_types:
+        raise TypeError("{}: {}() has no output port; add a return annotation or out_sig=[...]".format(
+            decorator, fn.__qualname__))
+    if check == 'sink' and info.out_types:
+        raise TypeError("{}: {}() has output ports ({}), which a sink cannot have; use "
+                        "gr.sync_function".format(decorator, fn.__qualname__,
+                                                  ', '.join(str(t) for t in info.out_types)))
+    return _block_class(decorator, fn, _gateway.sync_block, params,
+                        lambda self, name: _gateway.sync_block.__init__(self, name), {'work': work})
+
+
+def sync_function(function=None, *, in_sig=_UNSET, out_sig=_UNSET):
+    """
+    Make a gr.sync_block class from a function: one output item for
+    each input item.
+
+        @gr.sync_function
+        def mag_squared(x: np.complex64) -> np.float32:
+            return np.abs(x) ** 2
+
+        @gr.sync_function(in_sig=[np.complex64], out_sig=[np.float32])
+        def mag2(x):
+            return np.abs(x) ** 2
+
+        tb.connect(src, mag_squared(), snk)
+
+    The decorated name is a block class; call it to make a block. The
+    positional parameters of the function are the input ports and its
+    return annotation gives the output ports, as gr.ports reads them
+    from a work method; in_sig and out_sig, if given, are used in place
+    of the annotations. Keyword-only parameters with a default value
+    are parameters of the block (``scale(gain=2.0)``, ``blk.gain = 3``);
+    keyword-only parameters without one are output buffers to fill.
+    The block takes ``name=``; the function is ``mag_squared.function``.
+
+    Not available in the function: self, and with it tags, messages and
+    state. See the module gnuradio.gr.function_blocks and gr.ports.
+    """
+    return _decorator(lambda fn, **options: _sync_class('gr.sync_function', fn, **options),
+                      function, dict(in_sig=in_sig, out_sig=out_sig))
+
+
+def source_function(function=None, *, out_sig=_UNSET):
+    """
+    Make a source block class (a gr.sync_block without inputs) from a
+    function.
+
+        @gr.source_function
+        def ones(n) -> np.float32:
+            return np.ones(n, dtype=np.float32)
+
+    The function takes the number of items wanted and returns at most
+    that many, or gr.WORK_DONE to end the flowgraph. Its return
+    annotation (or out_sig) gives the output ports. The in-place form
+    has no n: ``def ones(*, out: np.float32)`` fills out, of the length
+    wanted. Returning no items makes the scheduler call again after a
+    pause. Otherwise as gr.sync_function.
+    """
+    return _decorator(lambda fn, **options: _sync_class('gr.source_function', fn, _UNSET, check='source',
+                                                        **options),
+                      function, dict(out_sig=out_sig))
+
+
+def sink_function(function=None, *, in_sig=_UNSET):
+    """
+    Make a sink block class (a gr.sync_block without outputs) from a
+    function.
+
+        @gr.sink_function
+        def show(x: np.uint8):
+            print(x.tobytes())
+
+    The function returns None, which consumes all the items it was
+    given, or gr.WORK_DONE. The arrays it gets are views of the input
+    buffers: copy what is kept after the call. Otherwise as
+    gr.sync_function.
+    """
+    return _decorator(lambda fn, **options: _sync_class('gr.sink_function', fn, out_sig=_UNSET, check='sink',
+                                                        **options),
+                      function, dict(in_sig=in_sig))
+
+
+def decim_function(function=None, *, decim=_UNSET, in_sig=_UNSET, out_sig=_UNSET):
+    """
+    Make a gr.decim_block class from a function: one output item for
+    every decim input items.
+
+        @gr.decim_function(decim=4)
+        def take_every_fourth(x: np.complex64) -> np.complex64:
+            return x[::4]
+
+    The function is given k * decim items and returns at most k.
+    Otherwise as gr.sync_function.
+    """
+    def make(fn, decim, in_sig, out_sig):
+        decim = _rate('gr.decim_function', 'decim', decim)
+        _plain_function('gr.decim_function', fn, "as in '@gr.decim_function(decim=4)' above a def")
+        work, params = _work_method('gr.decim_function', fn, in_sig, out_sig)
+        return _block_class('gr.decim_function', fn, _gateway.decim_block, params,
+                            lambda self, name: _gateway.decim_block.__init__(self, name, decim=decim),
+                            {'work': work})
+
+    return _decorator(make, function, dict(decim=decim, in_sig=in_sig, out_sig=out_sig))
+
+
+def interp_function(function=None, *, interp=_UNSET, in_sig=_UNSET, out_sig=_UNSET):
+    """
+    Make a gr.interp_block class from a function: interp output items
+    for each input item.
+
+        @gr.interp_function(interp=2)
+        def repeat(x: np.float32) -> np.float32:
+            return np.repeat(x, 2)
+
+    The function is given k items and returns at most k * interp, a
+    multiple of interp. Otherwise as gr.sync_function.
+    """
+    def make(fn, interp, in_sig, out_sig):
+        interp = _rate('gr.interp_function', 'interp', interp)
+        _plain_function('gr.interp_function', fn, "as in '@gr.interp_function(interp=2)' above a def")
+        work, params = _work_method('gr.interp_function', fn, in_sig, out_sig)
+        return _block_class('gr.interp_function', fn, _gateway.interp_block, params,
+                            lambda self, name: _gateway.interp_block.__init__(self, name, interp=interp),
+                            {'work': work})
+
+    return _decorator(make, function, dict(interp=interp, in_sig=in_sig, out_sig=out_sig))
+
+
+def message_function(in_port, out_port=None):
+    """
+    Make a message block class (a gr.basic_block without stream ports)
+    from a function: called for every message that arrives on the
+    message port in_port, and what it returns is published on out_port.
+
+        @gr.message_function("in", "out")
+        def add_one(msg):
+            return pmt.from_long(pmt.to_long(msg) + 1)
+
+        blk = add_one()
+        tb.msg_connect(src, "out", blk, "in")
+
+    The function gets the message as a PMT and returns a PMT, or None
+    to publish nothing. Without out_port the block has no output port
+    and the function must return None. Keyword-only parameters with a
+    default value are parameters of the block, and the block takes
+    ``name=``, as with gr.sync_function.
+    """
+    decorator = 'gr.message_function'
+    usage = "as in '@gr.message_function(\"in\", \"out\")' above a def"
+    if not isinstance(in_port, str) or not (out_port is None or isinstance(out_port, str)):
+        raise TypeError("gr.message_function needs the names of its message ports as str, {}; got "
+                        "{!r}".format(usage, in_port if out_port is None else (in_port, out_port)))
+    in_pmt = _pmt.intern(in_port)
+    out_pmt = None if out_port is None else _pmt.intern(out_port)
+
+    def make(fn):
+        _plain_function(decorator, fn, usage)
+        sig, positional, outputs, params = _split_parameters(decorator, fn)
+        if len(positional) != 1 or outputs:
+            raise TypeError("{}: {}() must take one positional parameter, the message; any other "
+                            "parameter must be keyword-only with a default value (a parameter of the "
+                            "block)".format(decorator, fn.__qualname__))
+        names = tuple(p.name for p in params)
+
+        def handle_message(self, msg):
+            result = fn(msg, **dict((name, getattr(self, name)) for name in names))
+            if result is None:
+                return
+            if out_pmt is None:
+                raise TypeError("{}: the function must return None, since the block has no output "
+                                "message port, not {!r}".format(_gateway._block_desc(self), result))
+            if not isinstance(result, _pmt.pmt_base):
+                raise TypeError("{}: the function must return a PMT to publish on '{}' (or None to "
+                                "publish nothing), not {!r}".format(_gateway._block_desc(self), out_port, result))
+            self.message_port_pub(out_pmt, result)
+
+        def init_block(self, name):
+            _gateway.basic_block.__init__(self, name, None, None)
+            self.message_port_register_in(in_pmt)
+            if out_pmt is not None:
+                self.message_port_register_out(out_pmt)
+            self.set_msg_handler(in_pmt, self.handle_message)
+
+        return _block_class(decorator, fn, _gateway.basic_block, params, init_block,
+                            {'handle_message': handle_message})
+
+    return make
