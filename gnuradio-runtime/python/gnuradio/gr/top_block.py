@@ -15,6 +15,7 @@ from .gr_python import (top_block_pb,
                         top_block_unlock_unlocked, logger)  # , dot_graph_tb)
 
 from .hier_block2 import hier_block2
+from . import connect_syntax as _connect_syntax
 import threading
 
 
@@ -96,6 +97,9 @@ class top_block(hier_block2):
         hier_block2.__init__(self, name, None, None, top_block_pb(name, catch_exceptions))
         self.logger = logger(f"Python Top Blk {name}")
         self.handle_sigint = True
+
+    # A top block has no stream ports: tb[0] is the TypeError it always was.
+    __getitem__ = _connect_syntax._unsubscriptable
 
     def __repr__(self):
         """
