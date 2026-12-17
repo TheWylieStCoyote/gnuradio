@@ -34,6 +34,7 @@ if(ENABLE_TESTING)
     set(py_qa_test_files    qa_block_methods.py
                             qa_flowgraph.py
                             qa_prefs.py
+                            qa_publish.py
                             qa_python_logging.py
                             qa_random.py
                             qa_realtime.py
