@@ -12,6 +12,7 @@ include(GrPython)
 gr_python_install(
     FILES __init__.py
           block_methods.py
+          declared_tags.py
           exceptions.py
           _tag_types.py
           tag_keys.py
@@ -34,6 +35,7 @@ if(ENABLE_TESTING)
     include(GrTest)
     file(GLOB py_qa_test_files "qa_*.py")
     set(py_qa_test_files    qa_block_methods.py
+                            qa_declared_tags.py
                             qa_flowgraph.py
                             qa_prefs.py
                             qa_python_logging.py
