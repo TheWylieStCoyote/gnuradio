@@ -10,6 +10,8 @@
 
 import numpy
 import ctypes
+import operator
+import warnings
 
 from . import gr_python as gr
 from .gr_python import io_signature  # , io_signaturev
@@ -37,6 +39,151 @@ def pointer_to_ndarray(addr, dtype, nitems):
 ########################################################################
 
 
+def _vector_element_type(dtype):
+    """
+    Validate the element type of a gr.vector and return its canonical
+    form: the numpy scalar type where that says everything
+    (numpy.complex64), the numpy.dtype itself otherwise (non-native byte
+    order, structured types, sized strings).
+    """
+    if isinstance(dtype, (tuple, list)):
+        if isinstance(dtype, tuple) and len(dtype) == 2:
+            raise TypeError(
+                "gr.vector: the element type must be a scalar type, not the vector type {!r}; for a "
+                "multi-dimensional item pass a shape, as in gr.vector(numpy.float32, (4, 8))".format(dtype))
+        raise TypeError("gr.vector: {!r} is not a numpy data type".format(dtype))
+    if dtype is None:
+        raise TypeError("gr.vector: the element type must be a numpy data type, not None")
+    try:
+        element = numpy.dtype(dtype)
+    except (TypeError, ValueError) as error:
+        raise TypeError("gr.vector: {!r} is not a numpy data type ({})".format(dtype, error)) from None
+    if element.shape:
+        raise TypeError(
+            "gr.vector: the element type must be a scalar type, not the vector type {!r}; for a "
+            "multi-dimensional item pass a shape, as in gr.vector(numpy.float32, (4, 8))".format(dtype))
+    if element.hasobject:
+        raise TypeError("gr.vector: {!r} holds Python objects, which a stream cannot carry".format(dtype))
+    if element.itemsize == 0:
+        raise ValueError(
+            "gr.vector: {!r} has no fixed item size; give a sized type such as 'S8'".format(dtype))
+    if numpy.dtype(element.type) == element:
+        return element.type
+    return element
+
+
+def _vector_dimension(length):
+    """
+    Validate one dimension of a gr.vector and return it as an int.
+    """
+    if isinstance(length, (bool, numpy.bool_)):
+        raise TypeError("gr.vector: the length must be an integer, not {!r}".format(length))
+    try:
+        n = operator.index(length)
+    except TypeError:
+        raise TypeError("gr.vector: the length must be an integer, not {!r}".format(length)) from None
+    if n < 1:
+        raise ValueError("gr.vector: the length must be at least 1, not {!r}".format(length))
+    return n
+
+
+class vector(tuple):
+    """
+    A vector stream type: every item of the stream is an array of
+    ``length`` elements of ``dtype``, as produced by an FFT block. This
+    is a stream item type for io signatures, not a PMT vector.
+
+    Args:
+
+    dtype: the numpy type of one element: a numpy scalar type, a
+    numpy.dtype or a type name ("complex64").
+
+    length (int): the number of elements in one item, at least 1. A
+    tuple of ints, (4, 8), declares multi-dimensional items.
+
+    Use it as an entry of in_sig/out_sig. The work function then gets a
+    2-D array of shape (items, length) for that port:
+
+        class spectrum_avg(gr.sync_block):
+            def __init__(self, fft_size=1024):
+                gr.sync_block.__init__(self, "spectrum_avg",
+                                       in_sig=[gr.vector(np.complex64, fft_size)],
+                                       out_sig=[gr.vector(np.float32, fft_size)])
+
+        >>> v = gr.vector(np.complex64, 1024)
+        >>> v
+        gr.vector(complex64, 1024)
+        >>> v.dtype, v.vlen, v.itemsize
+        (dtype('complex64'), 1024, 8192)
+        >>> v == (np.complex64, 1024)
+        True
+
+    A gr.vector is the tuple (scalar type, length) that io signatures
+    have always accepted, with a name: it compares and hashes equal to
+    that tuple, numpy.dtype() reads both alike, and the bare tuple keeps
+    working. Type names and dtypes are stored as the numpy scalar type,
+    so gr.vector("complex64", 4) == (np.complex64, 4); only types that a
+    scalar type cannot express (">f4", structured types) stay dtypes.
+
+    A length of 1 is the tuple (dtype, 1), which numpy has so far read
+    as the plain scalar type, giving work arrays of shape (items,). Pass
+    the shape (1,) to get (items, 1) for certain.
+
+    Attributes (read-only):
+
+    dtype: numpy.dtype of one element.
+
+    vlen (int): number of elements in one item.
+
+    itemsize (int): size of one item in bytes, dtype.itemsize * vlen.
+
+    shape (tuple): shape of one item; work sees (items,) + shape.
+    """
+
+    __slots__ = ()
+
+    def __new__(cls, dtype, length):
+        element = _vector_element_type(dtype)
+        if isinstance(length, tuple):
+            if not length:
+                raise ValueError("gr.vector: the shape must have at least one dimension")
+            length = tuple(_vector_dimension(n) for n in length)
+        else:
+            length = _vector_dimension(length)
+        return tuple.__new__(cls, (element, length))
+
+    def __getnewargs__(self):
+        return tuple(self)
+
+    def __repr__(self):
+        element = self[0]
+        return "gr.vector({}, {!r})".format(
+            element.__name__ if isinstance(element, type) else repr(element), self[1])
+
+    @property
+    def dtype(self):
+        return numpy.dtype(self[0])
+
+    @property
+    def shape(self):
+        if self[1] == 1:
+            # What (dtype, 1) means is up to numpy, which warns about it.
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", FutureWarning)
+                return numpy.dtype(self).shape
+        return self[1] if isinstance(self[1], tuple) else (self[1],)
+
+    @property
+    def vlen(self):
+        if isinstance(self[1], tuple):
+            return int(numpy.prod(self[1], dtype=numpy.int64))
+        return self[1]
+
+    @property
+    def itemsize(self):
+        return self.dtype.itemsize * self.vlen
+
+
 class py_io_signature(object):
     """
     Describes the type/number of ports for block input or output.
@@ -54,7 +201,8 @@ class py_io_signature(object):
 
         type_list (list[str]): numpy type names for each port. If the
         number of connected ports is greater than the number of types
-        provided, the last type in the list is repeated.
+        provided, the last type in the list is repeated. A vector port
+        is gr.vector(numpy.complex64, 1024) or the equal tuple.
         """
         self.__min_ports = min_ports
         self.__max_ports = max_ports
@@ -261,7 +409,7 @@ class basic_block(gateway_block):
     out_sig (gr.py_io_signature): output port signature
 
     For backward compatibility, a sequence of numpy type names is also
-    accepted as an io signature.
+    accepted as an io signature. Use gr.vector for a vector port.
     """
 
     def __init__(self, name, in_sig, out_sig):
@@ -286,7 +434,7 @@ class sync_block(gateway_block):
     out_sig (gr.py_io_signature): output port signature
 
     For backward compatibility, a sequence of numpy type names is also
-    accepted as an io signature.
+    accepted as an io signature. Use gr.vector for a vector port.
     """
 
     def __init__(self, name, in_sig, out_sig):
@@ -314,7 +462,7 @@ class decim_block(gateway_block):
     out_sig (gr.py_io_signature): output port signature
 
     For backward compatibility, a sequence of numpy type names is also
-    accepted as an io signature.
+    accepted as an io signature. Use gr.vector for a vector port.
     """
 
     def __init__(self, name, in_sig, out_sig, decim):
@@ -347,7 +495,7 @@ class interp_block(gateway_block):
     out_sig (gr.py_io_signature): output port signature
 
     For backward compatibility, a sequence of numpy type names is also
-    accepted as an io signature.
+    accepted as an io signature. Use gr.vector for a vector port.
     """
 
     def __init__(self, name, in_sig, out_sig, interp):
