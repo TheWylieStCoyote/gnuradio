@@ -6,11 +6,37 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
 
+"""
+Exception classes of the gr module.
+
+They are available as gr.NotDAG and gr.CantHappen. GNU Radio itself does
+not raise them: the errors of flowgraphs and blocks are reported with the
+built-in exceptions, ValueError and RuntimeError mostly.
+"""
+
+
 class NotDAG (Exception):
-    """Not a directed acyclic graph"""
+    """
+    Not a directed acyclic graph
+
+    A plain subclass of Exception, for code that checks graphs itself:
+
+        >>> try:
+        ...     raise gr.NotDAG("the graph has a loop")
+        ... except gr.NotDAG as err:
+        ...     print(err)
+        the graph has a loop
+    """
     pass
 
 
 class CantHappen (Exception):
-    """Can't happen"""
+    """
+    Can't happen
+
+    A plain subclass of Exception, for a state that the code rules out:
+
+        >>> issubclass(gr.CantHappen, Exception)
+        True
+    """
     pass
