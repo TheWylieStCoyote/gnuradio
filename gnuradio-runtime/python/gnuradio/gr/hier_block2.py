@@ -9,10 +9,14 @@
 #
 
 import functools
+import warnings as _warnings
 
 from .gr_python import hier_block2_pb
 from .gr_python import logger
 from .gateway import _check_port_names
+from .gateway import gateway_block as _gateway_block
+from .gateway import _make_stream_ports
+from .gateway import PortTypeWarning
 
 import pmt
 
@@ -75,7 +79,84 @@ def _hier_port_names(names, impl, name, which):
     return names
 
 
+def _endpoint_block(point):
+    """The block of an endpoint as it was given to connect."""
+    return point if hasattr(point, "to_basic_block") else point[0]
+
+
+def _mismatch_error(hier, err, src_point, src_port, dst_point, dst_port):
+    """
+    For the 'itemsize mismatch' error of the C++ connect: an exception of
+    the same type whose message is the original one followed by what
+    each side is and, where a gr-blocks conversion would fit, which one.
+    None for any other error, or if nothing can be added.
+    """
+    original = str(err)
+    if not original.startswith('itemsize mismatch: '):
+        return None
+    try:
+        src_block, dst_block = _endpoint_block(src_point), _endpoint_block(dst_point)
+        # Inside a hier block its own inputs are sources, its outputs destinations
+        src = _make_stream_ports(src_block, 'input' if src_block is hier else 'output', src_port)
+        dst = _make_stream_ports(dst_block, 'output' if dst_block is hier else 'input', dst_port)
+        known = src.dtype is not None and dst.dtype is not None
+        message = '{}; {} is {}, {} expects {}'.format(
+            original,
+            src._port_text(), src._type_text(known, not known and src.dtype is not None),
+            dst._port_text(), dst._type_text(known, not known and dst.dtype is not None))
+        if known and src.dtype == dst.dtype:
+            have, want = src.vlen, dst.vlen
+            if want == 1 and have > 1:
+                message += '. Insert a vector-to-stream conversion (blocks.vector_to_stream)'
+            elif have == 1 and want > 1:
+                message += '. Insert a stream-to-vector conversion (blocks.stream_to_vector)'
+            elif want and have > want and have % want == 0:
+                message += ('. Insert a conversion to shorter vectors (blocks.vector_to_stream splits each '
+                            'vector of {} into {} of {})'.format(have, have // want, want))
+            elif have and want > have and want % have == 0:
+                message += ('. Insert a conversion to longer vectors (blocks.stream_to_vector joins {} '
+                            'vectors of {} into one of {})'.format(want // have, have, want))
+        longer = type(err)(message)
+        if type(longer) is not type(err) or str(longer) != message:
+            return None
+        return longer
+    except Exception:
+        return None
+
+
+def _same_size_warning(src_block, src_port, dst_block, dst_port):
+    """
+    The text of the gr.PortTypeWarning for a connection of two Python
+    blocks whose items have the same size but another type; None if the
+    types agree.
+    """
+    try:
+        src_type = src_block.out_sig().port_types(src_port + 1)[src_port]
+        dst_type = dst_block.in_sig().port_types(dst_port + 1)[dst_port]
+        if src_type == dst_type or src_type.itemsize != dst_type.itemsize:
+            return None
+        # The same samples in another arrangement, as (4, 8) and 32
+        if src_type.base == dst_type.base:
+            return None
+        # int8 and uint8 are both used for a byte
+        if src_type.base.kind in 'iu' and dst_type.base.kind in 'iu' and \
+                src_type.base.itemsize == dst_type.base.itemsize == 1:
+            return None
+        src = _make_stream_ports(src_block, 'output', src_port)
+        dst = _make_stream_ports(dst_block, 'input', dst_port)
+        return ("connect: {} is {} and {} expects {}: both are {} bytes per item, so they are connected, but "
+                "the items will be read as the other type. If this is intended, ignore gr.PortTypeWarning "
+                "with warnings.filterwarnings".format(src._port_text(), src._type_text(True), dst._port_text(),
+                                                      dst._type_text(True), src.itemsize))
+    except Exception:
+        return None
+
+
 def _multiple_endpoints(func):
+    # connect, and not disconnect, explains an item size mismatch and
+    # warns about items of the same size but another type
+    explain = func.__name__ == 'connect'
+
     @functools.wraps(func)
     def wrapped(self, *points):
         if not points:
@@ -109,8 +190,37 @@ def _multiple_endpoints(func):
                         dst_port = _port_index(self, func.__name__, points[i + 1][0], dst_port, False)
                     edges[i] = ((src, src_port), (dst, dst_port))
 
-            for (src, src_port), (dst, dst_port) in edges:
-                func(self, src, src_port, dst, dst_port)
+            if not explain:
+                for (src, src_port), (dst, dst_port) in edges:
+                    func(self, src, src_port, dst, dst_port)
+                return
+
+            for i, ((src, src_port), (dst, dst_port)) in enumerate(edges):
+                try:
+                    func(self, src, src_port, dst, dst_port)
+                except Exception as err:
+                    longer = _mismatch_error(self, err, points[i], src_port, points[i + 1], dst_port)
+                    if longer is None:
+                        raise
+                    try:
+                        raise longer from err
+                    finally:
+                        # or this frame and the traceback keep each
+                        # other, and with them the blocks, alive
+                        del longer
+                # Both ends Python blocks: their item types are known.
+                # Written out to cost next to nothing for C++ blocks.
+                src_block = points[i]
+                if type(src_block) is tuple or type(src_block) is list:
+                    src_block = src_block[0]
+                if isinstance(src_block, _gateway_block):
+                    dst_block = points[i + 1]
+                    if type(dst_block) is tuple or type(dst_block) is list:
+                        dst_block = dst_block[0]
+                    if isinstance(dst_block, _gateway_block):
+                        message = _same_size_warning(src_block, src_port, dst_block, dst_port)
+                        if message is not None:
+                            _warnings.warn(message, PortTypeWarning, stacklevel=2)
 
     return wrapped
 
@@ -240,6 +350,19 @@ class hier_block2(object):
         numbers can be mixed. An unknown name, or a name for a block whose ports have none
         (all C++ blocks), raises ValueError before anything is connected. Message ports are
         connected with msg_connect.
+
+        The two ends of a connection must have items of the same size in bytes. If they
+        do not, the ValueError says what each side is and, where one would fit, which
+        gr-blocks conversion to insert:
+
+            itemsize mismatch: fft0:0 using 8192, sink0:0 using 8; output 0 of fft 'fft'
+            is complex64 x 1024, input 0 of sink 'sink' expects complex64 (a stream).
+            Insert a vector-to-stream conversion (blocks.vector_to_stream)
+
+        Python blocks know the type of their items; a C++ block or a hier block is
+        described by its item size (see gr.stream_ports). Between two Python blocks,
+        items of the same size but of another type (4 x complex64 into 8 x float32,
+        float32 into int32) are connected as before, with a gr.PortTypeWarning.
         """
         self.primitive_connect(*args)
 
