@@ -9,11 +9,53 @@
 #
 
 import functools
+from collections import namedtuple as _namedtuple
 
 from .gr_python import hier_block2_pb
 from .gr_python import logger
 
 import pmt
+
+#: A stream connection, as listed by hier_block2.connections()
+stream_connection = _namedtuple("stream_connection", ["src", "src_port", "dst", "dst_port"])
+
+#: A message connection, as listed by hier_block2.msg_connections()
+msg_connection = _namedtuple("msg_connection", ["src", "src_port", "dst", "dst_port"])
+
+# Kinds of entries in hier_block2._connection_log
+_STREAM, _MSG, _BLOCK = range(3)
+
+
+def _block_key(basic_block):
+    """
+    Identify a block independently of the Python object that refers to it.
+    """
+    try:
+        return basic_block.unique_id()
+    except AttributeError:
+        return id(basic_block)
+
+
+def _same_msg_port(port_a, port_b):
+    """
+    Compare two message ports, each given as a string or as a PMT.
+    """
+    if isinstance(port_a, str):
+        port_a = pmt.intern(port_a)
+    if isinstance(port_b, str):
+        port_b = pmt.intern(port_b)
+    return pmt.equal(port_a, port_b)
+
+
+def _named(name):
+    """
+    Give a function the name of the public method it implements, so that the error messages of the
+    decorators below keep naming that method.
+    """
+    def decorator(func):
+        func.__name__ = name
+        return func
+    return decorator
 
 
 def _multiple_endpoints(func):
@@ -81,6 +123,13 @@ class hier_block2(object):
         """
         self._impl = underlying_impl or hier_block2_pb(name, input_signature, output_signature)
         self.logger = logger(f"Py Hier Blk {name}")
+        # What was connected through this Python object, in the order it was connected. Each entry is
+        # (kind, record, key of src, key of dst); see connections(), msg_connections() and blocks().
+        self._connection_log = []
+        # Keys of the blocks the C++ hier block holds in its list of blocks without stream connections
+        self._unwired_keys = []
+        # While a connect or disconnect call runs: the object the caller passed for each block, by key
+        self._passed_blocks = {}
         self._forward_impl_members()
 
     def _forward_impl_members(self):
@@ -110,8 +159,7 @@ class hier_block2(object):
     # FIXME: these should really be implemented
     # in the original C++ class (gr_hier_block2), then they would all be inherited here
 
-    @_multiple_endpoints
-    def connect(self, *args):
+    def connect(self, *points):
         """
         Connect two or more block endpoints.  An endpoint is either a (block, port)
         tuple or a block instance.  In the latter case, the port number is assumed
@@ -123,10 +171,9 @@ class hier_block2(object):
         If multiple arguments are provided, connect will attempt to wire them in series,
         interpreting the endpoints as inputs or outputs as appropriate.
         """
-        self.primitive_connect(*args)
+        self._call_with_passed_blocks(self._connect_and_log, points, points)
 
-    @_multiple_endpoints
-    def disconnect(self, *args):
+    def disconnect(self, *points):
         """
         Disconnect two or more endpoints in the flowgraph.
 
@@ -135,25 +182,193 @@ class hier_block2(object):
 
         If more than two arguments are provided, they are disconnected successively.
         """
-        self.primitive_disconnect(*args)
+        self._call_with_passed_blocks(self._disconnect_and_log, points, points)
 
-    @_optional_endpoints
-    def msg_connect(self, *args):
+    def msg_connect(self, src, srcport, dst=None, dstport=None):
         """
         Connect two message ports in the flowgraph.
 
         If only two arguments are provided, they must be endpoints (block, port)
         """
-        self.primitive_msg_connect(*args)
+        points = (src, srcport) if dst is None and dstport is None else (src, dst)
+        self._call_with_passed_blocks(self._msg_connect_and_log, points, (src, srcport, dst, dstport))
 
-    @_optional_endpoints
-    def msg_disconnect(self, *args):
+    def msg_disconnect(self, src, srcport, dst=None, dstport=None):
         """
         Disconnect two message ports in the flowgraph.
 
         If only two arguments are provided, they must be endpoints (block, port)
         """
+        points = (src, srcport) if dst is None and dstport is None else (src, dst)
+        self._call_with_passed_blocks(self._msg_disconnect_and_log, points, (src, srcport, dst, dstport))
+
+    def disconnect_all(self):
+        """
+        Disconnect all stream connections in the internal flowgraph, and all blocks connected alone.
+
+        Message connections are not affected.
+        """
+        self._impl.disconnect_all()
+        self._connection_log = [entry for entry in self._connection_log if entry[0] == _MSG]
+        self._unwired_keys = []
+
+    def connections(self):
+        """
+        Return the stream connections of this flowgraph, in the order they were made.
+
+        Each element is a `stream_connection` named tuple (src, src_port, dst, dst_port). src and dst are
+        the objects that were passed to connect(); for the external ports of a hierarchical block that is
+        the hierarchical block itself. A new list is returned on every call.
+
+            tb.connect(src, filt, sink)
+            for src, src_port, dst, dst_port in tb.connections():
+                print(src, src_port, "->", dst, dst_port)
+
+        Only what was connected through connect() of this Python object is listed. Connections made with
+        primitive_connect(), and those inside the hierarchical blocks used in this flowgraph, are not.
+        """
+        return [entry[1] for entry in self._connection_log if entry[0] == _STREAM]
+
+    def msg_connections(self):
+        """
+        Return the message connections of this flowgraph, in the order they were made.
+
+        Each element is a `msg_connection` named tuple (src, src_port, dst, dst_port). src and dst are the
+        objects, and the ports the strings or PMTs, that were passed to msg_connect(). A new list is
+        returned on every call.
+
+            tb.msg_connect(strobe, "strobe", debug, "print")
+            for conn in tb.msg_connections():
+                print(conn.src, conn.src_port, "->", conn.dst, conn.dst_port)
+
+        Only what was connected through msg_connect() of this Python object is listed. Connections made
+        with primitive_msg_connect(), and those inside the hierarchical blocks used in this flowgraph, are
+        not.
+        """
+        return [entry[1] for entry in self._connection_log if entry[0] == _MSG]
+
+    def blocks(self):
+        """
+        Return the blocks of this flowgraph: every block that takes part in one of connections() or
+        msg_connections(), or that was connected alone with connect(block).
+
+        Each block is listed once, in the order in which the blocks first appear in what is currently
+        connected. The elements are the objects that were passed to connect() or msg_connect(). The
+        hierarchical block itself is not listed, and a hierarchical block used in this flowgraph is listed
+        as one block. A new list is returned on every call.
+
+            tb.connect(src, filt, sink)
+            print(tb.blocks())  # [src, filt, sink]
+
+        Like connections(), this only knows what was connected through this Python object.
+        """
+        seen = {_block_key(self._impl)}
+        blocks = []
+        for kind, record, src_key, dst_key in self._connection_log:
+            if kind == _BLOCK:
+                endpoints = ((record, src_key),)
+            else:
+                endpoints = ((record.src, src_key), (record.dst, dst_key))
+            for block, key in endpoints:
+                if key not in seen:
+                    seen.add(key)
+                    blocks.append(block)
+        return blocks
+
+    # The methods below keep _connection_log in step with the underlying flowgraph. The decorators hand
+    # them basic blocks; _passed_blocks gives back the objects the caller used for these.
+
+    def _call_with_passed_blocks(self, func, points, args):
+        """
+        Call func(*args), and let it find the objects the caller passed as the block of each of points.
+        """
+        passed = {}
+        for point in points:
+            try:
+                block = point if hasattr(point, "to_basic_block") else point[0]
+                passed.setdefault(_block_key(block.to_basic_block()), block)
+            except Exception:
+                # Not usable as an endpoint. The decorator of func raises the error for that.
+                pass
+        self._passed_blocks = passed
+        try:
+            func(*args)
+        finally:
+            self._passed_blocks = {}
+
+    def _passed_block(self, basic_block):
+        return self._passed_blocks.get(_block_key(basic_block), basic_block)
+
+    @_multiple_endpoints
+    @_named("connect")
+    def _connect_and_log(self, *args):
+        self.primitive_connect(*args)
+        if len(args) == 1:
+            key = _block_key(args[0])
+            self._connection_log.append((_BLOCK, self._passed_block(args[0]), key, key))
+            self._unwired_keys.append(key)
+        else:
+            src, src_port, dst, dst_port = args
+            record = stream_connection(self._passed_block(src), int(src_port),
+                                       self._passed_block(dst), int(dst_port))
+            self._connection_log.append((_STREAM, record, _block_key(src), _block_key(dst)))
+
+    @_multiple_endpoints
+    @_named("disconnect")
+    def _disconnect_and_log(self, *args):
+        self.primitive_disconnect(*args)
+        log = self._connection_log
+        if len(args) == 1:
+            key = _block_key(args[0])
+            if key in self._unwired_keys:
+                # The block was in the list of blocks without stream connections: it is only taken off that
+                self._unwired_keys.remove(key)
+                self._connection_log = [entry for entry in log if entry[0] != _BLOCK or entry[2] != key]
+            else:
+                # All stream connections of the block are removed, except those to the external ports
+                owner = _block_key(self._impl)
+                self._connection_log = [entry for entry in log
+                                        if entry[0] != _STREAM or key not in entry[2:] or owner in entry[2:]]
+        else:
+            src, src_port, dst, dst_port = args
+            src_key, dst_key = _block_key(src), _block_key(dst)
+            for pos, (kind, record, entry_src, entry_dst) in enumerate(log):
+                if (kind == _STREAM and entry_src == src_key and entry_dst == dst_key and
+                        record.src_port == int(src_port) and record.dst_port == int(dst_port)):
+                    del log[pos]
+                    break
+
+    @_optional_endpoints
+    def _msg_connect_and_log(self, *args):
+        src, src_port, dst, dst_port = args
+        src_key, dst_key = _block_key(src), _block_key(dst)
+        try:
+            self.primitive_msg_connect(*args)
+        except TypeError:
+            # The arguments did not fit: the C++ hier block was not reached
+            raise
+        except Exception:
+            # The C++ hier block puts the blocks on its list before it checks the ports
+            self._add_unwired(src_key, dst_key)
+            raise
+        self._add_unwired(src_key, dst_key)
+        record = msg_connection(self._passed_block(src), src_port, self._passed_block(dst), dst_port)
+        self._connection_log.append((_MSG, record, src_key, dst_key))
+
+    def _add_unwired(self, src_key, dst_key):
+        if dst_key not in self._unwired_keys:
+            self._unwired_keys += [src_key, dst_key]
+
+    @_optional_endpoints
+    def _msg_disconnect_and_log(self, *args):
         self.primitive_msg_disconnect(*args)
+        src, src_port, dst, dst_port = args
+        src_key, dst_key = _block_key(src), _block_key(dst)
+        for pos, (kind, record, entry_src, entry_dst) in enumerate(self._connection_log):
+            if (kind == _MSG and entry_src == src_key and entry_dst == dst_key and
+                    _same_msg_port(record.src_port, src_port) and _same_msg_port(record.dst_port, dst_port)):
+                del self._connection_log[pos]
+                break
 
     def message_port_register_hier_in(self, portname):
         """
