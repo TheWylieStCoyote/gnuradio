@@ -11,6 +11,7 @@ include(GrPython)
 
 gr_python_install(
     FILES __init__.py
+          _msg_types.py
           block_methods.py
           exceptions.py
           tag_utils.py
@@ -35,6 +36,7 @@ if(ENABLE_TESTING)
                             qa_flowgraph.py
                             qa_msg_handler.py
                             qa_msg_handler_convert.py
+                            qa_msg_handler_types.py
                             qa_prefs.py
                             qa_publish.py
                             qa_python_logging.py
