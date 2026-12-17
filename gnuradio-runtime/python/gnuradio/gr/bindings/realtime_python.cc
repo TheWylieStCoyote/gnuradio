@@ -27,18 +27,47 @@ namespace py = pybind11;
 // pydoc.h is automatically generated in the build directory
 #include <realtime_pydoc.h>
 
+#include "enum_helpers.h"
+
 void bind_realtime(py::module& m)
 {
-    py::enum_<::gr::rt_status_t>(m, "rt_status_t")
-        .value("RT_OK", ::gr::RT_OK)                           // 0
-        .value("RT_NOT_IMPLEMENTED", ::gr::RT_NOT_IMPLEMENTED) // 1
-        .value("RT_NO_PRIVS", ::gr::RT_NO_PRIVS)               // 2
-        .value("RT_OTHER_ERROR", ::gr::RT_OTHER_ERROR)         // 3
+    py::enum_<::gr::rt_status_t> rt_status(
+        m,
+        "rt_status_t",
+        "Result of gr.enable_realtime_scheduling().\n\n"
+        "Spellings: gr.RT_OK, gr.rt_status_t.OK (or .RT_OK), and "
+        "gr.rt_status_t.from_name(\"ok\").");
+    rt_status
+        .value("RT_OK",
+               ::gr::RT_OK, // 0
+               "Real time scheduling is enabled.")
+        .value("RT_NOT_IMPLEMENTED",
+               ::gr::RT_NOT_IMPLEMENTED, // 1
+               "Real time scheduling is not implemented on this platform.")
+        .value("RT_NO_PRIVS",
+               ::gr::RT_NO_PRIVS, // 2
+               "The process lacks the privileges to enable real time scheduling.")
+        .value("RT_OTHER_ERROR",
+               ::gr::RT_OTHER_ERROR, // 3
+               "Enabling real time scheduling failed for another reason.")
         .export_values();
-    py::enum_<::gr::rt_sched_policy>(m, "rt_sched_policy")
-        .value("RT_SCHED_RR", ::gr::RT_SCHED_RR)     // 0
-        .value("RT_SCHED_FIFO", ::gr::RT_SCHED_FIFO) // 1
+    gr::python::enum_add_names(rt_status, "RT_");
+
+    py::enum_<::gr::rt_sched_policy> rt_sched(
+        m,
+        "rt_sched_policy",
+        "Real time scheduling policy of a thread.\n\n"
+        "Spellings: gr.RT_SCHED_RR, gr.rt_sched_policy.RR (or .RT_SCHED_RR), and "
+        "gr.rt_sched_policy.from_name(\"rr\").");
+    rt_sched
+        .value("RT_SCHED_RR",
+               ::gr::RT_SCHED_RR, // 0
+               "Round robin.")
+        .value("RT_SCHED_FIFO",
+               ::gr::RT_SCHED_FIFO, // 1
+               "First in, first out.")
         .export_values();
+    gr::python::enum_add_names(rt_sched, "RT_SCHED_");
 
     m.def("enable_realtime_scheduling",
           &::gr::enable_realtime_scheduling,

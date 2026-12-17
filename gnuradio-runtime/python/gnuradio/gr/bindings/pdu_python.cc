@@ -27,18 +27,37 @@ namespace py = pybind11;
 // pydoc.h is automatically generated in the build directory
 #include <pdu_pydoc.h>
 
+#include "enum_helpers.h"
+
 void bind_pdu(py::module& m)
 {
 
     py::module m_types = m.def_submodule("types");
 
-    py::enum_<::gr::types::vector_type>(m_types, "vector_type")
-        .value("byte_t", ::gr::types::byte_t)       // 0
-        .value("short_t", ::gr::types::short_t)     // 1
-        .value("int_t", ::gr::types::int_t)         // 2
-        .value("float_t", ::gr::types::float_t)     // 3
-        .value("complex_t", ::gr::types::complex_t) // 4
+    py::enum_<::gr::types::vector_type> vector_type(
+        m_types,
+        "vector_type",
+        "Type of the items in the uniform vector of a PDU.\n\n"
+        "Spellings: gr.types.float_t, gr.types.vector_type.float_t, and "
+        "gr.types.vector_type.from_name(\"float_t\").");
+    vector_type
+        .value("byte_t",
+               ::gr::types::byte_t, // 0
+               "Unsigned 8 bit integers.")
+        .value("short_t",
+               ::gr::types::short_t, // 1
+               "Signed 16 bit integers.")
+        .value("int_t",
+               ::gr::types::int_t, // 2
+               "Signed 32 bit integers.")
+        .value("float_t",
+               ::gr::types::float_t, // 3
+               "32 bit floats.")
+        .value("complex_t",
+               ::gr::types::complex_t, // 4
+               "Complex numbers of two 32 bit floats.")
         .export_values();
+    gr::python::enum_add_names(vector_type);
 
     py::implicitly_convertible<int, ::gr::types::vector_type>();
 

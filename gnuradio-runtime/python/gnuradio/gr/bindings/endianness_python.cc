@@ -25,11 +25,24 @@ namespace py = pybind11;
 
 #include <gnuradio/endianness.h>
 
+#include "enum_helpers.h"
+
 void bind_endianness(py::module& m)
 {
 
-    py::enum_<gr::endianness_t>(m, "endianness_t")
-        .value("GR_MSB_FIRST", gr::GR_MSB_FIRST) // 0
-        .value("GR_LSB_FIRST", gr::GR_LSB_FIRST) // 1
+    py::enum_<gr::endianness_t> endianness(
+        m,
+        "endianness_t",
+        "Bit order used by blocks that pack or unpack bits.\n\n"
+        "Spellings: gr.GR_MSB_FIRST, gr.endianness_t.MSB_FIRST (or "
+        ".GR_MSB_FIRST), and gr.endianness_t.from_name(\"msb_first\").");
+    endianness
+        .value("GR_MSB_FIRST",
+               gr::GR_MSB_FIRST, // 0
+               "The most significant bit comes first.")
+        .value("GR_LSB_FIRST",
+               gr::GR_LSB_FIRST, // 1
+               "The least significant bit comes first.")
         .export_values();
+    gr::python::enum_add_names(endianness, "GR_");
 }
