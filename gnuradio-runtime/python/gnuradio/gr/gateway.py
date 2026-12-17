@@ -81,6 +81,7 @@ import pmt
 from . import gr_python as gr
 from . import tag_utils as _tag_utils
 from . import _msg_types
+from . import _port_attributes
 from . import _tag_types
 from .tag_keys import tag_key as _tag_key
 from . import declared_tags as _declared_tags
@@ -2850,7 +2851,9 @@ def msg_handler(port, *, convert=_BY_ANNOTATION):
     message parameter has none, or pmt.pmt_base, gets the PMT, as with
     False. Any other annotation is the type of the port, see below.
 
-    See ``gr.pdu_handler()`` for a handler of PDUs.
+    See ``gr.pdu_handler()`` for a handler of PDUs, and ``gr.MessageIn``
+    for ports declared as attributes of the class, which gives each port
+    an object: blk.freq.
 
     The type of the port:
 
@@ -3311,6 +3314,59 @@ def _declared_msg_output_types(cls):
     return types
 
 
+def _check_port_attributes(cls, early=False):
+    """
+    The message ports that cls declares with gr.MessageIn and
+    gr.MessageOut, as _port_attributes.declared() gives them. Raises
+    TypeError if msg_outputs, or the annotation of a method that
+    gr.msg_handler() or gr.pdu_handler() makes the handler of such a port,
+    gives one of them another type. early: the class is being defined, and
+    what can't be told yet is left for the time a block is constructed.
+    """
+    inputs, outputs = _port_attributes.declared(cls)
+    if outputs:
+        try:
+            types = _declared_msg_output_types(cls)
+        except TypeError:
+            if not early:
+                raise
+            types = {}
+        for port, spec in types.items():
+            attribute = outputs.get(port)
+            if attribute is not None and attribute._spec is not None and \
+                    not _port_attributes._same_type(spec, attribute._spec):
+                raise TypeError(
+                    "%s: the message port '%s' is declared with %s by %s and with %s by msg_outputs. Declare it "
+                    "once, or with the same type" % (cls.__name__, port, attribute._spec.text,
+                                                     attribute._declaration_text(), spec.text))
+    if inputs:
+        try:
+            table = _msg_handler_table(cls)
+        except ValueError:
+            if not early:
+                raise
+            table = ()
+        for port, name, mode, function in table:
+            attribute = inputs.get(port)
+            if attribute is not None and port in getattr(function, '__gr_msg_attributes__', ()):
+                # the handler of the gr.MessageIn itself
+                _port_attributes._check_not_pdu(function, attribute)
+                continue
+            if attribute is None or attribute._spec is None or mode is None:
+                continue
+            if early and any(isinstance(annotation, str) for annotation in
+                             _msg_types.annotations(function, 2 if mode == _CONVERT_PDU else 1)):
+                continue
+            port_type = _handler_types(function, mode, None if early else cls)[1]
+            if port_type is not None and not _port_attributes._same_type(port_type, attribute._spec):
+                raise TypeError(
+                    "%s: the message port '%s' is declared with %s by %s and with %s by the annotation of its "
+                    "handler %s. Declare the type once, or the same twice" % (
+                        cls.__name__, port, attribute._spec.text, attribute._declaration_text(), port_type.text,
+                        name))
+    return inputs, outputs
+
+
 ########################################################################
 # The guts that make this into a gr block
 ########################################################################
@@ -3476,6 +3532,10 @@ class gateway_block(object):
             messages = []
         for message in messages:
             _warn_block_definition(message, _in_class_creation)
+        # The ports declared with gr.MessageIn and gr.MessageOut: what is wrong in the class itself
+        if any(_port_attributes.declared(cls)):
+            _port_attributes.check_names(cls, block_gateway)
+            _check_port_attributes(cls, early=True)
 
     # Weak reference to a top block that asked for the exceptions of this
     # block (gr.top_block(raise_block_errors=True)); None in all other cases.
@@ -3606,16 +3666,29 @@ class gateway_block(object):
 
         # The handlers declared with @msg_handler and @pdu_handler. C++ looks
         # the handler up by name on this object, as for set_msg_handler().
+        attribute_inputs, attribute_outputs = _check_port_attributes(type(self))
         for port, name, mode, function in _msg_handler_table(type(self)):
             port_id = pmt.intern(port)
             spec = None
-            if mode is not None:
+            attribute = attribute_inputs.pop(port, None)
+            if port in getattr(function, '__gr_msg_attributes__', ()):
+                # the handler of a gr.MessageIn: the type is that of the port
+                attribute = attribute or function.__gr_msg_attributes__[port]
+                attribute._check_annotation(function, _msg_types.handler_spec(function, type(self))[0])
+                spec = attribute._compiled
+                if spec.raw:
+                    mode = spec = None
+                elif spec.unknown:
+                    mode, spec = _CONVERT_PYTHON, None
+            elif mode is not None:
                 # what the annotations of the handler say of the messages
                 spec, port_type = _handler_types(function, mode, type(self))
                 if spec is not None and spec.raw:
                     mode = spec = None
                 if port_type is not None:
                     _msg_types.set_port_type(self, 'input', port, port_type)
+            if attribute is not None and attribute._spec is not None:
+                _msg_types.set_port_type(self, 'input', port, attribute._spec)
             self.gateway.message_port_register_in(port_id)
             if mode is None:
                 self.gateway.set_msg_handler_pybind(port_id, name)
@@ -3643,6 +3716,18 @@ class gateway_block(object):
             self._msg_outputs_declared = set(declared)
             for port, spec in _declared_msg_output_types(type(self)).items():
                 _msg_types.set_port_type(self, 'output', port, spec)
+
+        # The ports declared with gr.MessageIn that have no handler, and those of gr.MessageOut
+        for port, attribute in attribute_inputs.items():
+            self.gateway.message_port_register_in(pmt.intern(port))
+            if attribute._spec is not None:
+                _msg_types.set_port_type(self, 'input', port, attribute._spec)
+        for port, attribute in attribute_outputs.items():
+            if port not in declared:
+                self.gateway.message_port_register_out(port)
+                self.__dict__.setdefault('_msg_outputs_declared', set()).add(port)
+            if attribute._spec is not None:
+                _msg_types.set_port_type(self, 'output', port, attribute._spec)
 
     def __getattr__(self, name):
         """

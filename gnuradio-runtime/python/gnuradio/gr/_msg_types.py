@@ -1920,7 +1920,8 @@ def message_ports(block):
 
     The type of a port is known where a Python block declares it: with the
     annotation of a gr.msg_handler() or gr.pdu_handler(), with a mapping in
-    msg_outputs, or with message_port_register_out(port, type=...) and, in
+    msg_outputs, with gr.MessageIn and gr.MessageOut as attributes of the
+    class, or with message_port_register_out(port, type=...) and, in
     a hier block, message_port_register_hier_in/out(port, type=...). Every
     other port has the type None, unknown: those of C++ blocks, and those
     that Python blocks register without type.

@@ -42,8 +42,16 @@ from .adapters import _index
 from . import connect_syntax as _connect_syntax
 
 import pmt
+import typing as _typing
 
 from . import _msg_types
+from . import _port_attributes
+from ._port_attributes import MessageIn as _MessageIn, MessageOut as _MessageOut
+
+_T = _typing.TypeVar('_T')
+# what msg_connect() takes besides port objects: (block, port), and the name of a port
+_MsgEndpoint = _typing.Union[_typing.Tuple[_typing.Any, _typing.Any], _typing.List[_typing.Any]]
+_MsgPortName = _typing.Union[str, pmt.pmt_base]
 
 #: A stream connection, as listed by hier_block2.connections()
 stream_connection = _namedtuple("stream_connection", ["src", "src_port", "dst", "dst_port"])
@@ -908,6 +916,18 @@ class hier_block2(object):
         # id -> weak reference of the Python blocks and Python hier blocks that were connected in here
         self._python_blocks = {}
         self._forward_impl_members()
+        # The message ports that the class declares with gr.MessageIn and gr.MessageOut
+        inputs, outputs = _port_attributes.declared(type(self))
+        for register, ports in ((self.message_port_register_hier_in, inputs),
+                                (self.message_port_register_hier_out, outputs)):
+            for portname, port in ports.items():
+                if port._handlers:
+                    raise TypeError(
+                        "{}: {} has a handler, {}, and a hier block has none: connect the port to a block "
+                        "inside, self.msg_connect(self.{}, block.port)".format(
+                            type(self).__name__, port._declaration_text(), port._handlers[0].__name__,
+                            port._attribute))
+                register(portname, _typing.Any if port.type is None else port.type)
 
     def _forward_impl_members(self):
         """
@@ -951,6 +971,8 @@ class hier_block2(object):
         # A container listed after this class, as in class app(gr.top_block, pubsub), keeps its own
         # self[key], iteration and >>.
         _connect_syntax._keep_mixin_methods(cls)
+        # A port declared with gr.MessageIn or gr.MessageOut must not hide what the block has
+        _port_attributes.check_names(cls, hier_block2_pb)
 
     def __repr__(self):
         """
@@ -1240,11 +1262,39 @@ class hier_block2(object):
         points = _chain_endpoints('disconnect', points)
         self._call_with_passed_blocks(self._disconnect_and_log, points, points)
 
+    @_typing.overload
+    def msg_connect(self, src: '_MessageOut[_T]', srcport: '_MessageIn[_T]') -> None:
+        ...
+
+    @_typing.overload
+    def msg_connect(self, src: '_MessageOut[_typing.Any]', srcport: _MsgEndpoint) -> None:
+        ...
+
+    @_typing.overload
+    def msg_connect(self, src: _MsgEndpoint, srcport: '_typing.Union[_MessageIn[_typing.Any], _MsgEndpoint]') -> None:
+        ...
+
+    @_typing.overload
+    def msg_connect(self, src: _typing.Any, srcport: _MsgPortName, dst: _typing.Any, dstport: _MsgPortName) -> None:
+        ...
+
     def msg_connect(self, src, srcport, dst=None, dstport=None):
         """
         Connect two message ports in the flowgraph.
 
         If only two arguments are provided, they must be endpoints (block, port)
+
+        An endpoint can also be a port object, a gr.message_port: the
+        attribute of a block that declares its ports with gr.MessageOut
+        and gr.MessageIn, or a port from gr.message_ports():
+
+            tb.msg_connect(detector.detections, tuner.freq)
+            tb.msg_connect(detector.detections, (other, "in"))
+
+        The first is the output and the second the input; an input given
+        as the source, or two outputs, is a ValueError that names both. A
+        port object is not accepted among four arguments. A type checker
+        compares the types of two such ports: see gr.MessageOut.
 
         If both ports have a declared type (see gr.message_ports()) and no
         message that the source may send is one the destination accepts, a
@@ -1302,6 +1352,7 @@ class hier_block2(object):
         connects a message port of the hierarchical block to one of an
         inner block; see message_port_register_hier_in().
         """
+        src, srcport, dst, dstport = _port_attributes.endpoints(self, "msg_connect", src, srcport, dst, dstport)
         points = (src, srcport) if dst is None and dstport is None else (src, dst)
         self._call_with_passed_blocks(self._msg_connect_and_log, points, (src, srcport, dst, dstport))
 
@@ -1311,8 +1362,9 @@ class hier_block2(object):
 
         If only two arguments are provided, they must be endpoints (block, port)
 
-        The arguments are those of msg_connect(). A RuntimeError is raised
-        for a connection that does not exist.
+        The arguments are those of msg_connect(), port objects included:
+        tb.msg_disconnect(detector.detections, tuner.freq). A RuntimeError
+        is raised for a connection that does not exist.
 
             >>> tx = gr.basic_block("sender", None, None)
             >>> tx.message_port_register_out(pmt.intern("out"))
@@ -1328,6 +1380,7 @@ class hier_block2(object):
                 ...
             RuntimeError: disconnect called on non-connected edge!
         """
+        src, srcport, dst, dstport = _port_attributes.endpoints(self, "msg_disconnect", src, srcport, dst, dstport)
         points = (src, srcport) if dst is None and dstport is None else (src, dst)
         self._call_with_passed_blocks(self._msg_disconnect_and_log, points, (src, srcport, dst, dstport))
 
