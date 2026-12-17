@@ -9,6 +9,15 @@
 #
 """
 GNU radio specific extension of unittest.
+
+Besides TestCase, this has run_block(), which runs one block on given
+input and returns its output, so that a test does not have to build a
+top block, a source and a sink:
+
+    out = gr_unittest.run_block(my_block(), numpy.arange(10, dtype="f"))
+
+See help(gr_unittest.run_block). gnuradio.gr_pytest has the same as
+pytest fixtures.
 """
 
 import time
@@ -178,9 +187,40 @@ def run(PUT, filename=None, verbosity=1):
     filename: This argument is here for historical reasons.
     '''
     if filename:
-        print("DEPRECATED: Using filename with gr_unittest does no longer "
-              "have any effect.")
+        # Imported here: gr_unittest does not otherwise need gnuradio.gr
+        from gnuradio.gr._deprecation import warn_deprecated
+        warn_deprecated("Using filename with gr_unittest does no longer "
+                        "have any effect.")
     main(verbosity=verbosity)
+
+
+##############################################################################
+# Running a block without building a flowgraph by hand
+##############################################################################
+
+# These need gnuradio.gr, which this module otherwise does not: they are
+# loaded from gnuradio.gr._test_helpers the first time they are used.
+#
+#   run_block(block, data, ...)  run one block on data, return its output
+#   block_result                 what run_block returns with tags/messages
+#   array_source, array_sink     the Python source and sink it uses
+#
+# To compare arrays outside a TestCase, use numpy.testing
+# (assert_array_equal, assert_allclose).
+_LAZY_NAMES = ("array_sink", "array_source", "block_result", "run_block")
+
+
+def __getattr__(name):
+    if name in _LAZY_NAMES:
+        from gnuradio.gr import _test_helpers
+        value = getattr(_test_helpers, name)
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__():
+    return sorted(set(globals()).union(_LAZY_NAMES))
 
 
 ##############################################################################

@@ -23,6 +23,7 @@ list(
     constants_python.cc
     dictionary_logger_backend_python.cc
     endianness_python.cc
+    exceptions_python.cc
     expj_python.cc
     flowgraph_python.cc
     fxpt_python.cc

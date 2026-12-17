@@ -12,6 +12,60 @@
 
 """
 Core contents.
+
+This is the GNU Radio runtime: flowgraphs (top_block, hier_block2), the
+base classes for blocks written in Python (sync_block, decim_block,
+interp_block, basic_block, msg_block, tagged_stream_block) and the
+decorators that make a block from a function (sync_function and its
+relatives), stream tags (tag_t, tag_to_python,
+python_to_tag), I/O signatures, logging and preferences. The signal
+processing blocks are in the other gnuradio modules, such as
+gnuradio.blocks.
+
+A flowgraph is a top_block with connected blocks in it. This one has two
+blocks, both written here in Python: a source, which ends the flowgraph by
+returning -1 from work() when its data is used up, and a sink.
+
+    >>> import numpy
+    >>> from gnuradio import gr
+    >>> class source(gr.sync_block):
+    ...     def __init__(self, data):
+    ...         gr.sync_block.__init__(self, "source", None, [numpy.float32])
+    ...         self.data = list(data)
+    ...     def work(self, input_items, output_items):
+    ...         n = min(len(self.data), len(output_items[0]))
+    ...         output_items[0][:n] = self.data[:n]
+    ...         del self.data[:n]
+    ...         return n or -1
+    >>> class sink(gr.sync_block):
+    ...     def __init__(self):
+    ...         gr.sync_block.__init__(self, "sink", [numpy.float32], None)
+    ...         self.data = []
+    ...     def work(self, input_items, output_items):
+    ...         self.data.extend(input_items[0].tolist())
+    ...         return len(input_items[0])
+    >>> tb = gr.top_block("example")
+    >>> src, snk = source([1, 2, 3]), sink()
+    >>> tb.connect(src, snk)
+    >>> tb.run()
+    >>> snk.data
+    [1.0, 2.0, 3.0]
+
+See help(gr.top_block) for running flowgraphs, help(gr.hier_block2) for
+connecting blocks and for blocks made of other blocks, help(gr.sync_block),
+help(gr.decim_block), help(gr.interp_block) and help(gr.basic_block) for
+writing blocks, and help(gr.tag_to_python) and help(gr.python_to_tag) for
+stream tags.
+
+Further help: gr.msg_block and gr.tagged_stream_block (blocks for messages
+and for packets), gr.ports and gr.sync_function (ports from the signature
+of a function), gr.vector, gr.matrix, gr.tensor, gr.stream_ports,
+gr.to_vector and gr.to_stream (vector ports), gr.record (items with
+named fields), gr.reshape, gr.flatten and
+gr.transpose (the shape of the items in connect), gr.block_port and gr.port_chain (block[port] and >> in
+connect), gr.chain (a hier block from blocks in series), gr.timer,
+gr.logging_handler, gr.deprecated, gr.version_info, and
+gnuradio.gr_unittest.run_block for testing one block.
 """
 
 # This is the main GNU Radio python module.
@@ -33,7 +87,18 @@ from .exceptions import *
 from .top_block import *
 from .hier_block2 import *
 from .tag_utils import *
-from .gateway import basic_block, sync_block, decim_block, interp_block, py_io_signature
+from .connect_syntax import block_port, port_chain
+from .gateway import basic_block, sync_block, decim_block, interp_block, msg_block, py_io_signature, BlockDefinitionWarning, vector, ports
+from .gateway import matrix, tensor, record
+from .gateway import stream_port, stream_ports, stream_port_of, PortTypeWarning
+from .gateway import tagged_stream_block
+from .adapters import to_vector, to_stream, reshape, flatten, transpose, moveaxis
+from .function_blocks import (sync_function, decim_function, interp_function, source_function,
+                              sink_function, message_function)
+from ._version import *
+from ._timer import *
+from ._logging_handler import *
+from ._deprecation import *
 
 log = gr.logger("log")
 log.set_level(prefs().get_string("LOG", "log_level", "notset"))

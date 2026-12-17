@@ -27,6 +27,21 @@ namespace py = pybind11;
 // pydoc.h is automatically generated in the build directory
 #include <message_pydoc.h>
 
+#include "repr_helpers.h"
+
+namespace {
+
+using gr::python::guarded_repr;
+
+// The payload is neither read nor copied
+py::str message_details(const gr::message& msg)
+{
+    return py::str("type={} arg1={} arg2={} length={}")
+        .format(msg.type(), msg.arg1(), msg.arg2(), msg.length());
+}
+
+} // namespace
+
 void bind_message(py::module& m)
 {
 
@@ -75,6 +90,9 @@ void bind_message(py::module& m)
                  return py::bytes(s); // Return the data without transcoding
              })
 
+
+        .def("__repr__",
+             [](py::handle self) { return guarded_repr<message>(self, message_details); })
 
         ;
 

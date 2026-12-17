@@ -28,18 +28,104 @@ namespace py = pybind11;
 #include <gnuradio/logger.h>
 #include <logger_pydoc.h>
 
+#include "enum_helpers.h"
+
+namespace {
+
+/*
+ * Apply Python %-formatting, like logging.Logger does: `msg % args`, or
+ * `msg % args[0]` if the only argument is a non-empty dict. Raises the Python
+ * exception (typically TypeError) if the arguments do not fit the message.
+ */
+std::string format_message(const std::string& msg, const py::args& args)
+{
+    const py::str format(msg);
+    py::object values = args;
+    if (args.size() == 1 && py::isinstance<py::dict>(args[0]) &&
+        !args[0].cast<py::dict>().empty()) {
+        values = args[0];
+    }
+    const auto formatted =
+        py::reinterpret_steal<py::object>(PyUnicode_Format(format.ptr(), values.ptr()));
+    if (!formatted) {
+        throw py::error_already_set();
+    }
+    return formatted.cast<std::string>();
+}
+
+/*
+ * Common implementation of the logging methods. Without extra arguments, the
+ * message is logged literally, and '%' has no special meaning. With arguments,
+ * the message is only formatted if the logger's level lets it through.
+ */
+void log_message(gr::logger& log,
+                 spdlog::level::level_enum level,
+                 const std::string& msg,
+                 const py::args& args)
+{
+    if (args.empty()) {
+        log.log(level, "{:s}", msg);
+        return;
+    }
+    if (!log.d_logger->should_log(level)) {
+        return;
+    }
+    log.log(level, "{:s}", format_message(msg, args));
+}
+
+/*
+ * Like logging.Logger.exception: log at error level, and append the traceback
+ * of the exception currently being handled, if there is one.
+ */
+void log_exception(gr::logger& log, const std::string& msg, const py::args& args)
+{
+    if (!log.d_logger->should_log(spdlog::level::err)) {
+        return;
+    }
+    std::string text = args.empty() ? msg : format_message(msg, args);
+    const py::tuple exc_info = py::module_::import("sys").attr("exc_info")();
+    if (!exc_info[1].is_none()) {
+        const py::str traceback =
+            py::module_::import("traceback").attr("format_exc")().attr("rstrip")("\n");
+        text += "\n" + traceback.cast<std::string>();
+    }
+    log.error("{:s}", text);
+}
+
+/*
+ * Returns the implementation of a logging method that always logs at `level`,
+ * which has to be the level the gr::logger method of the same name logs at.
+ */
+auto level_method(spdlog::level::level_enum level)
+{
+    return [level](gr::logger& log, const std::string& msg, const py::args& args) {
+        log_message(log, level, msg, args);
+    };
+}
+
+} // namespace
+
 void bind_logger(py::module& m)
 {
-    py::enum_<spdlog::level::level_enum>(m, "log_levels")
+    py::enum_<spdlog::level::level_enum> log_levels(
+        m,
+        "log_levels",
+        "Severity of a log message, from the least to the most severe; a logger "
+        "drops the messages below its level.\n\n"
+        "Spellings: gr.log_levels.warn, and the name where a level is expected: "
+        "gr.logging().set_default_level(\"warn\"). Names are looked up with "
+        "gr.log_levels.from_name(); case is ignored.");
+    log_levels
         // Values directly from spdlog/common.h
-        .value("trace", spdlog::level::trace)
-        .value("debug", spdlog::level::debug)
-        .value("info", spdlog::level::info)
-        .value("warn", spdlog::level::warn)
-        .value("err", spdlog::level::err)
-        .value("error", spdlog::level::err)
-        .value("critical", spdlog::level::critical)
-        .value("off", spdlog::level::off);
+        .value("trace", spdlog::level::trace, "Very detailed tracing output.")
+        .value("debug", spdlog::level::debug, "Information for debugging.")
+        .value("info", spdlog::level::info, "Normal operation.")
+        .value("warn", spdlog::level::warn, "Something unexpected, but not an error.")
+        .value("err", spdlog::level::err, "An error.")
+        .value("error", spdlog::level::err, "Same as err.")
+        .value("critical", spdlog::level::critical, "An error that cannot be recovered.")
+        .value("off", spdlog::level::off, "Log nothing.");
+    gr::python::enum_add_names(log_levels);
 
     using logger = gr::logger;
 
@@ -62,63 +148,67 @@ void bind_logger(py::module& m)
              D(logger, get_level))
         .def("get_string_level", &logger::get_string_level, D(logger, get_string_level))
         .def(
-            "trace",
-            [](logger& log, const std::string& msg) { log.trace("{:s}", msg); },
-            py::arg("msg"),
-            D(logger, trace))
+            "trace", level_method(spdlog::level::trace), py::arg("msg"), D(logger, trace))
         .def(
-            "debug",
-            [](logger& log, const std::string& msg) { log.debug("{:s}", msg); },
-            py::arg("msg"),
-            D(logger, debug))
-        .def(
-            "info",
-            [](logger& log, const std::string& msg) { log.info("{:s}", msg); },
-            py::arg("msg"),
-            D(logger, info))
-        .def(
-            "notice",
-            [](logger& log, const std::string& msg) { log.notice("{:s}", msg); },
-            py::arg("msg"),
-            D(logger, notice))
-        .def(
-            "warn",
-            [](logger& log, const std::string& msg) { log.warn("{:s}", msg); },
-            py::arg("msg"),
-            D(logger, warn))
-        .def(
-            "error",
-            [](logger& log, const std::string& msg) { log.error("{:s}", msg); },
-            py::arg("msg"),
-            D(logger, error))
-        .def(
-            "crit",
-            [](logger& log, const std::string& msg) { log.crit("{:s}", msg); },
-            py::arg("msg"),
-            D(logger, crit))
-        .def(
-            "alert",
-            [](logger& log, const std::string& msg) { log.alert("{:s}", msg); },
-            py::arg("msg"),
-            D(logger, alert))
-        .def(
-            "fatal",
-            [](logger& log, const std::string& msg) { log.fatal("{:s}", msg); },
-            py::arg("msg"),
-            D(logger, fatal))
-        .def(
-            "emerg",
-            [](logger& log, const std::string& msg) { log.emerg("{:s}", msg); },
-            py::arg("msg"),
-            D(logger, emerg))
+            "debug", level_method(spdlog::level::debug), py::arg("msg"), D(logger, debug))
+        .def("info", level_method(spdlog::level::info), py::arg("msg"), D(logger, info))
+        .def("notice",
+             level_method(spdlog::level::info),
+             py::arg("msg"),
+             D(logger, notice))
+        .def("warn", level_method(spdlog::level::warn), py::arg("msg"), D(logger, warn))
+        .def("error", level_method(spdlog::level::err), py::arg("msg"), D(logger, error))
+        .def("crit",
+             level_method(spdlog::level::critical),
+             py::arg("msg"),
+             D(logger, crit))
+        .def("alert",
+             level_method(spdlog::level::critical),
+             py::arg("msg"),
+             D(logger, alert))
+        .def("fatal",
+             level_method(spdlog::level::critical),
+             py::arg("msg"),
+             D(logger, fatal))
+        .def("emerg",
+             level_method(spdlog::level::critical),
+             py::arg("msg"),
+             D(logger, emerg))
         .def(
             "log",
-            [](logger& log, spdlog::level::level_enum level, const std::string& msg) {
-                log.log(level, "{:s}", msg);
+            [](logger& log,
+               spdlog::level::level_enum level,
+               const std::string& msg,
+               const py::args& args) { log_message(log, level, msg, args); },
+            py::arg("level"),
+            py::arg("msg"),
+            D(logger, log))
+        .def("exception",
+             &log_exception,
+             py::arg("msg"),
+             "Log msg (with % arguments applied, if any are given) at error level, "
+             "followed by the traceback of the exception being handled, if any.")
+        .def_property(
+            "level",
+            &logger::get_string_level,
+            [](py::object self, py::object level) { self.attr("set_level")(level); },
+            "Level of this logger. Reads as the string get_string_level() returns; "
+            "accepts anything set_level() accepts.")
+        // Also accept the name of the level: "info", "WARN", ...
+        .def(
+            "log",
+            [](logger& log,
+               const py::str& level,
+               const std::string& msg,
+               const py::args& args) {
+                log_message(log,
+                            gr::python::enum_from_name<spdlog::level::level_enum>(level),
+                            msg,
+                            args);
             },
             py::arg("level"),
             py::arg("msg"),
-            D(logger, log));
+            "Log a message at the level with the given name; see log_levels.");
 
     using logging = gr::logging;
 
@@ -133,6 +223,21 @@ void bind_logger(py::module& m)
              &logging::set_default_level,
              D(logging, set_default_level))
         .def("set_debug_level", &logging::set_debug_level, D(logging, set_debug_level))
+        // Also accept the name of the level: "info", "WARN", ...
+        .def(
+            "set_default_level",
+            [](logging& self, const py::str& level) {
+                self.set_default_level(
+                    gr::python::enum_from_name<spdlog::level::level_enum>(level));
+            },
+            "Set the default logging level by name; see log_levels.")
+        .def(
+            "set_debug_level",
+            [](logging& self, const py::str& level) {
+                self.set_debug_level(
+                    gr::python::enum_from_name<spdlog::level::level_enum>(level));
+            },
+            "Set the debug logging level by name; see log_levels.")
         .def("add_default_sink",
              &logging::add_default_sink,
              py::arg("sink"),

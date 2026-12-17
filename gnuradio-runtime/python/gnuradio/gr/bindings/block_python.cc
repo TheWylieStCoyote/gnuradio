@@ -28,6 +28,8 @@ namespace py = pybind11;
 #include <gnuradio/block_detail.h>
 #include <block_pydoc.h>
 
+#include "enum_helpers.h"
+
 void bind_block(py::module& m)
 {
 
@@ -206,6 +208,17 @@ void bind_block(py::module& m)
              &block::set_tag_propagation_policy,
              py::arg("p"),
              D(block, set_tag_propagation_policy))
+
+        // Also accept the name of the policy: "dont", "TPP_DONT", ...
+        .def(
+            "set_tag_propagation_policy",
+            [](block& self, const py::str& p) {
+                self.set_tag_propagation_policy(
+                    gr::python::enum_from_name<block::tag_propagation_policy_t>(p));
+            },
+            py::arg("p"),
+            "Set the tag propagation policy by name, e.g. \"dont\" or \"TPP_DONT\" "
+            "(case is ignored); see tag_propagation_policy_t.")
 
 
         .def("min_noutput_items", &block::min_noutput_items, D(block, min_noutput_items))
@@ -405,6 +418,69 @@ void bind_block(py::module& m)
              D(block, reset_perf_counters))
 
 
+        .def(
+            "perf_counters",
+            [](block& self) {
+                // Insertion order is the order of the keys in the returned dict
+                py::dict d;
+                d["noutput_items"] = self.pc_noutput_items();
+                d["noutput_items_avg"] = self.pc_noutput_items_avg();
+                d["noutput_items_var"] = self.pc_noutput_items_var();
+                d["nproduced"] = self.pc_nproduced();
+                d["nproduced_avg"] = self.pc_nproduced_avg();
+                d["nproduced_var"] = self.pc_nproduced_var();
+                d["input_buffers_full"] = self.pc_input_buffers_full();
+                d["input_buffers_full_avg"] = self.pc_input_buffers_full_avg();
+                d["input_buffers_full_var"] = self.pc_input_buffers_full_var();
+                d["output_buffers_full"] = self.pc_output_buffers_full();
+                d["output_buffers_full_avg"] = self.pc_output_buffers_full_avg();
+                d["output_buffers_full_var"] = self.pc_output_buffers_full_var();
+                d["work_time"] = self.pc_work_time();
+                d["work_time_avg"] = self.pc_work_time_avg();
+                d["work_time_var"] = self.pc_work_time_var();
+                d["work_time_total"] = self.pc_work_time_total();
+                d["throughput_avg"] = self.pc_throughput_avg();
+                return d;
+            },
+            R"doc(
+Returns all performance counters of this block as one dict.
+
+Each key is the name of the corresponding pc_*() method without the
+"pc_" prefix, and each value is what that method returns at the time
+of the call, unchanged:
+
+    noutput_items, noutput_items_avg, noutput_items_var
+        noutput_items passed to work: last call, average, variance.
+    nproduced, nproduced_avg, nproduced_var
+        Items produced by work: last call, average, variance.
+    input_buffers_full, input_buffers_full_avg, input_buffers_full_var
+    output_buffers_full, output_buffers_full_avg, output_buffers_full_var
+        Buffer fullness as a fraction (0 to 1), as a list with one float
+        per port (the pc_*() overloads without argument).
+    work_time, work_time_avg, work_time_var, work_time_total
+        Time spent in work, in ticks of the high resolution timer
+        (gr.high_res_timer_tps() ticks per second; nanoseconds on Linux):
+        last call, average, variance, sum. The clock is chosen by the
+        preference [PerfCounters] clock (thread CPU time by default).
+    throughput_avg
+        Average throughput, in noutput_items per second.
+
+All scalar values are floats. The counters are read one after the other,
+so the dict is a snapshot that is not atomic while the flowgraph runs.
+
+The counters are only updated if GNU Radio was built with
+ENABLE_PERFORMANCE_COUNTERS (the default) and the preference
+"[PerfCounters] on = True" is set, in the config file or with the
+environment variable GR_CONF_PERFCOUNTERS_ON=True, when the flowgraph
+is started. Otherwise the values are those the pc_*() methods return
+for counters that were never updated; they carry no information.
+
+A block that was never part of a started flowgraph returns 0.0 for
+every scalar and [0.0] for every list, as the pc_*() methods do. Once
+it was started, the lists have one entry per connected port.
+)doc")
+
+
         .def("setup_pc_rpc", &block::setup_pc_rpc, D(block, setup_pc_rpc))
 
 
@@ -490,15 +566,53 @@ void bind_block(py::module& m)
           D(cast_to_block_sptr));
 
 
-    py::enum_<gr::block::work_return_t>(m, "work_return_t")
-        .value("WORK_CALLED_PRODUCE", gr::block::WORK_CALLED_PRODUCE) // -2
-        .value("WORK_DONE", gr::block::WORK_DONE)                     // -1
+    py::enum_<gr::block::work_return_t> work_return(
+        m,
+        "work_return_t",
+        "Magic values a block returns from general_work() or work() instead of a "
+        "number of produced items.\n\n"
+        "Spellings: gr.WORK_DONE, gr.work_return_t.DONE (or .WORK_DONE), and "
+        "gr.work_return_t.from_name(\"done\").");
+    work_return
+        .value("WORK_CALLED_PRODUCE",
+               gr::block::WORK_CALLED_PRODUCE, // -2
+               "Not all outputs got the same number of items; the block has called "
+               "produce() for each output itself.")
+        .value("WORK_DONE",
+               gr::block::WORK_DONE, // -1
+               "The block will not produce any more data.")
         .export_values();
-    py::enum_<gr::block::tag_propagation_policy_t>(m, "tag_propagation_policy_t")
-        .value("TPP_DONT", gr::block::TPP_DONT)             // 0
-        .value("TPP_ALL_TO_ALL", gr::block::TPP_ALL_TO_ALL) // 1
-        .value("TPP_ONE_TO_ONE", gr::block::TPP_ONE_TO_ONE) // 2
-        .value("TPP_CUSTOM", gr::block::TPP_CUSTOM)         // 3
-        .value("TPP_TSB", gr::block::TPP_TSB)               // 4
+    gr::python::enum_add_names(work_return, "WORK_");
+
+    py::enum_<gr::block::tag_propagation_policy_t> tag_propagation_policy(
+        m,
+        "tag_propagation_policy_t",
+        "How stream tags are propagated from the inputs of a block to its "
+        "outputs.\n\n"
+        "Spellings: gr.TPP_DONT, gr.tag_propagation_policy_t.DONT (or .TPP_DONT), "
+        "and the name where a policy is expected: "
+        "blk.set_tag_propagation_policy(\"dont\"). Names are looked up with "
+        "gr.tag_propagation_policy_t.from_name(); case is ignored and the TPP_ "
+        "prefix is optional.");
+    tag_propagation_policy
+        .value("TPP_DONT",
+               gr::block::TPP_DONT, // 0
+               "The scheduler does not propagate tags from inputs to outputs. The "
+               "block itself is free to insert tags as it wants.")
+        .value("TPP_ALL_TO_ALL",
+               gr::block::TPP_ALL_TO_ALL, // 1
+               "The scheduler propagates tags from all inputs to all outputs.")
+        .value("TPP_ONE_TO_ONE",
+               gr::block::TPP_ONE_TO_ONE, // 2
+               "The scheduler propagates tags from the n-th input to the n-th "
+               "output. Requires the same number of inputs and outputs.")
+        .value("TPP_CUSTOM",
+               gr::block::TPP_CUSTOM, // 3
+               "Like TPP_DONT, but signals the block that it should implement "
+               "application-specific forwarding behaviour.")
+        .value("TPP_TSB",
+               gr::block::TPP_TSB, // 4
+               "Like TPP_ALL_TO_ALL, but specific to tagged stream blocks.")
         .export_values();
+    gr::python::enum_add_names(tag_propagation_policy, "TPP_");
 }
