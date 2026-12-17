@@ -38,6 +38,7 @@ if(ENABLE_TESTING)
                             qa_random.py
                             qa_realtime.py
                             qa_sys_paths.py
+                            qa_tag_helpers.py
                             qa_tag_utils.py
                             # Sadly, this still results in a deadlock due to
                             # GIL / Buffer locking; see
