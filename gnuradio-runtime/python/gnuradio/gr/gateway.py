@@ -10,6 +10,7 @@
 
 import numpy
 import ctypes
+import operator
 
 from . import gr_python as gr
 from .gr_python import io_signature  # , io_signaturev
@@ -31,6 +32,160 @@ def pointer_to_ndarray(addr, dtype, nitems):
             'version': 3
         }
     return numpy.asarray(array_like()).view(dtype.base)
+
+########################################################################
+# Explaining common mistakes in the methods of Python blocks
+########################################################################
+
+
+class _block_return_error(TypeError, ValueError, RuntimeError):
+    """
+    Raised for a return value of work(), general_work() or forecast()
+    that the C++ side of the gateway cannot use.
+
+    Without the checks in this file these values fail in different
+    places: as a TypeError or ValueError in the gateway code, or as a
+    cast error (a RuntimeError in Python terms) once they reach C++.
+    This class derives from all of these, so that no failure changes its
+    type by being explained.
+    """
+
+
+def _int_castable(value):
+    """
+    Tell whether the C++ side accepts value where it expects an int.
+
+    This follows what pybind11 does when it converts a Python object to
+    a C++ int: float (and its subclasses) is refused, anything with
+    __index__ is used as is, other number-like objects go through
+    int(), and the result has to fit into 32 bits.
+    """
+    if isinstance(value, float):
+        return False
+    try:
+        number = operator.index(value)
+    except Exception:
+        cls = type(value)
+        if not (hasattr(cls, '__int__') or hasattr(cls, '__float__')):
+            return False
+        try:
+            number = int(value)
+        except Exception:
+            return False
+    return -2**31 <= number < 2**31
+
+
+def _short_repr(value):
+    """
+    A short description of a returned value for an error message
+    """
+    if value is None:
+        return "None"
+    text = repr(value)
+    if len(text) > 40:
+        text = text[:37] + "..."
+    return "{} (of type {})".format(text, type(value).__name__)
+
+
+def _block_kind(block):
+    """
+    The kind of block this is: the name of the class in this file that
+    the block derives from, e.g. "sync_block"
+    """
+    return next((c.__name__ for c in type(block).__mro__ if c.__module__ == __name__), "gateway_block")
+
+
+def _describe(block):
+    """
+    Name a block for an error message: its class, the kind of block it
+    is and its block name.
+    """
+    cls_name = type(block).__name__
+    kind = _block_kind(block)
+    try:
+        kind += " '{}'".format(block.gateway.name())
+    except Exception:
+        pass
+    if kind.startswith(cls_name + " "):
+        return kind
+    return "{} ({})".format(cls_name, kind)
+
+
+def _make_io_signature(block, name, arg, sig):
+    """
+    Make a py_io_signature from a sequence of numpy types. If that
+    fails, say for which block, which argument and which entry.
+    """
+    try:
+        return py_io_signature(len(sig), len(sig), sig)
+    except TypeError as error:
+        where = "{} ('{}'): {}".format(type(block).__name__, name, arg)
+        hint = "{} must be a list of numpy types, e.g. [numpy.float32]".format(arg)
+        try:
+            entries = list(sig)
+        except TypeError:
+            raise TypeError("{}={!r} is not a list; {}".format(where, sig, hint)) from error
+        for index, entry in enumerate(entries):
+            try:
+                numpy.dtype(entry)
+            except TypeError:
+                raise TypeError("{}[{}]={!r} is not a numpy type ({}); {}".format(
+                    where, index, entry, error, hint)) from error
+        raise
+
+
+def _check_work_result(block, method, result):
+    """
+    Explain a return value of work() or general_work() that is not a
+    number of items. This is only called for values that are not an int.
+    Whatever C++ can convert to one, like a numpy integer, passes.
+    """
+    if _int_castable(result):
+        return
+    error = _block_return_error
+    if method == "work":
+        # consume_items() compares the value with 0 before it gets to
+        # C++. Keep the type of the error which that causes.
+        try:
+            bool(result > 0)
+        except TypeError:
+            error = TypeError
+        except Exception:
+            pass
+    try:
+        has_outputs = block.gateway.output_signature().max_streams() != 0
+    except Exception:
+        has_outputs = True
+    raise error(
+        '{}: {}() returned {}; it must return the number of output items produced as an int, '
+        'e.g. "return len({}_items[0])"'.format(
+            _describe(block), method, _short_repr(result), "output" if has_outputs else "input"))
+
+
+def _check_forecast_result(block, result, ninputs):
+    """
+    Explain a return value of forecast() that is not a list of the
+    number of items required on each input.
+    """
+    what = None
+    if result is None or isinstance(result, (str, bytes)) or not hasattr(type(result), '__iter__'):
+        what = _short_repr(result)
+    elif isinstance(result, (list, tuple)):
+        for index, entry in enumerate(result):
+            if not _int_castable(entry):
+                what = "{} for input {}".format(_short_repr(entry), index)
+                break
+    if what is None:
+        try:
+            if len(result) >= ninputs:
+                return
+        except TypeError:
+            return
+        what = "only {} of the {} entries needed".format(len(result), ninputs)
+    raise _block_return_error(
+        '{}: forecast() returned {}; it must return a list with the number of items required on each '
+        'input as an int, e.g. "return [noutput_items] * ninputs"'.format(_describe(block), what))
+
 
 ########################################################################
 # io_signature for Python
@@ -110,12 +265,11 @@ class gateway_block(object):
         if type(in_sig) is py_io_signature:
             self.__in_sig = in_sig
         else:
-            self.__in_sig = py_io_signature(len(in_sig), len(in_sig), in_sig)
+            self.__in_sig = _make_io_signature(self, name, "in_sig", in_sig)
         if type(out_sig) is py_io_signature:
             self.__out_sig = out_sig
         else:
-            self.__out_sig = py_io_signature(
-                len(out_sig), len(out_sig), out_sig)
+            self.__out_sig = _make_io_signature(self, name, "out_sig", out_sig)
 
         self.gateway = block_gateway(
             self, name, self.__in_sig.gr_io_signature(), self.__out_sig.gr_io_signature())
@@ -146,9 +300,17 @@ class gateway_block(object):
         This is the handler function for forecast calls from
         block_gateway in c++ across pybind11 wrappers
         """
-        return self.forecast(noutput_items, ninputs)
+        ninput_items_required = self.forecast(noutput_items, ninputs)
 
-        # return ninput_items_required
+        if type(ninput_items_required) is not list or len(ninput_items_required) < ninputs:
+            _check_forecast_result(self, ninput_items_required, ninputs)
+        else:
+            for nitems in ninput_items_required:
+                if type(nitems) is not int:
+                    _check_forecast_result(self, ninput_items_required, ninputs)
+                    break
+
+        return ninput_items_required
 
     def forecast(self, noutput_items, ninputs):
         """
@@ -197,19 +359,33 @@ class gateway_block(object):
 
         if self._block_type != gr.GW_BLOCK_GENERAL:
             r = self.work(ii, oo)
+            if type(r) is not int:
+                _check_work_result(self, "work", r)
             self.consume_items(r)
         else:
             r = self.general_work(ii, oo)
+            if type(r) is not int:
+                _check_work_result(self, "general_work", r)
 
         return r
 
     def general_work(self, *args, **kwargs):
         """general work to be overloaded in a derived class"""
-        raise NotImplementedError("general work not implemented")
+        raise NotImplementedError(
+            "{}: general work not implemented; every {} must define "
+            "general_work(self, input_items, output_items){}".format(
+                _describe(self), _block_kind(self),
+                " (it defines work(), which only a sync_block, decim_block or interp_block uses)"
+                if type(self).work is not gateway_block.work else ""))
 
     def work(self, *args, **kwargs):
         """work to be overloaded in a derived class"""
-        raise NotImplementedError("work not implemented")
+        raise NotImplementedError(
+            "{}: work not implemented; every {} must define "
+            "work(self, input_items, output_items){}".format(
+                _describe(self), _block_kind(self),
+                " (it defines general_work(), which only a basic_block uses)"
+                if type(self).general_work is not gateway_block.general_work else ""))
 
     def start(self):
         return True
