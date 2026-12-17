@@ -2869,7 +2869,8 @@ def msg_handler(port, *, convert=_BY_ANNOTATION):
     - The types: float, int, complex, bool, str, bytes, None, dict, list
       and tuple, also with parameters (typing.List[float], typing.Dict[str,
       float]), numpy scalar types, arrays (numpy.ndarray,
-      numpy.typing.NDArray[numpy.float32], gr.Array[numpy.float32]), PDUs
+      numpy.typing.NDArray[numpy.float32], gr.Array[numpy.float32], and
+      with a shape gr.Array[numpy.float32, (4, 4)], see gr.Array), PDUs
       (gr.PDU[numpy.uint8], which gives the method a gr.PDU), classes
       made with gr.message_class, of which the method gets an instance,
       typing.TypedDict, and typing.Union, typing.Optional and
@@ -3008,6 +3009,9 @@ def pdu_handler(port):
     numpy.typing.NDArray[...], gr.Array[...]), that of meta a dict type;
     either may be left out. Without annotations the port has the type
     gr.PDU. All that ``gr.msg_handler()`` says about annotations holds.
+    An array type with a shape, gr.Array[np.float32, (4, 8)], gives the
+    port the type gr.PDU[numpy.float32, (4, 8)]: data arrives in the shape
+    that the metadata of the PDU names, see gr.PDU.
 
     Raises TypeError if port is not a str (as when the parentheses are left
     out: write @gr.pdu_handler("pdus")) or if what is decorated is no
@@ -3162,10 +3166,12 @@ def _handler_types(function, mode, cls=None):
         if (meta is None or meta.unknown) and (data is None or data.unknown):
             return None, _msg_types.compile_type(_msg_types.PDU)
         dtype = _msg_types.typing.Any if data is None or data.unknown else data.dtype
-        if meta is None or meta.unknown:
-            spec = _msg_types.compile_type(_msg_types.PDU[dtype])
-        else:
-            spec = _msg_types.compile_type(_msg_types.PDU[dtype, meta.declared])
+        # the shape of gr.Array[dtype, shape], which a PDU has in its metadata
+        shape = getattr(data, 'shape', None)
+        parameters = (dtype,) if meta is None or meta.unknown else (dtype, meta.declared)
+        if shape is not None:
+            parameters += (shape,)
+        spec = _msg_types.compile_type(_msg_types.PDU[parameters])
         return spec, spec
     spec, = _msg_types.handler_spec(function, cls)
     if spec is None:
