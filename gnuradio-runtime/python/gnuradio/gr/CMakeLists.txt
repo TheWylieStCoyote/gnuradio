@@ -54,6 +54,7 @@ if(ENABLE_TESTING)
                             qa_exception_classes.py
                             qa_flowgraph.py
                             qa_function_blocks.py
+                            qa_function_state.py
                             qa_hier_types.py
                             qa_logger.py
                             qa_logging_handler.py
