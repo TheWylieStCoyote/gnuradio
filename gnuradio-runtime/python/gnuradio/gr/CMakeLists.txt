@@ -36,6 +36,7 @@ if(ENABLE_TESTING)
                             qa_msg_handler.py
                             qa_msg_handler_convert.py
                             qa_prefs.py
+                            qa_publish.py
                             qa_python_logging.py
                             qa_random.py
                             qa_realtime.py
