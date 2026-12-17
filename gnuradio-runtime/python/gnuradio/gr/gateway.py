@@ -10,6 +10,9 @@
 
 import numpy
 import ctypes
+import inspect
+import sys
+import warnings
 
 from . import gr_python as gr
 from .gr_python import io_signature  # , io_signaturev
@@ -91,11 +94,241 @@ class py_io_signature(object):
         return hash((self.__min_ports, self.__max_ports, self.__types))
 
 ########################################################################
+# Checks of user block classes
+########################################################################
+
+
+class BlockDefinitionWarning(UserWarning):
+    """
+    A Python block class has a mistake that will make it fail, or be
+    ignored, once the flowgraph runs.
+
+    The warning is issued where the mistake is made: at the ``class``
+    statement for methods that the gateway cannot call, and at the line
+    creating the block for a block without ``work``/``general_work``.
+
+    Like any warning it obeys the standard filters. To silence it:
+
+        warnings.filterwarnings("ignore", category=gr.BlockDefinitionWarning)
+
+    To turn it into an exception, so that the ``class`` statement or
+    the block instantiation raises:
+
+        warnings.simplefilter("error", gr.BlockDefinitionWarning)
+
+    On the command line use ``python -W error::UserWarning``: the
+    interpreter handles ``-W`` and ``PYTHONWARNINGS`` before it can
+    import gnuradio, and ignores a filter naming this category.
+    """
+
+
+_THIS_FILE = sys._getframe(0).f_code.co_filename
+
+# The calls made by the gateway: parameter names, without self
+_WORK_CALL = ('input_items', 'output_items')
+_FORECAST_CALL = ('noutput_items', 'ninputs')
+
+
+def _first_argument(frame):
+    code = frame.f_code
+    if code.co_argcount < 1:
+        return None
+    return frame.f_locals.get(code.co_varnames[0])
+
+
+def _in_class_creation(frame):
+    """Is this a frame between __init_subclass__ and the class statement?"""
+    name = frame.f_code.co_name
+    if name == '__init_subclass__':
+        return True
+    if name == '__new__':  # a metaclass written in Python
+        mcs = _first_argument(frame)
+        return isinstance(mcs, type) and issubclass(mcs, type)
+    return False
+
+
+def _warn_block_definition(message, is_internal):
+    """
+    Issue a BlockDefinitionWarning located at the first frame that is
+    neither in this file nor accepted by is_internal(frame).
+    """
+    stacklevel = 2
+    try:
+        frame = sys._getframe(1)
+        while frame is not None and (
+                frame.f_code.co_filename == _THIS_FILE or is_internal(frame)):
+            frame = frame.f_back
+            stacklevel += 1
+        del frame
+    except Exception:
+        stacklevel = 3
+    warnings.warn(message, BlockDefinitionWarning, stacklevel=stacklevel)
+
+
+def _defined_below_gateway(cls, name):
+    """Does any class but gateway_block (and object) define the name?"""
+    return any(name in vars(klass) for klass in cls.__mro__
+               if klass is not gateway_block and klass is not object)
+
+
+def _block_kind(cls):
+    """
+    Return (wrapper class name, method called, method not called), or
+    None if the kind of block cannot be told from the base classes.
+    """
+    mro = cls.__mro__
+    sync = [k for k in (sync_block, decim_block, interp_block) if k in mro]
+    if basic_block in mro:
+        if sync:
+            return None
+        return ('basic_block', 'general_work', 'work')
+    if sync:
+        return (min(sync, key=mro.index).__name__, 'work', 'general_work')
+    return None
+
+
+def _signature(attr, cls):
+    """
+    Return (signature, leading arguments) of attr, an entry of the
+    __dict__ of cls, when it is called as a method; or None if that
+    cannot be told.
+    """
+    if isinstance(attr, staticmethod):
+        func, leading = attr.__func__, ()
+    elif isinstance(attr, classmethod):
+        func, leading = attr.__func__, (cls,)
+    else:
+        func, leading = attr, (None,)
+    if not inspect.isfunction(func):
+        return None
+    try:
+        # Not following __wrapped__: what gets called is the wrapper.
+        return inspect.signature(func, follow_wrapped=False), leading
+    except (TypeError, ValueError):
+        return None
+
+
+def _wrong_work_method(cls):
+    """
+    Return (kind, called, not called) if this very class defines the
+    work method that its kind of block never calls, while nothing in
+    the class or its bases defines the one that is called.
+    """
+    kind = _block_kind(cls)
+    if kind is None or _defined_below_gateway(cls, 'handle_general_work'):
+        return None
+    if kind[2] in vars(cls) and not _defined_below_gateway(cls, kind[1]):
+        return kind
+    return None
+
+
+def _definition_mistakes(cls):
+    """Messages for the mistakes in what the class itself defines"""
+    if cls.__module__ == __name__:
+        return []
+    messages = []
+    calls = {}
+    if not _defined_below_gateway(cls, 'handle_general_work'):
+        kind = _block_kind(cls)
+        if kind is not None:
+            calls[kind[1]] = _WORK_CALL
+        wrong = _wrong_work_method(cls)
+        if wrong is not None:
+            messages.append(
+                "{0} defines {3}() but no {2}(): a gr.{1} only calls "
+                "{2}(self, input_items, output_items), so {3}() is never "
+                "called. Rename it to {2}, or derive from gr.{4}.".format(
+                    cls.__name__, wrong[0], wrong[1], wrong[2],
+                    'basic_block' if wrong[1] == 'work' else 'sync_block'))
+    if not _defined_below_gateway(cls, 'handle_forecast'):
+        calls['forecast'] = _FORECAST_CALL
+    calls['start'] = ()
+    calls['stop'] = ()
+    for method, params in calls.items():
+        if method not in vars(cls):
+            continue
+        found = _signature(vars(cls)[method], cls)
+        if found is None:
+            continue
+        signature, leading = found
+        try:
+            signature.bind(*(leading + (None,) * len(params)))
+        except TypeError as error:
+            messages.append(
+                "{0}.{1}{2} cannot be called the way GNU Radio calls it, "
+                "{1}({3}): {4}. Define it as 'def {1}({5}):'.".format(
+                    cls.__name__, method, signature, ', '.join(params),
+                    error, ', '.join(('self',) + params)))
+    return messages
+
+
+def _instantiation_mistake(block, block_type, in_sig, out_sig):
+    """Message for a block that has no work function to run, or None"""
+    cls = type(block)
+    method = 'general_work' if block_type == gr.GW_BLOCK_GENERAL else 'work'
+    if method in vars(block):
+        return None
+    if getattr(cls, method, None) is not getattr(gateway_block, method):
+        return None
+    if _defined_below_gateway(cls, 'handle_general_work'):
+        return None
+    # Reported already, where that class was defined
+    if any(_wrong_work_method(klass) for klass in cls.__mro__
+           if issubclass(klass, gateway_block)):
+        return None
+    # Only a block that must be connected to streams is certain to have
+    # its work function called: the scheduler does not call it for a
+    # block without connected stream ports (a message-only block).
+    if (in_sig.gr_io_signature().min_streams() < 1 and
+            out_sig.gr_io_signature().min_streams() < 1):
+        return None
+    base = 'basic_block' if method == 'general_work' else 'sync_block'
+    for klass in cls.__mro__:
+        if klass.__module__ == __name__ and klass is not gateway_block:
+            base = klass.__name__
+            break
+    return ("{0} defines neither {1}(self, input_items, output_items) "
+            "itself nor inherits it from a base class, but it is a gr.{2} "
+            "with stream ports; the flowgraph will fail when it runs.".format(
+                cls.__name__, method, base))
+
+
+########################################################################
 # The guts that make this into a gr block
 ########################################################################
 
 
 class gateway_block(object):
+    """
+    Common base of the Python blocks; derive from gr.sync_block,
+    gr.decim_block, gr.interp_block or gr.basic_block instead.
+
+    Mistakes in a derived class that would only show once the flowgraph
+    runs, as an error logged from a scheduler thread, are reported
+    early as a gr.BlockDefinitionWarning:
+
+    - when the class is defined: work, general_work, forecast, start or
+      stop defined with parameters that do not fit the call GNU Radio
+      makes (work(input_items, output_items), general_work(input_items,
+      output_items), forecast(noutput_items, ninputs), start(), stop()),
+      and general_work defined where only work is called or vice versa;
+    - when a block is created: no work (general_work for a
+      gr.basic_block) at all, although the block has stream ports.
+
+    Only what a class itself defines is reported, and only as a
+    warning. To silence it:
+
+        warnings.filterwarnings("ignore", category=gr.BlockDefinitionWarning)
+    """
+
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        try:
+            messages = _definition_mistakes(cls)
+        except Exception:
+            messages = []
+        for message in messages:
+            _warn_block_definition(message, _in_class_creation)
 
     def __init__(self, name, in_sig, out_sig, block_type):
         self._decim = 1
@@ -116,6 +349,17 @@ class gateway_block(object):
         else:
             self.__out_sig = py_io_signature(
                 len(out_sig), len(out_sig), out_sig)
+
+        try:
+            message = _instantiation_mistake(
+                self, block_type, self.__in_sig, self.__out_sig)
+        except Exception:
+            message = None
+        if message is not None:
+            _warn_block_definition(
+                message,
+                lambda frame: (frame.f_code.co_name == '__init__' and
+                               _first_argument(frame) is self))
 
         self.gateway = block_gateway(
             self, name, self.__in_sig.gr_io_signature(), self.__out_sig.gr_io_signature())
@@ -262,6 +506,12 @@ class basic_block(gateway_block):
 
     For backward compatibility, a sequence of numpy type names is also
     accepted as an io signature.
+
+    Define general_work(self, input_items, output_items). A class that
+    defines work instead, a general_work or forecast that cannot be
+    called by GNU Radio, and a block created without general_work are
+    reported as a gr.BlockDefinitionWarning; to silence that, use
+    warnings.filterwarnings("ignore", category=gr.BlockDefinitionWarning)
     """
 
     def __init__(self, name, in_sig, out_sig):
@@ -287,6 +537,12 @@ class sync_block(gateway_block):
 
     For backward compatibility, a sequence of numpy type names is also
     accepted as an io signature.
+
+    Define work(self, input_items, output_items). A class that defines
+    general_work instead, a work that cannot be called by GNU Radio,
+    and a block created without work are reported as a
+    gr.BlockDefinitionWarning; to silence that, use
+    warnings.filterwarnings("ignore", category=gr.BlockDefinitionWarning)
     """
 
     def __init__(self, name, in_sig, out_sig):
