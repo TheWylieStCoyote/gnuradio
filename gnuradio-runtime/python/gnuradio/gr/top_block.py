@@ -140,6 +140,36 @@ class top_block(hier_block2):
         """
         _top_block_waiter(self._impl).wait(self.handle_sigint)
 
+    def __enter__(self):
+        """
+        Start the flowgraph on entering a `with` block, and return the top block itself.
+
+        The flowgraph runs while the body of the `with` block executes; when the body is left, be it normally or
+        through an exception, the flowgraph is stopped and waited for (see `__exit__`):
+
+            with tb:
+                time.sleep(1)
+
+        A flowgraph that finishes on its own can be given the chance to run to completion by calling `wait()` within
+        the body:
+
+            with tb:
+                tb.wait()
+
+        If starting the flowgraph fails, the exception is passed on, and the body is not executed.
+        """
+        self.start()
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        """
+        Stop the flowgraph and wait for it to finish on leaving a `with` block.
+
+        This happens no matter whether the body raised an exception; an exception from the body is never suppressed.
+        """
+        self.stop()
+        self.wait()
+
     # def dot_graph(self):
     #     """
     #     Return graph representation in dot language
