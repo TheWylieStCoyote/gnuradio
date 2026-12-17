@@ -73,6 +73,7 @@ if(ENABLE_TESTING)
                             qa_raise_block_errors.py
                             qa_random.py
                             qa_realtime.py
+                            qa_record_items.py
                             qa_repr.py
                             qa_reshape_adapters.py
                             qa_run_block.py
