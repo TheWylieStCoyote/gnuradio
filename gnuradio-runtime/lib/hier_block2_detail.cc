@@ -9,6 +9,7 @@
  */
 
 #include "hier_block2_detail.h"
+#include <gnuradio/exceptions.h>
 #include <gnuradio/io_signature.h>
 #include <gnuradio/prefs.h>
 #include <gnuradio/top_block.h>
@@ -58,7 +59,7 @@ void hier_block2_detail::connect(basic_block_sptr block)
     // Check if duplicate
     if (std::find(d_blocks.begin(), d_blocks.end(), block) != d_blocks.end()) {
         msg << "Block " << block << " already connected.";
-        throw std::invalid_argument(msg.str());
+        throw already_connected(msg.str());
     }
 
     // Check if has inputs or outputs
@@ -115,7 +116,7 @@ void hier_block2_detail::connect(basic_block_sptr src,
         max_port = src->input_signature()->max_streams();
         if ((max_port != -1 && (src_port >= max_port)) || src_port < 0) {
             msg << "source port " << src_port << " out of range for " << src;
-            throw std::invalid_argument(msg.str());
+            throw invalid_port(msg.str());
         }
 
         return connect_input(src_port, dst_port, dst);
@@ -125,7 +126,7 @@ void hier_block2_detail::connect(basic_block_sptr src,
         max_port = dst->output_signature()->max_streams();
         if ((max_port != -1 && (dst_port >= max_port)) || dst_port < 0) {
             msg << "destination port " << dst_port << " out of range for " << dst;
-            throw std::invalid_argument(msg.str());
+            throw invalid_port(msg.str());
         }
 
         return connect_output(dst_port, src_port, src);
@@ -276,7 +277,7 @@ void hier_block2_detail::disconnect(basic_block_sptr block)
     if (edges.empty()) {
         std::stringstream msg;
         msg << "cannot disconnect block " << block << ", not found";
-        throw std::invalid_argument(msg.str());
+        throw not_connected(msg.str());
     }
 
     for (p = edges.begin(); p != edges.end(); p++) {
@@ -358,7 +359,7 @@ void hier_block2_detail::connect_input(int my_port, int port, basic_block_sptr b
 
     if (my_port < 0 || my_port >= (signed)d_inputs.size()) {
         msg << "input port " << my_port << " out of range for " << block;
-        throw std::invalid_argument(msg.str());
+        throw invalid_port(msg.str());
     }
 
     endpoint_vector_t& endps = d_inputs[my_port];
@@ -367,7 +368,7 @@ void hier_block2_detail::connect_input(int my_port, int port, basic_block_sptr b
     endpoint_viter_t p = std::find(endps.begin(), endps.end(), endp);
     if (p != endps.end()) {
         msg << "external input port " << my_port << " already wired to " << endp;
-        throw std::invalid_argument(msg.str());
+        throw already_connected(msg.str());
     }
 
     endps.push_back(endp);
@@ -381,13 +382,13 @@ void hier_block2_detail::connect_output(int my_port, int port, basic_block_sptr 
 
     if (my_port < 0 || my_port >= (signed)d_outputs.size()) {
         msg << "output port " << my_port << " out of range for " << block;
-        throw std::invalid_argument(msg.str());
+        throw invalid_port(msg.str());
     }
 
     if (d_outputs[my_port].block()) {
         msg << "external output port " << my_port << " already connected from "
             << d_outputs[my_port];
-        throw std::invalid_argument(msg.str());
+        throw already_connected(msg.str());
     }
 
     d_outputs[my_port] = endpoint(block, port);
@@ -401,7 +402,7 @@ void hier_block2_detail::disconnect_input(int my_port, int port, basic_block_spt
 
     if (my_port < 0 || my_port >= (signed)d_inputs.size()) {
         msg << "input port number " << my_port << " out of range for " << block;
-        throw std::invalid_argument(msg.str());
+        throw invalid_port(msg.str());
     }
 
     endpoint_vector_t& endps = d_inputs[my_port];
@@ -410,7 +411,7 @@ void hier_block2_detail::disconnect_input(int my_port, int port, basic_block_spt
     endpoint_viter_t p = std::find(endps.begin(), endps.end(), endp);
     if (p == endps.end()) {
         msg << "external input port " << my_port << " not connected to " << endp;
-        throw std::invalid_argument(msg.str());
+        throw not_connected(msg.str());
     }
 
     endps.erase(p);
@@ -424,13 +425,13 @@ void hier_block2_detail::disconnect_output(int my_port, int port, basic_block_sp
 
     if (my_port < 0 || my_port >= (signed)d_outputs.size()) {
         msg << "output port number " << my_port << " out of range for " << block;
-        throw std::invalid_argument(msg.str());
+        throw invalid_port(msg.str());
     }
 
     if (d_outputs[my_port].block() != block) {
         msg << "block " << block << " not assigned to output " << my_port
             << ", can't disconnect";
-        throw std::invalid_argument(msg.str());
+        throw not_connected(msg.str());
     }
 
     d_outputs[my_port] = endpoint();
@@ -457,7 +458,7 @@ endpoint_vector_t hier_block2_detail::resolve_port(int port, bool is_input)
         if (d_inputs[port].empty()) {
             msg << "resolve_port: hierarchical block '" << d_owner->name() << "': input "
                 << port << " is not connected internally";
-            throw std::runtime_error(msg.str());
+            throw flowgraph_invalid(msg.str());
         }
 
         endpoint_vector_t& endps = d_inputs[port];
@@ -476,7 +477,7 @@ endpoint_vector_t hier_block2_detail::resolve_port(int port, bool is_input)
         if (d_outputs[port] == endpoint()) {
             msg << "resolve_port: hierarchical block '" << d_owner->name() << "': output "
                 << port << " is not connected internally";
-            throw std::runtime_error(msg.str());
+            throw flowgraph_invalid(msg.str());
         }
 
         result = resolve_endpoint(d_outputs[port], false);
@@ -751,7 +752,7 @@ void hier_block2_detail::flatten_aux(flat_flowgraph_sptr sfg) const
         if (d_inputs[i].empty()) {
             msg << "In hierarchical block " << d_owner->name() << ", input " << i
                 << " is not connected internally";
-            throw std::runtime_error(msg.str());
+            throw flowgraph_invalid(msg.str());
         }
 
         for (unsigned int j = 0; j < d_inputs[i].size(); j++)
@@ -763,7 +764,7 @@ void hier_block2_detail::flatten_aux(flat_flowgraph_sptr sfg) const
         if (!blk) {
             msg << "In hierarchical block " << d_owner->name() << ", output " << i
                 << " is not connected internally";
-            throw std::runtime_error(msg.str());
+            throw flowgraph_invalid(msg.str());
         }
         // Set the buffers of only the blocks connected to the hier output
         if (!set_all_min_buff) {

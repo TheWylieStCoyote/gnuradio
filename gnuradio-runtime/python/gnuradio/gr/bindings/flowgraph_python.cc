@@ -20,12 +20,58 @@
 #include <pybind11/complex.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
+#include <cstdint>
 
 namespace py = pybind11;
 
 #include <gnuradio/flowgraph.h>
 // pydoc.h is automatically generated in the build directory
 #include <flowgraph_pydoc.h>
+
+#include "repr_helpers.h"
+
+namespace {
+
+using gr::python::guarded_repr;
+using gr::python::repr_text;
+
+// A default-constructed endpoint has no block; identifier() must not be used on it
+py::str block_details(const gr::basic_block_sptr& blk)
+{
+    if (!blk) {
+        return py::str("(no block)");
+    }
+    return py::str("{!r} (id {})").format(repr_text(blk->name()), blk->unique_id());
+}
+
+py::str endpoint_details(const gr::endpoint& ep)
+{
+    return py::str("{} port {}").format(block_details(ep.block()), ep.port());
+}
+
+py::str msg_endpoint_details(const gr::msg_endpoint& ep)
+{
+    const pmt::pmt_t port = ep.port();
+    if (!port) {
+        return py::str("{} port None").format(block_details(ep.block()));
+    }
+    return py::str("{} port {!r}")
+        .format(block_details(ep.block()), repr_text(pmt::write_string(port)));
+}
+
+py::str edge_details(const gr::edge& e)
+{
+    return py::str("{} -> {}")
+        .format(endpoint_details(e.src()), endpoint_details(e.dst()));
+}
+
+py::str msg_edge_details(const gr::msg_edge& e)
+{
+    return py::str("{} -> {}")
+        .format(msg_endpoint_details(e.src()), msg_endpoint_details(e.dst()));
+}
+
+} // namespace
 
 void bind_flowgraph(py::module& m)
 {
@@ -135,6 +181,26 @@ void bind_flowgraph(py::module& m)
         .def(py::init<gr::endpoint const&>(), py::arg("arg0"), D(endpoint, endpoint, 2))
 
 
+        // Value semantics: equal objects compare and hash equal; another type
+        // gives NotImplemented (py::is_operator), so "x == 5" is False
+        .def(
+            "__eq__",
+            [](endpoint const& a, endpoint const& b) { return a == b; },
+            py::is_operator(),
+            "True if both refer to the same block object and the same port")
+        .def(
+            "__ne__",
+            [](endpoint const& a, endpoint const& b) { return !(a == b); },
+            py::is_operator())
+        .def(
+            "__hash__",
+            [](endpoint const& a) {
+                return py::hash(py::make_tuple(
+                    reinterpret_cast<std::uintptr_t>(a.block().get()), a.port()));
+            },
+            "Hash consistent with ==")
+
+
         .def("block", &endpoint::block, D(endpoint, block))
 
 
@@ -143,8 +209,22 @@ void bind_flowgraph(py::module& m)
 
         .def("identifier", &endpoint::identifier, D(endpoint, identifier))
 
+
+        .def("__repr__",
+             [](py::handle self) {
+                 return guarded_repr<endpoint>(self, endpoint_details);
+             })
+
         ;
 
+
+    // msg_endpoint::operator==, but safe for a port that is a null pmt (None)
+    static const auto msg_endpoint_eq = [](msg_endpoint const& a, msg_endpoint const& b) {
+        if (!a.port() || !b.port()) {
+            return a.block() == b.block() && a.port() == b.port();
+        }
+        return a == b;
+    };
 
     py::class_<msg_endpoint, std::shared_ptr<msg_endpoint>>(
         m, "msg_endpoint", D(msg_endpoint))
@@ -158,6 +238,36 @@ void bind_flowgraph(py::module& m)
         .def(py::init<gr::msg_endpoint const&>(),
              py::arg("arg0"),
              D(msg_endpoint, msg_endpoint, 2))
+
+
+        // Value semantics: equal objects compare and hash equal; another type
+        // gives NotImplemented (py::is_operator), so "x == 5" is False
+        .def(
+            "__eq__",
+            [](msg_endpoint const& a, msg_endpoint const& b) {
+                return msg_endpoint_eq(a, b);
+            },
+            py::is_operator(),
+            "True if both refer to the same block object and the same message port; "
+            "is_hier is not compared")
+        .def(
+            "__ne__",
+            [](msg_endpoint const& a, msg_endpoint const& b) {
+                return !(msg_endpoint_eq(a, b));
+            },
+            py::is_operator())
+        .def(
+            "__hash__",
+            [](msg_endpoint const& a) {
+                const pmt::pmt_t port = a.port();
+                py::object key = py::none(); // equal non-symbol ports hash alike
+                if (port && pmt::is_symbol(port)) {
+                    key = py::str(pmt::symbol_to_string(port));
+                }
+                return py::hash(py::make_tuple(
+                    reinterpret_cast<std::uintptr_t>(a.block().get()), key));
+            },
+            "Hash consistent with ==")
 
 
         .def("block", &msg_endpoint::block, D(msg_endpoint, block))
@@ -174,6 +284,12 @@ void bind_flowgraph(py::module& m)
 
         .def("identifier", &msg_endpoint::identifier, D(msg_endpoint, identifier))
 
+
+        .def("__repr__",
+             [](py::handle self) {
+                 return guarded_repr<msg_endpoint>(self, msg_endpoint_details);
+             })
+
         ;
 
 
@@ -187,6 +303,27 @@ void bind_flowgraph(py::module& m)
         .def(py::init<gr::edge const&>(), py::arg("arg0"), D(edge, edge, 2))
 
 
+        // Value semantics: equal objects compare and hash equal; another type
+        // gives NotImplemented (py::is_operator), so "x == 5" is False
+        .def(
+            "__eq__",
+            [](edge const& a, edge const& b) {
+                return a.src() == b.src() && a.dst() == b.dst();
+            },
+            py::is_operator(),
+            "True if source and destination endpoints are equal")
+        .def(
+            "__ne__",
+            [](edge const& a, edge const& b) {
+                return !(a.src() == b.src() && a.dst() == b.dst());
+            },
+            py::is_operator())
+        .def(
+            "__hash__",
+            [](edge const& a) { return py::hash(py::make_tuple(a.src(), a.dst())); },
+            "Hash consistent with ==")
+
+
         .def("src", &edge::src, D(edge, src))
 
 
@@ -194,6 +331,10 @@ void bind_flowgraph(py::module& m)
 
 
         .def("identifier", &edge::identifier, D(edge, identifier))
+
+
+        .def("__repr__",
+             [](py::handle self) { return guarded_repr<edge>(self, edge_details); })
 
         ;
 
@@ -208,6 +349,29 @@ void bind_flowgraph(py::module& m)
         .def(py::init<gr::msg_edge const&>(), py::arg("arg0"), D(msg_edge, msg_edge, 2))
 
 
+        // Value semantics: equal objects compare and hash equal; another type
+        // gives NotImplemented (py::is_operator), so "x == 5" is False
+        .def(
+            "__eq__",
+            [](msg_edge const& a, msg_edge const& b) {
+                return msg_endpoint_eq(a.src(), b.src()) &&
+                       msg_endpoint_eq(a.dst(), b.dst());
+            },
+            py::is_operator(),
+            "True if source and destination message endpoints are equal")
+        .def(
+            "__ne__",
+            [](msg_edge const& a, msg_edge const& b) {
+                return !(msg_endpoint_eq(a.src(), b.src()) &&
+                         msg_endpoint_eq(a.dst(), b.dst()));
+            },
+            py::is_operator())
+        .def(
+            "__hash__",
+            [](msg_edge const& a) { return py::hash(py::make_tuple(a.src(), a.dst())); },
+            "Hash consistent with ==")
+
+
         .def("src", &msg_edge::src, D(msg_edge, src))
 
 
@@ -215,6 +379,12 @@ void bind_flowgraph(py::module& m)
 
 
         .def("identifier", &msg_edge::identifier, D(msg_edge, identifier))
+
+
+        .def("__repr__",
+             [](py::handle self) {
+                 return guarded_repr<msg_edge>(self, msg_edge_details);
+             })
 
         ;
 

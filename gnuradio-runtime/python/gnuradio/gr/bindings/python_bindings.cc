@@ -32,6 +32,7 @@ void bind_buffer_type(py::module& m);
 void bind_constants(py::module&);
 void bind_dictionary_logger_backend(py::module&);
 void bind_endianness(py::module&);
+void bind_exceptions(py::module&);
 void bind_expj(py::module&);
 void bind_flowgraph(py::module&);
 void bind_fxpt(py::module&);
@@ -134,6 +135,7 @@ PYBIND11_MODULE(gr_python, m)
     bind_buffer(m);
     bind_constants(m);
     bind_endianness(m);
+    bind_exceptions(m);
     bind_expj(m);
     bind_flowgraph(m);
     bind_fxpt(m);

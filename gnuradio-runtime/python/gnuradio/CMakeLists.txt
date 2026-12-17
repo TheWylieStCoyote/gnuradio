@@ -15,4 +15,4 @@ if(ENABLE_GR_CTRLPORT)
 endif(ENABLE_GR_CTRLPORT)
 
 gr_python_install(FILES __init__.py eng_notation.py eng_option.py eng_arg.py
-                        gr_unittest.py DESTINATION ${GR_PYTHON_DIR}/gnuradio)
+                        gr_pytest.py gr_unittest.py DESTINATION ${GR_PYTHON_DIR}/gnuradio)
