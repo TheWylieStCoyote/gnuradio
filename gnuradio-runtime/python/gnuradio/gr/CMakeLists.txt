@@ -11,6 +11,7 @@ include(GrPython)
 
 gr_python_install(
     FILES __init__.py
+          _logging_handler.py
           exceptions.py
           tag_utils.py
           packet_utils.py
@@ -31,6 +32,7 @@ if(ENABLE_TESTING)
     include(GrTest)
     file(GLOB py_qa_test_files "qa_*.py")
     set(py_qa_test_files    qa_flowgraph.py
+                            qa_logging_handler.py
                             qa_prefs.py
                             qa_python_logging.py
                             qa_random.py
