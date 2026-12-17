@@ -11,6 +11,7 @@ include(GrPython)
 
 gr_python_install(
     FILES __init__.py
+          _timer.py
           exceptions.py
           tag_utils.py
           packet_utils.py
@@ -37,6 +38,7 @@ if(ENABLE_TESTING)
                             qa_realtime.py
                             qa_sys_paths.py
                             qa_tag_utils.py
+                            qa_timer.py
                             # Sadly, this still results in a deadlock due to
                             # GIL / Buffer locking; see
                             # https://github.com/gnuradio/gnuradio/issues/7711
