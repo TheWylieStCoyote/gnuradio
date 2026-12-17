@@ -27,6 +27,20 @@ namespace py = pybind11;
 // pydoc.h is automatically generated in the build directory
 #include <msg_queue_pydoc.h>
 
+#include "repr_helpers.h"
+
+namespace {
+
+using gr::python::guarded_repr;
+
+// Reads the two counters only: no lock is taken and no message is touched
+py::str msg_queue_details(const gr::msg_queue& q)
+{
+    return py::str("count={} limit={}").format(q.count(), q.limit());
+}
+
+} // namespace
+
 void bind_msg_queue(py::module& m)
 {
 
@@ -69,6 +83,12 @@ void bind_msg_queue(py::module& m)
 
 
         .def("limit", &msg_queue::limit, D(msg_queue, limit))
+
+
+        .def("__repr__",
+             [](py::handle self) {
+                 return guarded_repr<msg_queue>(self, msg_queue_details);
+             })
 
         ;
 
