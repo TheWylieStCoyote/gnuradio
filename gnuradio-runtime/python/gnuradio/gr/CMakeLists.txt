@@ -34,6 +34,7 @@ if(ENABLE_TESTING)
     file(GLOB py_qa_test_files "qa_*.py")
     set(py_qa_test_files    qa_block_methods.py
                             qa_flowgraph.py
+                            qa_message_classes.py
                             qa_message_ports.py
                             qa_msg_handler.py
                             qa_msg_handler_convert.py

@@ -36,7 +36,7 @@ from .tag_utils import *
 from . import block_methods
 from .gateway import basic_block, sync_block, decim_block, interp_block, py_io_signature
 from .gateway import msg_handler, pdu_handler
-from ._msg_types import MessageTypeError, Array, PDU, message_port, message_ports
+from ._msg_types import MessageTypeError, Array, PDU, message_port, message_ports, message_class
 
 log = gr.logger("log")
 log.set_level(prefs().get_string("LOG", "log_level", "notset"))
