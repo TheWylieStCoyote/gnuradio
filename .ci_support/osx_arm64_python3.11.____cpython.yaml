@@ -1,11 +1,13 @@
-MACOSX_DEPLOYMENT_TARGET:
-- '11.0'
 MACOSX_SDK_VERSION:
 - '11.0'
 c_compiler:
 - clang
 c_compiler_version:
-- '21'
+- '22'
+c_stdlib:
+- macosx_deployment_target
+c_stdlib_version:
+- '11.0'
 channel_sources:
 - conda-forge
 channel_targets:
@@ -13,7 +15,7 @@ channel_targets:
 cxx_compiler:
 - clangxx
 cxx_compiler_version:
-- '21'
+- '22'
 fftw:
 - '3'
 gmp:
@@ -27,7 +29,7 @@ libiio:
 libsndfile:
 - '1.2'
 libthrift:
-- 0.22.0
+- 0.25.0
 macos_machine:
 - arm64-apple-darwin20.0.0
 numpy:
@@ -43,7 +45,7 @@ pybind11_abi:
 python:
 - 3.11.* *_cpython
 qt6_main:
-- '6'
+- '6.11'
 soapysdr:
 - '0.8'
 spdlog:

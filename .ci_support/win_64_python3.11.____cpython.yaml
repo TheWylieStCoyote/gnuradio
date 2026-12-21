@@ -1,11 +1,17 @@
 c_compiler:
 - vs2022
+c_compiler_version:
+- '2022'
+c_stdlib:
+- vs
 channel_sources:
 - conda-forge
 channel_targets:
 - gnuradio main
 cxx_compiler:
 - vs2022
+cxx_compiler_version:
+- '2022'
 fftw:
 - '3'
 gsl:
@@ -29,7 +35,7 @@ pybind11_abi:
 python:
 - 3.11.* *_cpython
 qt6_main:
-- '6'
+- '6.11'
 soapysdr:
 - '0.8'
 spdlog:
